@@ -14,6 +14,7 @@ reports/
 UserData.json*
 login.json*
 settings.json
+report.json
 .credential-*
 # Temporary file used when atomically saving a login
 tmp????????

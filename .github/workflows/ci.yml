@@ -30,8 +30,8 @@ jobs:
         with:
           enable-cache: false
       - run: uv sync --locked --python 3.11
-      - run: uv run --locked --python 3.11 pytest -q
-      - run: uv run --locked --python 3.11 ruff check terminal relay research tests
       - run: npm ci
       - run: npm run build
+      - run: uv run --locked --python 3.11 pytest -q
+      - run: uv run --locked --python 3.11 ruff check terminal relay research tests
       - run: sh scripts/smoke-demo.sh

@@ -85,10 +85,10 @@ To run the same checks as GitHub Actions:
 
 ```sh
 uv sync --locked --python 3.11
-uv run --locked --python 3.11 pytest -q
-uv run --locked --python 3.11 ruff check terminal relay research tests
 npm ci
 npm run build
+uv run --locked --python 3.11 pytest -q
+uv run --locked --python 3.11 ruff check terminal relay research tests
 sh scripts/smoke-demo.sh
 ```
 
