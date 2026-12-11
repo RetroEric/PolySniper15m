@@ -1,0 +1,2758 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import time
+import uuid
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_EVEN, Decimal
+from itertools import pairwise
+from pathlib import Path
+from statistics import median
+
+from . import (
+    hypervisor,
+    knn_exit,
+    late_trend,
+    late_trend_timing,
+    stock_sessions,
+    volatility,
+)
+from .status_context import ET
+from .venue import ResolutionCheck, VenueError, levels_for, num, yes_side
+
+D = Decimal
+CENT = D("0.01")
+FEE = D("0.0695")
+PER_ORDER, EXPOSURE, DEFAULT_DAILY_LOSS_LIMIT, CAPITAL = D(10), D(15), D(10), D(100)
+MAX_FUNDED_PER_BUY = D(50)
+ACTIVE = {"working", "partial", "submitting", "submitted", "uncertain"}
+AUTO_CASH_OUT, AUTO_CASH_OUT_PRICE = "99¢ cash-out", D(".99")
+MARKET_KEYS = FUNDED_MARKET_KEYS = ("BTC-15", "ETH-15")
+RETIRED_SHORT_KEYS = ("BTC-5", "ETH-5")
+RETIRED_HOURLY_KEYS = ("BTC-60", "ETH-60")
+RETIRED_MARKET_KEYS = (*RETIRED_SHORT_KEYS, *RETIRED_HOURLY_KEYS)
+DEFAULT_STRATEGY_SPREAD, MAX_STRATEGY_SPREAD, SCALP_MIN_NET = D(".02"), D(".05"), D(".01")
+SCALP_STOP_GRACE, SCALP_STOP_CONFIRM, SCALP_HARD_STOP_GAP = 8, 3, D(".04")
+RANGE_LOOKBACK, RANGE_MAX_HOLD, RANGE_CLOSE_BUFFER = 30, 45, 40
+RANGE_MIN_MOVE, RANGE_MAX_TARGET = D(".08"), D(".55")
+LATE_TREND = "late_trend"
+LATE_TREND_HEDGE = "Late Trend partial hedge"
+LATE_TREND_HEDGE_DROP, LATE_TREND_HEDGE_FLOOR = D(".10"), D(".20")
+HOURLY_LATE_TREND = "late_trend_hourly"
+HOURLY_CASH_OUT = "1h Late Trend 45¢ cash-out"
+HOURLY_EXIT_BID = D(".45")
+LATE_TREND_MINUTES, LATE_TREND_CLOSE_BUFFER = 15, 180
+DEFAULT_LATE_TREND_START = 600
+LATE_TREND_MAX_PRICE = D(".98")
+LATE_TREND_CONFIDENCE_RAMP_START = 300
+LATE_TREND_OPEN_CONFIDENCE, LATE_TREND_CLOSE_CONFIDENCE = D(".80"), D(".75")
+LATE_TREND_FULL_SIZE_CONFIDENCE = D(".95")
+LATE_TREND_MIN_SIZE_FRACTION = D(".50")
+LATE_TREND_STABLE_SECONDS, LATE_TREND_SAMPLE_GAP = 10, 3
+MAX_LATE_TREND_START = LATE_TREND_MINUTES * 60 - LATE_TREND_CLOSE_BUFFER - LATE_TREND_STABLE_SECONDS - 1
+RUG_LOOKBACK, RUG_CONFIRM = 10, 3
+RUG_MIN_INDEX_MOVE, RUG_NOISE_MULTIPLE = .0005, 5
+RUG_BID_DROP = D(".10")
+DEFAULT_LATE_TREND_PERCENT = D("1")
+ETH_15_PAPER_ENTRY_CAP = D("5")
+log = logging.getLogger("roundline")
+
+
+@dataclass(frozen=True)
+class StrategyProfile:
+    min_price: Decimal
+    max_price: Decimal
+    entry_window: int = 60
+    order_lifetime: int = 12
+
+
+STRATEGY_PROFILES = {
+    "scalp": StrategyProfile(D(".85"), D(".97")),
+    "range_scalp": StrategyProfile(D(".25"), D(".45"), entry_window=90, order_lifetime=8),
+}
+STRATEGIES = (*STRATEGY_PROFILES, LATE_TREND)
+MARKET_CHAOS_PAUSE_SECONDS = 45 * 60
+MARKET_CHAOS_LOOKBACK = 5
+MARKET_CHAOS_SWING_BPS = 8
+
+
+def et_date(timestamp):
+    return datetime.fromtimestamp(timestamp, ET).date()
+
+
+def fee(quantity, price):
+    return (FEE * quantity * price * (1 - price)).quantize(CENT, rounding=ROUND_HALF_EVEN)
+
+
+def reserve(quantity, limit):
+    return quantity * limit + (FEE * quantity / 4).quantize(CENT, rounding=ROUND_CEILING)
+
+
+def floor_step(value, step):
+    return (value / step).to_integral_value(rounding=ROUND_DOWN) * step
+
+
+def estimate_size(budget, limit, step):
+    quantity = floor_step(budget / (limit + FEE / 4), step)
+    if quantity > 0 and reserve(quantity, limit) > budget:
+        quantity = max(D(0), floor_step((budget - CENT) / (limit + FEE / 4), step))
+    return quantity
+
+
+def market_key(market):
+    return f"{market['asset']}-{market['minutes']}"
+
+
+def elapsed_label(seconds):
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes}:{seconds:02d}"
+
+
+def strategy_deadline(market, strategy):
+    if strategy != LATE_TREND:
+        return market["end"] - STRATEGY_PROFILES[strategy].entry_window
+    if market["minutes"] != LATE_TREND_MINUTES:
+        raise TradeError("Late Trend is available on 15-minute rounds only")
+    return market["end"] - LATE_TREND_CLOSE_BUFFER
+
+
+def late_trend_window_open(market, now, *, starts_after=DEFAULT_LATE_TREND_START):
+    return (market["minutes"] == LATE_TREND_MINUTES
+            and market["end"] - market["start"] == LATE_TREND_MINUTES * 60
+            and market["start"] + starts_after <= now < market["end"] - LATE_TREND_CLOSE_BUFFER)
+
+
+def late_trend_threshold(seconds_remaining):
+    ramp_seconds = LATE_TREND_CONFIDENCE_RAMP_START - LATE_TREND_CLOSE_BUFFER
+    elapsed = min(ramp_seconds, max(0, LATE_TREND_CONFIDENCE_RAMP_START - seconds_remaining))
+    return LATE_TREND_OPEN_CONFIDENCE - (
+        (LATE_TREND_OPEN_CONFIDENCE - LATE_TREND_CLOSE_CONFIDENCE) * num(elapsed) / ramp_seconds
+    )
+
+
+def require_late_trend_window(market, now, *, starts_after):
+    if not late_trend_window_open(market, now, starts_after=starts_after):
+        raise TradeError(f"Late Trend requires a 15-minute round from {elapsed_label(starts_after)} elapsed "
+                         f"until {elapsed_label(LATE_TREND_CLOSE_BUFFER)} remaining")
+
+
+def validate_late_trend_start(seconds):
+    if type(seconds) is not int or not 0 <= seconds <= MAX_LATE_TREND_START:
+        raise TradeError(f"Late Trend start must be between 0:00 and {elapsed_label(MAX_LATE_TREND_START)} elapsed")
+
+
+def quote_age(book, now):
+    return now - book.get("observed", book["time"])
+
+
+def usable_book(book, now):
+    return bool(book and book["open"] and now - book["time"] >= -1 and -1 <= quote_age(book, now) <= 5)
+
+
+def jsonify(value):
+    return json.dumps(value, default=str, separators=(",", ":"), allow_nan=False)
+
+
+class TradeError(ValueError):
+    pass
+
+
+class EntryPriceOutsideBand(TradeError):
+    def __init__(self, price, profile):
+        self.price = price
+        band = f"{profile.min_price * 100:.0f}–{profile.max_price * 100:.0f}¢"
+        super().__init__(f"Waiting for a {band} maker bid")
+
+
+@dataclass(frozen=True)
+class FundedAutomation:
+    id: str
+    markets: frozenset[str]
+    strategies: frozenset[str]
+    budget: Decimal
+    max_orders: int
+    started: float
+    expires: float
+    late_trend_percent: Decimal
+    late_trend_rug_test: bool
+    late_trend_start_after: int
+    late_trend_slow_reversal: bool
+    late_trend_dynamic_sizing: bool = False
+    hypervisor_cap: bool = False
+    hypervisor_reference_balance: Decimal | None = None
+    late_trend_start_auto: bool = False
+    max_spread: Decimal = DEFAULT_STRATEGY_SPREAD
+    late_trend_edge_filter: bool = False
+
+
+@dataclass(frozen=True)
+class ConfidenceStreak:
+    slug: str
+    side: str | None
+    started: float | None
+    latest: float
+    source_times: tuple[int, float]
+
+
+class Ledger:
+    """A single app worker owns the transaction journal for both isolated modes."""
+
+    def __init__(self, path):
+        self.conn = sqlite3.connect(path)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=FULL")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS ledger (mode TEXT PRIMARY KEY, journal TEXT NOT NULL)")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, ts REAL, payload TEXT NOT NULL)")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS mrea (
+            asset TEXT, minutes INTEGER, ts REAL, payload TEXT NOT NULL, PRIMARY KEY (asset, minutes)
+        )""")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS tradevisor (
+            asset TEXT, minutes INTEGER, ts REAL, payload TEXT NOT NULL, PRIMARY KEY (asset, minutes)
+        )""")
+        self.late_trend = late_trend.DecisionJournal(self.conn)
+        self.late_trend_timing = late_trend_timing.Model(self.conn)
+        self.prices = hypervisor.PriceJournal(self.conn)
+        self.conn.commit()
+        self.data = {}
+        for mode in ("paper", "live"):
+            row = self.conn.execute("SELECT journal FROM ledger WHERE mode = ?", (mode,)).fetchone()
+            self.data[mode] = json.loads(row[0]) if row else {
+                "cash": "100", "started": time.time(), "positions": {}, "orders": {},
+                "blotter": [], "events": [], "halt": False, "spent_depth": {}, "account": None,
+            }
+            for order in self.data[mode]["orders"].values():
+                if order["state"] == "submitting":
+                    order["state"] = "uncertain"
+                    self.data[mode]["halt"] = True
+            self.save(mode)
+
+    def save(self, mode):
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO ledger VALUES (?, ?)", (mode, jsonify(self.data[mode])))
+
+    def alerts(self):
+        return [json.loads(row[0]) for row in self.conn.execute("SELECT payload FROM alerts ORDER BY ts DESC LIMIT 100")]
+
+    def import_alerts(self, alerts):
+        with self.conn:
+            self.conn.executemany("INSERT OR IGNORE INTO alerts VALUES (?, ?, ?)",
+                                  ((a["id"], a["timestamp"], jsonify(a)) for a in alerts if a.get("kind") not in ("mrea", "tradevisor")))
+            self.conn.executemany("""
+                INSERT INTO mrea VALUES (?, ?, ?, ?)
+                ON CONFLICT (asset, minutes) DO UPDATE SET ts = excluded.ts, payload = excluded.payload
+                WHERE excluded.ts > mrea.ts
+            """, ((a["asset"], a["minutes"], a["timestamp"], jsonify(a)) for a in alerts if a.get("kind") == "mrea"))
+            self.conn.executemany("""
+                INSERT INTO tradevisor VALUES (?, ?, ?, ?)
+                ON CONFLICT (asset, minutes) DO UPDATE SET ts = excluded.ts, payload = excluded.payload
+                WHERE excluded.ts > tradevisor.ts
+            """, ((a["asset"], a["minutes"], a["timestamp"], jsonify(a)) for a in alerts if a.get("kind") == "tradevisor"))
+
+    def mrea(self, asset, minutes, now):
+        row = self.conn.execute("SELECT payload FROM mrea WHERE asset = ? AND minutes = ?", (asset, minutes)).fetchone()
+        if row is None:
+            return None
+        update = json.loads(row[0])
+        update["stale"] = not -5 <= now - update["timestamp"] <= minutes * 120
+        return update
+
+    def tradevisor(self, asset, minutes, now):
+        row = self.conn.execute("SELECT payload FROM tradevisor WHERE asset = ? AND minutes = ?", (asset, minutes)).fetchone()
+        if row is None:
+            return None
+        update = json.loads(row[0])
+        update["stale"] = not -5 <= now - update["timestamp"] <= minutes * 120
+        return update
+
+
+class Engine:
+    def __init__(self, ledger, venue, *, demo=False, recording: Path | None = None, clock=time.time,
+                 paper_scalp_guard=True, late_trend_journal=True, late_trend_comparison_market=None,
+                 paper_eth15_entry_guard=False, knn_margin=None):
+        self.ledger = ledger
+        saved_knn = ledger.data["paper"].get("knn_settings")
+        self.paper_knn_enabled = knn_margin is not None or bool(saved_knn and saved_knn["enabled"])
+        if knn_margin is None and saved_knn:
+            knn_margin = saved_knn["margin"]
+        self.knn = knn_exit.Model(ledger.conn, knn_margin) if knn_margin is not None else None
+        self.venue = venue
+        self.demo = demo
+        self.recording = recording
+        self.recording_failed = False
+        self.clock = clock
+        self.paper_scalp_guard = paper_scalp_guard
+        self.late_trend_journal = late_trend_journal
+        self.late_trend_comparison_market = late_trend_comparison_market
+        self.paper_eth15_entry_guard = paper_eth15_entry_guard
+        self.late_trend_eligible = set() if late_trend_comparison_market else None
+        self.checkpoint_slug = None
+        self.saved_checkpoints = set()
+        self.lock = asyncio.Lock()
+        self.active = {}
+        self.markets = {}
+        self.books = {}
+        self.reference = defaultdict(dict)
+        self.tape = defaultdict(lambda: deque(maxlen=80))
+        self.midpoints = defaultdict(lambda: deque(maxlen=60))
+        self.range_midpoints = defaultdict(lambda: deque(maxlen=RANGE_LOOKBACK + 2))
+        self.signals = {}
+        self.signal_keys = set()
+        self.running = dict.fromkeys(STRATEGIES, False)
+        self.spread = num(self.state("paper").get("strategy_spread", DEFAULT_STRATEGY_SPREAD))
+        self.previews = {}
+        self.account = None
+        self.account_balance = None
+        self.account_seen = 0.0
+        self.maintenance_seen = None
+        self.private_online = False
+        self.live_armed = False
+        self.automation: FundedAutomation | None = None
+        self.automation_reason = "Off"
+        self.funded_signals = {}
+        self.next_funded_scan = {}
+        self.late_trend_streaks: dict[str, ConfidenceStreak] = {}
+        self.paper_trend_streaks: dict[str, ConfidenceStreak] = {}
+        self.feed_note = "Connecting to Polymarket US"
+        self.relay_status = "Relay off"
+        self.last_exit = {}
+        self.volatility_settings = {
+            "paper": volatility.Settings.model_validate(self.state("paper").get("volatility_settings", {})),
+            "live": volatility.Settings(),
+        }
+        self.volatility_started = dict.fromkeys(self.volatility_settings, self.clock())
+        self.volatility_positions = {}
+        self.volatility_next_attempt = {}
+        self.settlement_attempts = {}
+        self.recorded_settlements = set()
+        self.order_poll = {}
+        self.order_recovery_poll = {}
+
+    def state(self, mode):
+        return self.ledger.data[mode]
+
+    def hypervisor_sample(self, market):
+        slug = market["slug"]
+        return hypervisor.observe(market, self.books.get(slug), self.reference.get(market["asset"], {}),
+                                  self.range_midpoints.get(slug, ()), self.clock())
+
+    def capture_prices(self):
+        for slug in self.active.values():
+            market = self.markets.get(slug)
+            if hypervisor.supported(market) and market["start"] <= self.clock() < market["end"]:
+                self.ledger.prices.save(market, self.hypervisor_sample(market), self.books.get(slug), self.demo)
+
+    def paper_hypervisor_reference_balance(self):
+        balance = self.state("paper").get("hypervisor_reference_balance")
+        return num(balance) if balance is not None else None
+
+    def set_paper_hypervisor_reference_balance(self, balance):
+        self.state("paper")["hypervisor_reference_balance"] = str(balance) if balance is not None else None
+        self.ledger.save("paper")
+
+    def hypervisor_plan(self, market, strategy, side, budget, price):
+        state = self.state("paper")
+        slug = market["slug"]
+        orders = [o for o in state["orders"].values() if o["slug"] == slug and o["action"] == "buy"]
+        if any(o["source"] != strategy or not o.get("hypervisor") for o in orders):
+            raise TradeError("Another entry already owns this round")
+        if self.active_orders("paper", slug):
+            raise TradeError("Waiting for the current round order")
+        position = state["positions"].get(slug)
+        if position and not position.get("hypervisor"):
+            raise TradeError("Existing position is outside the hypervisor")
+        stage = "entry"
+        reference = self.paper_hypervisor_reference_balance()
+        if reference is not None:
+            budget = min(budget, reference)
+        if orders:
+            first = orders[0]
+            if num(first["filled"]) <= 0 or side != first["side"]:
+                raise TradeError("First entry did not fill on this side")
+            budget = min(budget, num(first["hypervisor"]["round_budget"]))
+            if reference is not None:
+                original = first["hypervisor"].get("reference_balance")
+                reference = min(reference, num(original or first["hypervisor"]["round_budget"]))
+            if position:
+                stage = "scale"
+                bids = self.paper_depth({"action": "sell", "side": side, "slug": slug}, self.books[slug])
+                bid = next((px for px, depth in bids if depth > 0), D(0))
+                if (any(o["hypervisor"]["stage"] != "entry" for o in orders)
+                        or self.clock() - position["opened_at"] < 15
+                        or bid <= num(position["basis"]) / num(position["qty"])
+                        or any(row["slug"] == slug for row in state["blotter"])):
+                    raise TradeError("Scale-in needs an improving untrimmed position after 15 seconds")
+            else:
+                stage = "re-entry"
+                last_exit = next((row for row in reversed(state["blotter"]) if row["slug"] == slug), None)
+                if (any(o["hypervisor"]["stage"] == stage for o in orders) or not last_exit
+                        or last_exit["reason"] == "manual" or self.clock() - last_exit["time"] < 45):
+                    raise TradeError("Re-entry unavailable or in its 45-second cooldown")
+        spent = sum((num(o["gross"]) + num(o["fees"]) for o in orders), D(0))
+        return self.hypervisor_allowance("paper", market, side, stage, budget, price, spent, reference=reference,
+                                        require_full_size=strategy == LATE_TREND)
+
+    def hypervisor_allowance(self, mode, market, side, stage, budget, price, spent=0, *, reference=None,
+                            require_full_size=False):
+        sample = self.hypervisor_sample(market)
+        fraction, reason = hypervisor.entry(sample, side, stage)
+        if not fraction:
+            raise TradeError(reason)
+        totals = self.metrics(mode)
+        sizing_basis = budget if reference is None else reference
+        permitted = min(sizing_basis * fraction, budget - spent, totals["daily_loss_limit"] + totals["loss_check"])
+        if not require_full_size:
+            permitted = min(permitted, self.buying_headroom(mode, totals))
+        permitted = floor_step(permitted, CENT)
+        if estimate_size(permitted, price, num(market["step"])) < num(market["minimum"]):
+            raise TradeError("Hypervisor budget is below market minimum")
+        return {"stage": stage, "round_budget": str(budget), "budget": str(permitted),
+                "fraction": str(fraction), "reason": reason, "sample": sample,
+                "reference_balance": str(reference) if reference is not None else None}
+
+    def require_funded_volatility_armed(self):
+        if (self.demo or self.venue.signer is None or not self.state("live")["account"]
+                or not self.live_armed or self.state("live")["halt"]):
+            raise TradeError("Connect the account and arm funded entries for volatility cash-out")
+
+    def set_volatility(self, mode, settings):
+        if mode == "live" and settings.enabled:
+            self.require_funded_volatility_armed()
+        if settings == self.volatility_settings[mode]:
+            return
+        self.volatility_settings[mode] = settings
+        self.volatility_started[mode] = self.clock()
+        for ident in list(self.volatility_positions):
+            if ident[0] == mode:
+                del self.volatility_positions[ident]
+                self.volatility_next_attempt.pop(ident, None)
+        if mode == "paper":
+            self.state(mode)["volatility_settings"] = settings.model_dump()
+        self.event(mode, f"{volatility.SOURCE} {'enabled' if settings.enabled else 'disabled'}")
+        self.ledger.save(mode)
+
+    def paper_knn_status(self):
+        return {"enabled": self.paper_knn_enabled,
+                "margin": self.knn.margin if self.knn else knn_exit.DEFAULT_MARGIN}
+
+    def set_paper_knn(self, enabled, margin):
+        self.knn = knn_exit.Model(self.ledger.conn, margin)
+        self.paper_knn_enabled = enabled
+        self.state("paper")["knn_settings"] = {"enabled": enabled, "margin": str(margin)}
+        self.event("paper", f"{knn_exit.SOURCE} {'enabled' if enabled else 'disabled'}")
+        self.ledger.save("paper")
+
+    def set_paper_strategy_spread(self, spread):
+        if spread != self.spread:
+            self.spread = spread
+            self.state("paper")["strategy_spread"] = str(spread)
+            self.event("paper", f"Maximum strategy spread set to {spread * 100:.0f}¢")
+            self.ledger.save("paper")
+
+    def volatility_status(self, mode, position):
+        slug = position["slug"]
+        active = self.active_orders(mode, slug) if mode == "live" else []
+        pending = next((order for order in active if order["source"] == volatility.SOURCE), None)
+        if pending:
+            return {**pending["volatility"], "status": "Awaiting reconciliation",
+                    "reason": pending["message"] or pending["state"]}
+        if (not self.volatility_settings[mode].enabled or position["key"] not in (*MARKET_KEYS, *RETIRED_SHORT_KEYS)
+                or self.clock() >= position["end"]):
+            return None
+        return self.volatility_positions.get((mode, slug), {"status": "Monitoring", "reason": "Waiting for an observation"})
+
+    def volatility_reading(self, mode, position):
+        asset = position["key"].split("-")[0]
+        return volatility.assess(self.reference.get(asset, {}), position["side"], self.clock(),
+                                 self.volatility_settings[mode],
+                                 max(self.volatility_started[mode], position.get("opened_at", 0)))
+
+    def update_volatility_status(self, mode, position, reading, status, reason, *, bid=None, quantity=None):
+        ident = (mode, position["slug"])
+        prior = self.volatility_positions.get(ident, {})
+        details = {"status": status, "reason": reason, "stamp": reading.stamp, "ratio": reading.ratio,
+                   "adverse_bps": reading.adverse_bps, "count": reading.count, "bid": bid, "quantity": quantity}
+        self.volatility_positions[ident] = details
+        if status != "Monitoring" and (status, reason) != (prior.get("status"), prior.get("reason")):
+            ratio = "unavailable" if reading.ratio is None else f"{reading.ratio:.2f}×"
+            adverse = "unavailable" if reading.adverse_bps is None else f"{reading.adverse_bps:.1f} bp"
+            quote = "unavailable" if bid is None else f"{bid * 100:g}¢"
+            self.event(mode, f"{position['key']} {position['side']} · {volatility.SOURCE} · {status} · {reason} · "
+                       f"ratio {ratio}, adverse {adverse}, {reading.count} confirmations, "
+                       f"{position['qty'] if quantity is None else quantity} contracts, bid {quote}")
+            self.ledger.save(mode)
+
+    def update_account_balance(self, balance):
+        self.account = balance.buying_power
+        self.account_balance = balance.current_balance
+        self.account_seen = self.clock()
+
+    async def refresh_funded_balance(self):
+        if self.demo or self.venue.signer is None or not self.state("live")["account"]:
+            raise TradeError("Connect a verified funded account first")
+        try:
+            async with asyncio.timeout(5):
+                self.update_account_balance(await self.venue.balance())
+        except (VenueError, TimeoutError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
+            raise TradeError("Could not refresh the Polymarket US balance") from exc
+
+    def per_buy_limit(self, mode):
+        return num(self.state(mode).get("per_buy_limit", PER_ORDER))
+
+    def exposure_limit(self, mode):
+        return max(EXPOSURE, self.per_buy_limit(mode)) if mode == "live" else EXPOSURE
+
+    def buying_headroom(self, mode, totals):
+        return min(totals["available"], self.exposure_limit(mode) - totals["exposure"])
+
+    def funded_allocation(self):
+        return num(self.state("live").get("allocation", CAPITAL))
+
+    def set_trade_limits(self, mode, per_buy, allocation=None):
+        state = self.state(mode)
+        state["per_buy_limit"] = str(per_buy)
+        if allocation is not None:
+            state["allocation"] = str(allocation)
+        self.event(mode, f"Maximum per buy set to ${per_buy:.2f}"
+                   + (f" · Funded allocation ${allocation:.2f}" if allocation is not None else ""))
+        self.ledger.save(mode)
+
+    def event(self, mode, message, **details):
+        events = self.state(mode)["events"]
+        events.append({"time": self.clock(), "message": message, **details})
+        del events[:-250]
+
+    def set_daily_loss_limit(self, mode, limit):
+        limit = limit.quantize(CENT)
+        self.state(mode)["daily_loss_limit"] = str(limit)
+        self.event(mode, f"Daily loss limit set to ${limit}")
+        self.ledger.save(mode)
+        if mode == "live" and self.automation and self.metrics(mode)["daily_loss_reached"]:
+            self.stop_funded_automation("Daily loss limit reached")
+
+    def set_paper_equity(self, amount):
+        totals = self.metrics("paper")
+        equity = totals["equity"]
+        if equity is None:
+            raise TradeError("Wait for a current value or settlement on each open paper position")
+        if amount == equity:
+            return
+        cash = totals["cash"] + amount - equity
+        if cash < 0:
+            raise TradeError("Equity cannot be lower than the value of open paper positions")
+        if cash < totals["reserved"]:
+            raise TradeError("Equity is too low for the cash reserved by working paper buys")
+        self.state("paper")["cash"] = str(cash)
+        self.event("paper", f"Paper equity adjusted from ${equity:.2f} to ${amount:.2f}")
+        self.ledger.save("paper")
+
+    def reset_funded_daily_pnl(self):
+        state = self.state("live")
+        state["daily_pnl_reset"] = {"time": self.clock(), "closed_trades": len(state["blotter"])}
+        self.event("live", "Funded daily P&L display reset")
+        self.ledger.save("live")
+
+    def paper_late_trend_percent(self):
+        return num(self.state("paper").get("late_trend_percent", DEFAULT_LATE_TREND_PERCENT))
+
+    def set_paper_late_trend_percent(self, percent):
+        self.state("paper")["late_trend_percent"] = str(percent)
+        self.event("paper", f"Late Trend size set to {percent}% of cash balance")
+        self.ledger.save("paper")
+
+    def late_trend_start_auto(self, mode):
+        if mode == "live" and self.automation:
+            return self.automation.late_trend_start_auto
+        return self.state(mode).get("late_trend_start_auto", False)
+
+    def late_trend_manual_start(self, mode):
+        if mode == "live" and self.automation:
+            return self.automation.late_trend_start_after
+        return self.state(mode).get("late_trend_start_after", DEFAULT_LATE_TREND_START)
+
+    def late_trend_timing_selection(self, market):
+        if hypervisor.supported(market) and market["minutes"] == LATE_TREND_MINUTES:
+            return self.ledger.late_trend_timing.selection(market)
+        return None
+
+    def late_trend_start_after(self, mode, market=None):
+        if self.late_trend_start_auto(mode):
+            selection = self.late_trend_timing_selection(market)
+            return selection[0] if selection else late_trend_timing.DEFAULT
+        return self.late_trend_manual_start(mode)
+
+    def set_paper_late_trend_start(self, seconds, *, automatic=False):
+        if seconds is not None or not automatic:
+            validate_late_trend_start(seconds)
+            self.state("paper")["late_trend_start_after"] = seconds
+        self.state("paper")["late_trend_start_auto"] = automatic
+        setting = "Auto" if automatic else f"{elapsed_label(seconds)} elapsed"
+        self.event("paper", f"Late Trend start set to {setting}")
+        self.ledger.save("paper")
+
+    def paper_late_trend_filter(self):
+        return self.state("paper").get("late_trend_edge_filter", False)
+
+    def set_paper_late_trend_filter(self, enabled):
+        self.state("paper")["late_trend_edge_filter"] = enabled
+        self.event("paper", f"BTC 15m Late Trend edge filter {'enabled' if enabled else 'disabled'}")
+        self.ledger.save("paper")
+
+    def paper_late_trend_dynamic_sizing(self):
+        return self.state("paper").get("late_trend_dynamic_sizing", False)
+
+    def set_paper_late_trend_dynamic_sizing(self, enabled):
+        self.state("paper")["late_trend_dynamic_sizing"] = enabled
+        self.event("paper", f"Late Trend dynamic sizing {'enabled' if enabled else 'disabled'}")
+        self.ledger.save("paper")
+
+    def paper_slow_reversal(self):
+        return self.state("paper").get("late_trend_slow_reversal", False)
+
+    def paper_late_trend_momentum(self):
+        return self.state("paper").get("late_trend_momentum", False)
+
+    def set_paper_late_trend_momentum(self, enabled):
+        self.state("paper")["late_trend_momentum"] = enabled
+        self.paper_trend_streaks.clear()
+        self.event("paper", f"Late Trend momentum test {'enabled' if enabled else 'disabled'}")
+        self.ledger.save("paper")
+
+    def paper_late_trend_hedge(self):
+        return self.state("paper").get("late_trend_hedge", False)
+
+    def set_paper_late_trend_hedge(self, enabled):
+        self.state("paper")["late_trend_hedge"] = enabled
+        self.event("paper", f"Late Trend partial hedge {'enabled' if enabled else 'disabled'}")
+        self.ledger.save("paper")
+
+    def set_paper_slow_reversal(self, enabled):
+        self.state("paper")["late_trend_slow_reversal"] = enabled
+        self.event("paper", f"Late Trend slow-reversal exit {'enabled' if enabled else 'disabled'} for new positions")
+        self.ledger.save("paper")
+
+    def late_trend_rug_test(self, mode):
+        if mode == "paper":
+            return self.state("paper").get("late_trend_rug_test", False)
+        return bool(self.automation and self.automation.late_trend_rug_test)
+
+    def set_paper_late_trend_rug_test(self, enabled):
+        self.state("paper")["late_trend_rug_test"] = enabled
+        self.event("paper", f"Late Trend rug cash-out test {'enabled' if enabled else 'disabled'} for new positions")
+        self.ledger.save("paper")
+
+    def late_trend_budget(self, mode, percent, ceiling=None):
+        balance = num(self.state("paper")["cash"]) if mode == "paper" else self.account or D(0)
+        limit = self.per_buy_limit(mode)
+        if ceiling is not None:
+            limit = min(limit, ceiling)
+        return floor_step(min(balance * percent / 100, limit), CENT)
+
+    def late_trend_sizing(self, base_budget, confidence, threshold, enabled):
+        fraction = D(1)
+        if enabled:
+            if confidence is None or confidence <= threshold:
+                fraction = D(0)
+            elif confidence < LATE_TREND_FULL_SIZE_CONFIDENCE:
+                progress = (confidence - threshold) / (
+                    LATE_TREND_FULL_SIZE_CONFIDENCE - threshold
+                )
+                fraction = LATE_TREND_MIN_SIZE_FRACTION + progress * (1 - LATE_TREND_MIN_SIZE_FRACTION)
+        return {"enabled": enabled, "confidence": confidence, "fraction": fraction,
+                "base_budget": base_budget, "budget": floor_step(base_budget * fraction, CENT)}
+
+    def paper_late_trend_sizing(self, confidence, threshold):
+        return self.late_trend_sizing(self.late_trend_budget("paper", self.paper_late_trend_percent()),
+                                      confidence, threshold, self.paper_late_trend_dynamic_sizing())
+
+    def active_orders(self, mode, slug=None):
+        return [
+            o for o in self.state(mode)["orders"].values()
+            if o["state"] in ACTIVE and (slug is None or o["slug"] == slug)
+        ]
+
+    def acknowledged_uncertain(self, order):
+        return (order.get("state") == "uncertain" and order.get("action") == "buy"
+                and order.get("id") == os.getenv("ROUNDLINE_ACKNOWLEDGE_UNCERTAIN_ORDER")
+                and order.get("kind") == "immediate" and self.clock() > order.get("expiry", float("inf")))
+
+    def funded_attempts(self, session):
+        return sum(o.get("automation_id") == session.id for o in self.state("live")["orders"].values())
+
+    def funded_entry_waiting(self, slug=None):
+        return any((not order.get("lookup_missing") and not self.acknowledged_uncertain(order)) or order["slug"] == slug
+                   for order in self.active_orders("live"))
+
+    def funded_round_attempted(self, slug):
+        attempts = [o for o in self.state("live")["orders"].values()
+                    if o["slug"] == slug and o.get("automation_id")]
+        if len(attempts) != 1:
+            return bool(attempts)
+        [previous] = attempts
+        retryable = previous["kind"] == "immediate" and previous["state"] in {"canceled", "expired"}
+        return not (retryable and num(previous["filled"]) == 0)
+
+    def funded_automation_status(self):
+        session = self.automation
+        if session is None:
+            return {"active": False, "reason": self.automation_reason}
+        return {
+            "active": True, "reason": self.automation_reason, "markets": sorted(session.markets),
+            "strategies": sorted(session.strategies), "budget": min(session.budget, self.per_buy_limit("live")),
+            "max_orders": session.max_orders,
+            "attempts": self.funded_attempts(session), "expires": session.expires,
+            "late_trend_percent": session.late_trend_percent,
+            "late_trend_rug_test": session.late_trend_rug_test,
+            "late_trend_slow_reversal": session.late_trend_slow_reversal,
+            "late_trend_dynamic_sizing": session.late_trend_dynamic_sizing,
+            "max_spread": session.max_spread, "late_trend_edge_filter": session.late_trend_edge_filter,
+            "late_trend_start_after": self.late_trend_start_after("live"),
+            "late_trend_start_auto": session.late_trend_start_auto, "hypervisor_cap": session.hypervisor_cap,
+            "hypervisor_reference_balance": session.hypervisor_reference_balance,
+        }
+
+    async def arm_funded_automation(self, *, markets, strategies, budget, max_orders, duration_minutes,
+                                    late_trend_percent=DEFAULT_LATE_TREND_PERCENT, late_trend_rug_test=True,
+                                    late_trend_start_after=None, late_trend_start_auto=None, late_trend_slow_reversal=False,
+                                    late_trend_dynamic_sizing=False, hypervisor_cap=False,
+                                    hypervisor_reference_balance=None, max_spread=DEFAULT_STRATEGY_SPREAD,
+                                    late_trend_edge_filter=False):
+        if hypervisor_reference_balance is not None and (
+                not hypervisor_cap or not hypervisor_reference_balance.is_finite() or hypervisor_reference_balance <= 0):
+            raise TradeError("A positive reference balance requires the funded hypervisor cap")
+        if self.automation is not None:
+            raise TradeError("Stop the current funded strategy session before changing its settings")
+        if (self.demo or self.venue.signer is None or not self.state("live")["account"]
+            or not self.live_armed or self.state("live")["halt"]):
+            raise TradeError("Connect the account and arm funded entries before starting automation")
+        if not markets or not set(markets) <= set(FUNDED_MARKET_KEYS) or not strategies or not set(strategies) <= set(STRATEGIES):
+            raise TradeError("Select funded markets and strategies")
+        if not max_spread.is_finite() or not CENT <= max_spread <= MAX_STRATEGY_SPREAD or max_spread % CENT:
+            raise TradeError("Maximum spread must be between 1¢ and 5¢ in whole cents")
+        if late_trend_edge_filter and (LATE_TREND not in strategies or late_trend.MARKET not in markets):
+            raise TradeError("The edge check requires BTC 15m and Late Trend")
+        late_only = strategies == {LATE_TREND}
+        if not D(0) < budget <= self.per_buy_limit("live") or type(max_orders) is not int or not 1 <= max_orders <= 500 \
+                or type(duration_minutes) is not int or not 1 <= duration_minutes <= 1440 \
+                or not CENT <= late_trend_percent <= 100:
+            raise TradeError("Invalid funded automation limits")
+        if self.funded_entry_waiting():
+            raise TradeError("Resolve working funded orders before starting automation")
+        starts_after = self.late_trend_manual_start("live")
+        automatic = late_trend_start_auto
+        if automatic is None:
+            automatic = late_trend_start_after is None and self.late_trend_start_auto("live")
+        if LATE_TREND in strategies and late_trend_start_after is not None:
+            validate_late_trend_start(late_trend_start_after)
+            starts_after = late_trend_start_after
+        totals = self.metrics("live")
+        if totals["daily_loss_reached"]:
+            raise TradeError("Daily loss limit reached")
+        try:
+            self.update_account_balance(await self.venue.balance())
+        except (VenueError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
+            raise TradeError("Could not verify exchange buying power for funded automation") from exc
+        required = CENT if late_only else budget
+        available = self.buying_headroom("live", self.metrics("live"))
+        if late_only:
+            available = min(available, self.late_trend_budget("live", late_trend_percent, budget))
+        if available < required:
+            raise TradeError("Buying power or exposure headroom is below the selected order budget")
+        now = self.clock()
+        session = FundedAutomation(
+            str(uuid.uuid4()), frozenset(markets), frozenset(strategies), budget, max_orders,
+            now, now + duration_minutes * 60, late_trend_percent, late_trend_rug_test, starts_after,
+            late_trend_slow_reversal, late_trend_dynamic_sizing, hypervisor_cap, hypervisor_reference_balance,
+            late_trend_start_auto=LATE_TREND in strategies and automatic,
+            max_spread=max_spread, late_trend_edge_filter=late_trend_edge_filter,
+        )
+        self.next_funded_scan.clear()
+        self.funded_signals.clear()
+        if LATE_TREND in strategies:
+            self.state("live")["late_trend_start_after"] = starts_after
+            self.state("live")["late_trend_start_auto"] = automatic
+        self.event("live", f"Funded automation armed for {duration_minutes} min · {', '.join(sorted(markets))}"
+                   f" · {', '.join(sorted(strategies))} · up to ${budget} per order · {max_orders} attempts"
+                   f" · {max_spread * 100:.0f}¢ max spread"
+                   + (" · BTC 15m edge check enabled" if late_trend_edge_filter else ""))
+        self.ledger.save("live")
+        self.automation, self.automation_reason = session, "Armed"
+
+    def stop_funded_automation(self, reason):
+        if self.automation is None:
+            return
+        self.automation, self.automation_reason = None, reason
+        self.event("live", f"Funded automation stopped · {reason}")
+        self.ledger.save("live")
+
+    def check_funded_session(self, session):
+        if session is None or self.automation is not session:
+            raise TradeError("Funded automation is off")
+        if self.clock() >= session.expires:
+            self.stop_funded_automation("Session time expired")
+            raise TradeError("Funded automation expired")
+        if self.funded_attempts(session) >= session.max_orders:
+            if not any(o.get("automation_id") == session.id for o in self.active_orders("live")):
+                self.stop_funded_automation("Session order limit reached")
+            raise TradeError("Funded automation reached its order limit")
+        if self.state("live")["halt"] or not self.live_armed or self.venue.signer is None:
+            self.stop_funded_automation("Funded entries paused or account disconnected")
+            raise TradeError("Funded entries are paused")
+        if self.metrics("live")["daily_loss_reached"]:
+            self.stop_funded_automation("Daily loss limit reached")
+            raise TradeError("Daily loss limit reached")
+
+    def market_orderable(self, slug):
+        market = self.markets.get(slug)
+        book = self.books.get(slug)
+        now = self.clock()
+        if (not market or self.active.get(market_key(market)) != slug
+            or not market["start"] <= now < market["end"] or not usable_book(book, now)):
+            raise TradeError("Waiting for a fresh, open order book for this round")
+        return market, book
+
+    def position_exit_bid(self, position):
+        try:
+            _, book = self.market_orderable(position["slug"])
+        except TradeError:
+            return None
+        bids = levels_for(book, position["side"], "sell")
+        return bids[0][0] if bids else None
+
+    def mark(self, position):
+        book = self.books.get(position["slug"])
+        if position["end"] <= self.clock() or not usable_book(book, self.clock()):
+            return None
+        proceeds = D(0)
+        left = num(position["qty"])
+        for px, depth in levels_for(book, position["side"], "sell"):
+            sold = min(left, depth)
+            proceeds += sold * px - fee(sold, px)
+            left -= sold
+            if left == 0:
+                break
+        return proceeds if left == 0 else None
+
+    def metrics(self, mode):
+        state = self.state(mode)
+        positions = state["positions"].values()
+        active_orders = self.active_orders(mode)
+        caps = sum((reserve(num(o["qty"]) - num(o["filled"]), num(o["limit"]))
+                    for o in active_orders if o["action"] == "buy"), D(0))
+        basis = sum((num(p["basis"]) for p in positions), D(0))
+        marks = [self.mark(p) for p in positions]
+        pending = any(mark is None for mark in marks)
+        rows = state["blotter"]
+        pnl = daily = reported_day = D(0)
+        today = et_date(self.clock())
+        reset = state.get("daily_pnl_reset")
+        reset_at = None
+        report_from = len(rows)
+        if reset and et_date(reset["time"]) == today:
+            reset_at = reset["time"]
+            report_from = slice(reset["closed_trades"], None).indices(len(rows))[0]
+        for index, row in enumerate(rows):
+            trade_pnl = num(row["pnl"])
+            pnl += trade_pnl
+            if et_date(row["time"]) == today:
+                daily += trade_pnl
+                if index >= report_from:
+                    reported_day += trade_pnl
+        # Value unavailable open positions at zero for the entry risk check.
+        loss_check = daily + sum((min(D(0), (mark or D(0)) - num(p["basis"]))
+                                  for p, mark in zip(positions, marks)), D(0))
+        if mode == "live":
+            loss_check -= sum((reserve(num(o["qty"]) - num(o["filled"]), num(o["limit"]))
+                               for o in active_orders if o["action"] == "buy" and (o.get("lookup_missing") or self.acknowledged_uncertain(o))), D(0))
+        loss_limit = num(state.get("daily_loss_limit", DEFAULT_DAILY_LOSS_LIMIT))
+        allocation = self.funded_allocation() if mode == "live" else None
+        cash = num(state["cash"]) if allocation is None else allocation + pnl - basis
+        equity = None if pending else cash + sum(marks, D(0))
+        budget_free = max(D(0), cash - caps)
+        if allocation is not None:
+            budget_free = max(D(0), min(budget_free, self.account or D(0), allocation - caps - basis))
+        return {"cash": cash, "available": budget_free, "equity": equity, "exposure": basis + caps, "reserved": caps,
+                "realized": pnl, "day": daily if reset_at is None else reported_day,
+                "day_pnl_reset_at": reset_at, "loss_check": loss_check,
+                "daily_loss_limit": loss_limit, "daily_loss_reached": loss_check <= -loss_limit}
+
+    def market_chaos_enabled(self, mode):
+        return self.state(mode).get("pause_during_market_chaos", True)
+
+    def market_chaos_reason(self, mode, market, now):
+        if not self.market_chaos_enabled(mode):
+            return None
+        transition, _ = stock_sessions.adjacent_events(now)
+        if transition is None:
+            return None
+        stamp, exchange, phase = transition
+        settles_after = stamp + MARKET_CHAOS_PAUSE_SECONDS
+        if now < settles_after:
+            return f"Market chaos pause: {exchange} {phase}"
+
+        history = self.reference[market["asset"]]
+        # Extend a window only while successive, complete observations are still volatile.
+        for second in range(int(now), settles_after - 1, -1):
+            stamps = range(second - MARKET_CHAOS_LOOKBACK, second)
+            if not all(stamp in history for stamp in stamps):
+                return None
+            closes = [num(history[stamp]["close"]) for stamp in stamps]
+            low = min(closes)
+            if low <= 0 or (max(closes) - low) * 10_000 < low * MARKET_CHAOS_SWING_BPS:
+                return None
+        return f"Market chaos pause: reference price is still swinging after {exchange} {phase}"
+
+    def require_stable_strategy_entry(self, order, market, now):
+        if order["action"] == "buy" and order["source"] in STRATEGIES:
+            reason = self.market_chaos_reason(order["mode"], market, now)
+            if reason:
+                raise TradeError(reason)
+
+    def validate(self, order):
+        mode, slug = order["mode"], order["slug"]
+        market, book = self.market_orderable(slug)
+        now = self.clock()
+        self.require_stable_strategy_entry(order, market, now)
+        if order["action"] == "buy" and (market_key(market) not in MARKET_KEYS
+                                           or order["source"] in {"reversal", HOURLY_LATE_TREND}):
+            raise TradeError("This market or strategy is retired for new entries")
+        if order["source"] == HOURLY_CASH_OUT and (
+            mode != "paper" or market_key(market) not in RETIRED_HOURLY_KEYS or now - book["time"] > 5
+        ):
+            raise TradeError("1h Late Trend requires a fresh hourly paper order book")
+        if order["action"] == "buy" and order["source"] == LATE_TREND:
+            self.sample_late_trend_confidence(slug, now=now)
+            starts_after = self.late_trend_start_after(mode, market)
+            require_late_trend_window(market, now, starts_after=starts_after)
+            if num(order["limit"]) > LATE_TREND_MAX_PRICE:
+                raise TradeError("Late Trend requires an offer of 98¢ or less")
+            history = self.reference[market["asset"]]
+            end = max(history, default=0)
+            if (not -1 <= now - end <= 5
+                    or late_trend_signal(market, history, now, end, starts_after=starts_after) != order["side"]):
+                raise TradeError("Late Trend entry needs a fresh aligned trend")
+            session = self.automation if mode == "live" else None
+            spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
+            confidence = self.entry_confidence(mode, market, book, order["side"], now)
+            self.late_trend_quote(market, book, order["side"], spread, confidence=confidence,
+                                  now=now, limit=num(order["limit"]), starts_after=starts_after, mode=mode)
+            quantity, price = num(order["qty"]), num(order["limit"])
+            depth = self.late_trend_entry_depth(order, book)
+            if depth < num(market["minimum"]):
+                raise TradeError("Executable offer depth at the entry limit is below the market minimum")
+            if quantity > 0 and confidence <= (break_even := price + fee(quantity, price) / quantity):
+                raise TradeError(f"Estimated win chance must exceed {break_even:.2%} after rounded entry fees")
+            if session and session.late_trend_edge_filter and market_key(market) == late_trend.MARKET and quantity > 0:
+                if depth < quantity:
+                    raise TradeError("Insufficient depth at the entry limit for the checked size")
+                preview_fee = num(order.get("funded_preview_fee", 0))
+                break_even = price + max(preview_fee, fee(quantity, price)) / quantity
+                edge = confidence - break_even
+                if edge < late_trend.MIN_EDGE:
+                    raise TradeError("After-fee edge is below 1¢ per contract")
+                if "decision" in order:
+                    order["decision"]["edge_check"] = {"confidence": confidence, "break_even": break_even, "edge": edge}
+        if order["expiry"] <= now or order["expiry"] > market["end"]:
+            raise TradeError("The order has expired")
+        quantity, limit = num(order["qty"]), num(order["limit"])
+        step, tick = num(market["step"]), num(market["tick"])
+        if not 0 < limit < 1 or limit % tick or quantity < num(market["minimum"]) or quantity % step:
+            raise TradeError("Price or size does not match the market increments")
+        if mode == "live" and (self.demo or self.venue.signer is None or not self.state("live")["account"]):
+            raise TradeError("Connect a verified funded account first")
+        if mode == "live" and any(
+            o["state"] in {"uncertain", "submitting"} and (order["action"] == "buy" or o["slug"] == slug)
+            and not (self.acknowledged_uncertain(o) and o["slug"] != slug)
+            for o in self.active_orders(mode)
+        ):
+            raise TradeError("Reconcile the unresolved funded order first")
+        active = self.active_orders(mode, slug)
+        if active:
+            raise TradeError("Resolve the existing working order for this round first")
+        position = self.state(mode)["positions"].get(slug)
+        if order["action"] == "sell":
+            if not position or position["side"] != order["side"] or quantity > num(position["qty"]):
+                raise TradeError("Sell quantity exceeds the app-managed holding")
+            if order["source"] == AUTO_CASH_OUT:
+                if self.late_trend_hold(position, market, now):
+                    raise TradeError("Late Trend distance qualifies to hold through settlement")
+                bids = self.paper_depth(order, book) if mode == "paper" else levels_for(book, order["side"], "sell")
+                if (order["kind"] != "immediate" or limit < AUTO_CASH_OUT_PRICE or not -1 <= now - book["time"] <= 5
+                        or not bids or bids[0][0] < limit):
+                    raise TradeError("The 99¢ cash-out needs a fresh executable bid at the sell limit")
+                order["send_by"] = min(order["expiry"], book["time"] + 5, book.get("observed", book["time"]) + 5)
+            elif order["source"] == volatility.SOURCE:
+                self.validate_volatility_exit(order, position, market, book)
+            elif order["source"] == LATE_TREND_HEDGE and (
+                mode != "paper" or order["kind"] != "immediate"
+                or (limit, quantity) != self.late_trend_hedge_plan(position, market, book)
+            ):
+                raise TradeError("Late Trend partial hedge conditions changed")
+            return
+        plan = order.get("hypervisor")
+        if plan and mode == "paper":
+            if (not self.state("paper").get("hypervisor_enabled")
+                    or order["source"] not in STRATEGIES):
+                raise TradeError("Paper hypervisor is off")
+            current = self.hypervisor_plan(market, order["source"], order["side"], num(plan["round_budget"]), limit)
+            if current["stage"] != plan["stage"] or reserve(quantity, limit) > num(current["budget"]):
+                raise TradeError("Hypervisor risk allowance changed")
+        if position and not (mode == "paper" and plan and plan["stage"] == "scale" and position["side"] == order["side"]):
+            raise TradeError("Close the current position before opening another entry in this round")
+        if self.state(mode)["halt"] or mode == "live" and not self.live_armed:
+            raise TradeError("Entries are paused")
+        if market["end"] - self.clock() <= 10:
+            raise TradeError("This round is too close to expiry for a new entry")
+        needed = reserve(quantity, limit)
+        totals = self.metrics(mode)
+        if totals["daily_loss_reached"]:
+            raise TradeError("Daily loss limit reached")
+        headroom = self.buying_headroom(mode, totals)
+        execution = order.get("late_trend_execution")
+        if execution and reserve(num(execution["budget_quantity"]), limit) > headroom:
+            raise TradeError("Buying power or exposure headroom is below the Late Trend entry size")
+        if needed > self.per_buy_limit(mode) or needed > headroom:
+            raise TradeError("Order exceeds available buying power or a configured limit")
+        if order["kind"] == "immediate":
+            levels = levels_for(book, order["side"], "buy")
+            if not levels or levels[0][0] > limit:
+                raise TradeError("Current offer is outside the approved price limit")
+
+    def draft(self, body, *, source="manual", scalp_profile=False, sell_quantity=None, buy_depth=None, risk_plan=None):
+        mode, slug = body["mode"], body["slug"]
+        market, book = self.market_orderable(slug)
+        action, side, kind = body["action"], body["side"], body["kind"]
+        step, tick = num(market["step"]), num(market["tick"])
+        resting = kind == "limit"
+        levels = levels_for(book, side, action)
+        if body.get("limit") is not None:
+            limit = num(body["limit"])
+        elif not levels:
+            raise TradeError("No executable depth on this side")
+        elif action == "buy":
+            limit = min(1 - tick, levels[0][0] + tick)
+        else:
+            limit = max(tick, levels[0][0] - 2 * tick)
+        if not 0 < limit < 1 or limit % tick:
+            raise TradeError(f"Price must be between 0 and 1 on the {tick} tick")
+        if action == "buy":
+            budget = num(body["budget"])
+            per_buy = self.per_buy_limit(mode)
+            if not 0 < budget <= per_buy:
+                raise TradeError(f"Enter a trade budget up to ${per_buy:.2f}")
+            quantity = estimate_size(budget, limit, step)
+            if buy_depth is not None:
+                quantity = min(quantity, floor_step(buy_depth, step))
+        else:
+            position = self.state(mode)["positions"].get(slug)
+            if not position:
+                raise TradeError("There is no app-managed position to sell")
+            quantity = (floor_step(num(position["qty"]) * num(body.get("fraction", 1)), step)
+                        if sell_quantity is None else sell_quantity)
+        now = self.clock()
+        order = {
+            "id": str(uuid.uuid4()), "slug": slug, "mode": mode, "key": market_key(market), "side": side,
+            "action": action, "kind": kind, "limit": str(limit), "qty": str(quantity), "created": now,
+            "expiry": int(market["end"] - 2) if resting else min(int(market["end"]), int(now + 18)),
+            "end": market["end"], "source": source, "exits": body.get("exits") or {},
+            "state": "draft", "filled": "0", "gross": "0", "fees": "0", "message": "",
+        }
+        if risk_plan is not None:
+            order["hypervisor"] = risk_plan
+        if scalp_profile:
+            profile = STRATEGY_PROFILES[source]
+            order["post_only"] = True
+            order["scalp_profile"] = True
+            order["entry_min"] = str(profile.min_price)
+            order["entry_max"] = str(profile.max_price)
+            order["expiry"] = min(order["expiry"], int(now + profile.order_lifetime))
+        if action == "buy" and source in STRATEGIES and self.market_chaos_enabled(mode):
+            _, upcoming = stock_sessions.adjacent_events(now)
+            if upcoming:
+                order["expiry"] = min(order["expiry"], upcoming[0])
+        self.validate(order)
+        return order
+
+    async def check_account(self, order, *, balance=None):
+        expected = self.state("live")["positions"].get(order["slug"])
+        expected_net = num(expected["qty"]) * (1 if expected["side"] == "UP" else -1) if expected else D(0)
+        if order["action"] == "buy" and balance is None:
+            balance = await self.venue.balance()
+        remote_net = await self.venue.net(order["slug"])
+        remote_orders = await self.venue.open_ids(order["slug"])
+        if remote_net != expected_net or remote_orders:
+            raise TradeError("Exchange holdings or orders differ from the local journal for this round")
+        if balance is not None:
+            self.update_account_balance(balance)
+        self.validate(order)
+
+    async def preview(self, body):
+        order = self.draft(body)
+        venue_fee = None
+        if order["mode"] == "live":
+            await self.check_account(order)
+            venue_fee = await self.preview_funded(order, manual=True)
+        deadline = min(order["expiry"], int(self.clock()) + 12)
+        if deadline - self.clock() < 2:
+            raise TradeError("Preview became stale. Refresh your order")
+        token = secrets.token_urlsafe(24)
+        self.previews = {k: v for k, v in self.previews.items() if v[0] > self.clock()}
+        self.previews[token] = (deadline, order)
+        qty = num(order["qty"])
+        book = self.books[order["slug"]]
+        levels = self.paper_depth(order, book) if order["mode"] == "paper" else levels_for(book, order["side"], order["action"])
+        chunks = self.cross(order, levels, qty)
+        estimated_gross = sum((q * px for q, px in chunks), D(0))
+        estimated_fee = fee_total(chunks)
+        return {
+            "token": token, "deadline": deadline, "order": order, "estimated_gross": estimated_gross,
+            "estimated_qty": sum((q for q, _ in chunks), D(0)), "estimated_fee": estimated_fee,
+            "venue_fee": venue_fee, "max_cost": reserve(qty, num(order["limit"])),
+            "available": self.metrics(order["mode"])["available"],
+        }
+
+    async def confirm(self, token):
+        item = self.previews.pop(token, None)
+        if not item or self.clock() >= item[0]:
+            raise TradeError("Preview expired or was already used. Review a new order")
+        deadline, order = item
+        self.validate(order)
+        if order["mode"] == "live":
+            await self.check_account(order)
+            if self.clock() >= deadline:
+                raise TradeError("Account check outlasted the approval. Review a new order")
+            order["send_by"] = deadline
+        return await self.submit(order, approved=True)
+
+    async def preview_funded(self, order, *, manual):
+        venue_fee = await self.venue.preview(order, manual=manual)
+        if venue_fee is not None and not manual and order["source"] == LATE_TREND:
+            order["funded_preview_fee"] = str(venue_fee)
+        self.validate(order)
+        if venue_fee is not None and order["action"] == "buy":
+            quantity, price = num(order["qty"]), num(order["limit"])
+            if quantity * price + max(D(0), num(venue_fee)) > reserve(quantity, price):
+                raise TradeError("The venue fee exceeds the local allowance")
+        return venue_fee
+
+    async def submit(self, order, *, approved=False, session=None):
+        mode = order["mode"]
+        if session is not None:
+            self.validate_funded_entry(order, session)
+            order["automation_id"] = session.id
+        elif mode == "live" and order["action"] == "buy" and not approved:
+            raise TradeError("Funded buys require an unexpired user approval")
+        self.validate(order)
+        self.state(mode)["orders"][order["id"]] = order
+        order["state"] = "working" if mode == "paper" else "submitting"
+        order["submitted_at"] = self.clock()
+        label = order.get("trigger", order["source"])
+        self.event(mode, f"{label} · {order['action']} {order['side']} {order['key']}" if "trigger" in order
+                   else f"{label} {order['action']} {order['side']} {order['key']}")
+        self.ledger.save(mode)
+        if mode == "paper":
+            self.paper_match(order, immediate_only=True)
+        else:
+            try:
+                placement = await self.venue.place(order)
+                order["acknowledged_at"] = self.clock()
+                order["venue_id"] = placement.id
+                order["state"] = "submitted"
+            except (VenueError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
+                order["state"] = "rejected" if isinstance(exc, VenueError) and exc.definite_rejection else "uncertain"
+                order["message"] = str(exc)
+                if order["state"] == "uncertain":
+                    self.state(mode)["halt"] = True
+                    self.event(mode, "Funded order outcome unknown. Entries paused pending reconciliation")
+                    self.stop_funded_automation("Uncertain exchange order")
+                elif session is not None and not exc.reasons & {"LOCAL_DEADLINE_PASSED", "POST_ONLY_WOULD_CROSS"}:
+                    self.stop_funded_automation("Exchange rejected an automated order")
+            self.ledger.save(mode)
+            if order["state"] == "submitted" and placement.final_report is not None:
+                try:
+                    self.apply_order_report(order, placement.id, placement.final_report)
+                except (ValueError, KeyError, ArithmeticError, TypeError):
+                    self.event(mode, "Order receipt needs confirmation from the exchange status endpoint")
+                    self.ledger.save(mode)
+        return order
+
+    @staticmethod
+    def cross(order, levels, quantity, *, strict=False):
+        limit = num(order["limit"])
+        direction = 1 if order["action"] == "buy" else -1
+        result = []
+        for price, size in levels:
+            difference = (price - limit) * direction
+            if difference > 0 or strict and difference == 0:
+                break
+            used = min(size, quantity)
+            if used > 0:
+                result.append((used, price))
+                quantity -= used
+            if quantity <= 0:
+                break
+        return result
+
+    def paper_match(self, order, *, immediate_only=False):
+        if order["state"] not in {"working", "partial"}:
+            return
+        now = self.clock()
+        if order["kind"] == "immediate" and not immediate_only:
+            order["state"], order["message"] = "canceled", "Interrupted IOC canceled; conditions will be rechecked"
+            self.ledger.save("paper")
+            return
+        if not immediate_only and self.retired_entry(order):
+            order["state"], order["message"] = "canceled", "Entry feature retired"
+            self.ledger.save("paper")
+            return
+        if now >= order["expiry"]:
+            order["state"] = "expired"
+            self.ledger.save("paper")
+            return
+        try:
+            market, book = self.market_orderable(order["slug"])
+        except TradeError as exc:
+            if order["kind"] == "immediate":
+                order["state"], order["message"] = "canceled", str(exc)
+                self.ledger.save("paper")
+            return
+        if order["action"] == "buy" and order["source"] in STRATEGY_PROFILES:
+            reason = self.market_chaos_reason("paper", market, now)
+            if reason:
+                order["state"], order["message"] = "canceled", reason
+                self.ledger.save("paper")
+                return
+        state = self.state("paper")
+        if not immediate_only and order.get("hypervisor"):
+            plan = order["hypervisor"]
+            fraction, reason = hypervisor.entry(self.hypervisor_sample(market), order["side"], plan["stage"])
+            totals = self.metrics("paper")
+            remaining = reserve(num(order["qty"]) - num(order["filled"]), num(order["limit"]))
+            cancel = None
+            if not state.get("hypervisor_enabled") or not self.running[order["source"]] or state["halt"]:
+                cancel = "Strategy or managed entries paused"
+            elif remaining > totals["daily_loss_limit"] + totals["loss_check"] or totals["exposure"] > self.exposure_limit("paper"):
+                cancel = "Remaining order exceeds current risk headroom"
+            elif (reference := self.paper_hypervisor_reference_balance()) is not None and (
+                    remaining > reference * fraction):
+                cancel = "Reference balance allowance decreased"
+            elif plan.get("reference_balance") is not None and reference is None and (
+                    remaining > num(plan["round_budget"]) * fraction):
+                cancel = "Reference balance cleared"
+            elif fraction < num(plan["fraction"]):
+                cancel = reason if not fraction else "Size allowance decreased"
+            elif plan["stage"] == "scale":
+                held = state["positions"].get(order["slug"])
+                bids = self.paper_depth({**order, "action": "sell"}, book)
+                bid = next((px for px, depth in bids if depth > 0), D(0))
+                if not held or bid <= num(held["basis"]) / num(held["qty"]):
+                    cancel = "Position is no longer profitable at the bid"
+            if cancel:
+                order["state"], order["message"] = "canceled", f"Hypervisor canceled remaining entry: {cancel}"
+                self.ledger.save("paper")
+                return
+        if (not immediate_only and self.paper_scalp_guard and order.get("scalp_profile")
+                and order["source"] == "scalp" and order["action"] == "buy"):
+            history = self.reference[market["asset"]]
+            latest = max(history, default=0)
+            previous = history.get(latest - 5)
+            if previous is None or not -1 <= now - latest <= 5:
+                if book["time"] > order.get("last_book_time", 0):
+                    order["last_book_time"] = book["time"]
+                    self.ledger.save("paper")
+                return
+            move = history[latest]["close"] - previous["close"]
+            if move * (1 if order["side"] == "UP" else -1) < 0:
+                order["state"] = "canceled"
+                order["message"] = "Five-second index momentum reversed before the maker fill"
+                self.event("paper", f"{order['key']} scalp {order['side']} · {order['message']}")
+                self.ledger.save("paper")
+                return
+        if immediate_only:
+            order["submitted_book_time"] = book["time"]
+            if order.get("post_only"):
+                offers = levels_for(book, order["side"], "buy")
+                if offers and offers[0][0] <= num(order["limit"]):
+                    order["state"], order["message"] = "rejected", "Maker order would cross"
+                self.ledger.save("paper")
+                return
+        elif order["kind"] == "limit" and book["time"] <= max(
+            order.get("submitted_book_time", 0), order.get("submitted_at", order["created"])
+        ) or order.get("last_book_time") == book["time"]:
+            return
+        depth_store = state["spent_depth"]
+        slug = order["slug"]
+        current = depth_store.get(slug)
+        if not current or current["time"] != book["time"]:
+            current = depth_store[slug] = {"time": book["time"], "levels": {}}
+        if len(depth_store) > 24:
+            oldest = min(depth_store, key=lambda key: depth_store[key]["time"])
+            if oldest != slug:
+                depth_store.pop(oldest)
+        available = self.paper_depth(order, book)
+        left = num(order["qty"]) - num(order["filled"])
+        maker = not immediate_only and order["kind"] == "limit"
+        chunks = self.cross(order, available, left, strict=maker)
+        qty = sum((q for q, _ in chunks), D(0))
+        if qty:
+            for amount, px in chunks:
+                key = paper_liquidity_key(order, px)
+                current["levels"][key] = str(num(current["levels"].get(key, "0")) + amount)
+            gross = qty * num(order["limit"]) if maker else sum((q * px for q, px in chunks), D(0))
+            fees = D(0) if maker else fee_total(chunks)
+            self.apply_fill(order, qty, gross, fees)
+        order["last_book_time"] = book["time"]
+        filled = num(order["filled"])
+        if filled == num(order["qty"]):
+            order["state"] = "filled"
+        elif order["kind"] == "immediate":
+            order["state"] = "canceled"
+            order["message"] = "IOC remainder canceled" if filled else "No fill at the approved price"
+        elif filled:
+            order["state"] = "partial"
+        self.ledger.save("paper")
+
+    def paper_depth(self, order, book):
+        current = self.state("paper")["spent_depth"].get(order["slug"])
+        spent = current["levels"] if current and current["time"] == book["time"] else {}
+        return [(px, max(D(0), size - num(spent.get(paper_liquidity_key(order, px), "0"))))
+                for px, size in levels_for(book, order["side"], order["action"])]
+
+    def apply_fill(self, order, quantity, gross, fees):
+        mode, slug = order["mode"], order["slug"]
+        state = self.state(mode)
+        position = state["positions"].get(slug)
+        if order["action"] == "buy":
+            if position and position["side"] != order["side"]:
+                raise TradeError("Fill would cross the local position")
+            if not position:
+                position = state["positions"][slug] = {
+                    "slug": slug, "key": order["key"], "side": order["side"], "end": order["end"],
+                    "qty": "0", "basis": "0", "entry_gross": "0", "source": order["source"], "high": "0",
+                    "exits": order["exits"], "opened_at": self.clock(),
+                }
+                if mode == "paper" and order.get("hypervisor"):
+                    position["hypervisor"] = True
+                if order.get("scalp_profile"):
+                    position["scalp_opened_at"] = self.clock()
+                if order.get("late_trend_rug_test"):
+                    position["late_trend_rug_test"] = True
+                if order.get("late_trend_slow_reversal"):
+                    position["late_trend_slow_reversal"] = True
+                if mode == "paper" and order.get("late_trend_hedge"):
+                    position["late_trend_hedge"] = True
+            position["qty"] = str(num(position["qty"]) + quantity)
+            position["basis"] = str(num(position["basis"]) + gross + fees)
+            position["entry_gross"] = str(num(position["entry_gross"]) + gross)
+            state["cash"] = str(num(state["cash"]) - gross - fees)
+        else:
+            if order["source"] in {"Slow-reversal trim", "Slow-reversal exit"}:
+                if (not position or quantity > num(position["qty"])
+                    or num(position.get("slow_trim_filled", "0")) + quantity > num(position.get("slow_trim_target", "0"))):
+                    raise TradeError("Slow-reversal fill exceeds its recorded target")
+                position["slow_trim_filled"] = str(num(position.get("slow_trim_filled", "0")) + quantity)
+            if order["source"] == LATE_TREND_HEDGE:
+                position["late_trend_hedged"] = True
+            self.dispose(mode, slug, quantity, gross, fees, order["source"])
+        for key, value in (("filled", quantity), ("gross", gross), ("fees", fees)):
+            order[key] = str(num(order[key]) + value)
+
+    def dispose(self, mode, slug, quantity, gross, fees, reason, *, closed_at=None):
+        state = self.state(mode)
+        position = state["positions"].get(slug)
+        if not position or not 0 < quantity <= num(position["qty"]):
+            raise TradeError("Exit exceeds the app-managed holding")
+        old_qty = num(position["qty"])
+        basis = num(position["basis"]) * quantity / old_qty
+        entry = num(position["entry_gross"]) / old_qty
+        if closed_at is None:
+            closed_at = self.clock()
+        opened_at = position.get("opened_at")
+        state["blotter"].append({
+            "time": closed_at, "slug": slug, "key": position["key"], "side": position["side"],
+            "qty": str(quantity), "entry": str(entry), "exit": str(gross / quantity),
+            "fees": str(basis - entry * quantity + fees), "pnl": str(gross - fees - basis),
+            "source": position["source"], "reason": reason,
+            "held_seconds": round(max(0, closed_at - opened_at), 2) if opened_at is not None else None,
+        })
+        state["cash"] = str(num(state["cash"]) + gross - fees)
+        if quantity == old_qty:
+            del state["positions"][slug]
+        else:
+            position["qty"] = str(old_qty - quantity)
+            position["basis"] = str(num(position["basis"]) - basis)
+            position["entry_gross"] = str(num(position["entry_gross"]) - entry * quantity)
+
+    async def reconcile(self, order, candidate=None):
+        known_id = order.get("venue_id")
+        if known_id and candidate and known_id != candidate:
+            raise TradeError("This order already has a different exchange ID")
+        venue_id = candidate or known_id
+        if not venue_id and order["state"] == "uncertain":
+            venue_id = await self.venue.find_order_id(order)
+        if not venue_id:
+            return
+        if not known_id and any(o is not order and o.get("venue_id") == venue_id
+                                for o in self.state("live")["orders"].values()):
+            raise TradeError("An existing order already owns that exchange ID")
+        prior = (order["state"], order["filled"])
+        self.apply_order_report(order, venue_id, await self.venue.get(order, venue_id), recovered=not known_id)
+        if not known_id:
+            self.order_recovery_poll.pop(order["id"], None)
+            self.event("live", f"{order['key']} {order['action']} {order['side']} recovered from exchange · {order['state']}")
+            self.ledger.save("live")
+        if order["source"] == volatility.SOURCE and prior != (order["state"], order["filled"]):
+            self.event("live", f"{order['key']} {order['side']} · {volatility.SOURCE} · reconciled {order['state']}, "
+                       f"filled {order['filled']} of {order['qty']}")
+            self.ledger.save("live")
+
+    def apply_order_report(self, order, venue_id, report, *, recovered=False):
+        status, filled, price, fees = report
+        delta = filled - num(order["filled"])
+        total = filled * price
+        if delta < 0:
+            raise TradeError("Venue fill quantity regressed")
+        if order["source"] in {"Slow-reversal trim", "Slow-reversal exit", volatility.SOURCE, knn_exit.SOURCE} and filled > num(order["qty"]):
+            raise TradeError(f"{order['source']} fill exceeds the submitted quantity")
+        if delta == 0 and (total != num(order["gross"]) or fees != num(order["fees"])):
+            raise TradeError("Venue changed a previously journaled fill")
+        if delta:
+            gross = total - num(order["gross"])
+            floor = num(order["limit"])
+            if not 0 < gross < delta or (order["action"] == "buy" and total > filled * floor
+                                          or order["action"] == "sell" and total < filled * floor):
+                raise TradeError("Venue fill is inconsistent with the approved price")
+            self.apply_fill(order, delta, gross, fees - num(order["fees"]))
+        order["venue_id"], order["state"], order["message"] = venue_id, status, ""
+        if recovered:
+            order["recovered"] = True
+        order.pop("lookup_missing", None)
+        if delta and order.get("scalp_profile"):
+            minimum = num(order.get("entry_min", ".91"))
+            maximum = num(order.get("entry_max", ".97"))
+            if not minimum <= gross / delta <= maximum:
+                self.state("live")["halt"] = True
+                order["message"] = "Automated entry filled outside its price band"
+                self.event("live", order["message"])
+                self.stop_funded_automation(order["message"])
+        if order.get("automation_id"):
+            signal = self.funded_signals.get((order["key"], order["source"]))
+            if signal and signal["slug"] == order["slug"]:
+                signal["status"] = f"Funded {status}"
+            if status == "rejected" and self.automation and self.automation.id == order["automation_id"]:
+                self.stop_funded_automation("Exchange rejected an automated order")
+        self.ledger.save("live")
+
+    async def cancel(self, mode, order_id):
+        order = self.state(mode)["orders"].get(order_id)
+        if not order or order["state"] not in ACTIVE:
+            raise TradeError("That order is no longer working")
+        if mode == "paper":
+            order["state"] = "canceled"
+        elif order.get("venue_id"):
+            await self.venue.cancel(order)
+            order["message"] = "Cancel requested, awaiting exchange confirmation"
+        else:
+            raise TradeError("An unknown exchange order cannot be canceled from the terminal")
+        self.ledger.save(mode)
+
+    async def halt(self, mode, value):
+        if value:
+            self.state(mode)["halt"] = True
+            if mode == "live":
+                self.live_armed = False
+                self.stop_funded_automation("Funded entries paused")
+            self.event(mode, "Entries paused. Open exits remain enabled")
+            self.ledger.save(mode)
+            for order in self.active_orders(mode):
+                if order["action"] == "buy":
+                    try:
+                        await self.cancel(mode, order["id"])
+                    except (TradeError, VenueError) as exc:
+                        self.event(mode, f"Cancellation pending: {exc}")
+        else:
+            if mode == "live":
+                if self.demo or self.venue.signer is None or not self.state(mode)["account"]:
+                    raise TradeError("Connect a verified funded account first")
+                if any(o["state"] in {"uncertain", "submitting"} and not self.acknowledged_uncertain(o)
+                       for o in self.active_orders(mode)):
+                    raise TradeError("Reconcile the unresolved funded order first")
+                self.update_account_balance(await self.venue.balance())
+                self.live_armed = True
+            self.state(mode)["halt"] = False
+            self.event(mode, "Entries enabled")
+        self.ledger.save(mode)
+
+    def update_book(self, book):
+        slug = book["slug"]
+        old = self.books.get(slug)
+        if old and (old["time"] > book["time"]
+                    or old["time"] == book["time"] and old == book):
+            return
+        if old and old["time"] == book["time"]:
+            same_snapshot = old["open"] == book["open"] and old["bid"] == book["bid"] and old["ask"] == book["ask"]
+            if same_snapshot and quote_age(old, self.clock()) < quote_age(book, self.clock()):
+                return
+        self.books[slug] = book
+        if book["bid"] and book["ask"]:
+            bid, ask = book["bid"][0][0], book["ask"][0][0]
+            point = (book["time"], (bid + ask) / 2)
+            if not old or old["time"] != book["time"]:
+                self.midpoints[slug].append(point)
+            if book["open"] and bid < ask:
+                recent = self.range_midpoints[slug]
+                if recent and int(recent[-1][0]) == int(point[0]):
+                    recent[-1] = point
+                else:
+                    recent.append(point)
+        self.record("book", book)
+        self.sample_late_trend_confidence(slug)
+
+    def update_reference(self, series):
+        for asset, points in series.items():
+            history = self.reference[asset]
+            for point in points:
+                stamp = point["time"]
+                if history.get(stamp) != point:
+                    history[stamp] = point
+                    self.record("reference", {"asset": asset, **point})
+            if history:
+                cutoff = max(history) - 1800
+                for stamp in list(history):
+                    if stamp < cutoff:
+                        del history[stamp]
+            self.sample_late_trend_confidence(self.active.get(f"{asset}-15"))
+
+    def record(self, kind, data):
+        if kind == "settlement":
+            now = self.clock()
+            self.ledger.prices.settle(data["slug"], data["payout"], now)
+            self.ledger.late_trend_timing.finish(now, LATE_TREND_CLOSE_BUFFER)
+            self.ledger.late_trend_timing.settle(data["slug"], data["payout"], now)
+        if self.knn and kind == "settlement":
+            self.knn.settle(data["slug"], data["payout"], self.clock())
+        if self.late_trend_journal and kind == "settlement":
+            self.ledger.late_trend.settle(data["slug"], data["payout"])
+        if not self.recording:
+            return
+        if kind == "settlement" and data["slug"] in self.recorded_settlements:
+            return
+        try:
+            with self.recording.open("a", encoding="utf-8") as stream:
+                stream.write(jsonify({"received": self.clock(), "kind": kind, "data": data}) + "\n")
+        except OSError as exc:
+            if not self.recording_failed:
+                log.warning("Market recording unavailable: %s", exc)
+                self.recording_failed = True
+            return
+        self.recording_failed = False
+        if kind == "settlement":
+            self.recorded_settlements.add(data["slug"])
+
+    async def maintain(self):
+        async with self.lock:
+            self.ledger.late_trend_timing.finish(self.clock(), LATE_TREND_CLOSE_BUFFER)
+            if self.venue.signer is not None:
+                for order in self.active_orders("live"):
+                    discovery = not order.get("venue_id")
+                    if discovery and order["state"] != "uncertain":
+                        continue
+                    polls, delay = (self.order_recovery_poll, 60) if discovery else (self.order_poll, 3)
+                    if self.clock() < polls.get(order["id"], 0):
+                        continue
+                    polls[order["id"]] = self.clock() + delay
+                    try:
+                        if discovery:
+                            async with asyncio.timeout(5):
+                                await self.reconcile(order)
+                        else:
+                            await self.reconcile(order)
+                    except (TimeoutError, ValueError, VenueError, KeyError, ArithmeticError, TypeError) as exc:
+                        missing = isinstance(exc, VenueError) and exc.status == 404 and order["state"] in {"submitted", "partial", "working"}
+                        if missing:
+                            if order.get("lookup_missing"):
+                                self.order_poll[order["id"]] = self.clock() + 15
+                            order["lookup_missing"] = True
+                        message = (f"{order['key']} order lookup returned HTTP 404; retrying status and reserving exposure."
+                                   if missing else "Order recovery lookup timed out; retrying."
+                                   if isinstance(exc, TimeoutError) else f"Order reconciliation waiting: {exc}")
+                        if order.get("message") != message:
+                            order["message"] = message
+                            self.event("live", message)
+                            self.ledger.save("live")
+            for order in self.active_orders("paper"):
+                self.paper_match(order)
+            for mode in ("paper", "live"):
+                for position in list(self.state(mode)["positions"].values()):
+                    await self.manage_position(mode, position)
+            for mode, slug in list(self.volatility_positions):
+                if slug not in self.state(mode)["positions"]:
+                    del self.volatility_positions[mode, slug]
+                    self.volatility_next_attempt.pop((mode, slug), None)
+            for slug in list(self.active.values()):
+                self.sample_late_trend_confidence(slug)
+                await self.evaluate(slug)
+            self.observe_late_trend()
+            await self.evaluate_funded()
+            await self.cancel_paused_funded_entries()
+
+    def late_trend_confidence(self, market, book, side, now, *, market_weight=late_trend.BASE_MARKET_WEIGHT):
+        history = self.reference[market["asset"]]
+        index_up = late_trend.up_probability(history, market["target"], market["end"], now)
+        forecast = late_trend.market_adjusted_probability(index_up, late_trend.market_midpoint(book),
+                                                         market_weight=market_weight)
+        return late_trend.side_probability(forecast, side)
+
+    def paper_trend_test_applies(self, market):
+        return market_key(market) in {"BTC-15", "ETH-15"} and self.paper_late_trend_momentum()
+
+    def entry_confidence(self, mode, market, book, side, now):
+        if mode == "paper" and self.paper_trend_test_applies(market):
+            history = self.reference[market["asset"]]
+            if not late_trend.confirms_direction(history, side, now):
+                return None
+            if market_key(market) == late_trend.MARKET:
+                return self.late_trend_confidence(market, book, side, now, market_weight=late_trend.PAPER_MARKET_WEIGHT)
+        return self.late_trend_confidence(market, book, side, now)
+
+    def sample_late_trend_confidence(self, slug, *, now=None):
+        market = self.markets.get(slug)
+        if not market or market["minutes"] != LATE_TREND_MINUTES:
+            return
+        key = market_key(market)
+        if self.active.get(key) != slug:
+            return
+        now = self.clock() if now is None else now
+        timing = self.ledger.late_trend_timing
+        history = self.reference.get(market["asset"], {})
+        if hypervisor.supported(market):
+            timing.start(market, history, now)
+        book = self.books.get(slug)
+        if (not late_trend_window_open(market, now, starts_after=0) or not usable_book(book, now)
+                or now - book["time"] > 5):
+            self.late_trend_streaks.pop(key, None)
+            self.paper_trend_streaks.pop(key, None)
+            return
+        latest = max(history, default=0)
+        side = late_trend_signal(market, history, now, latest, starts_after=0) if -1 <= now - latest <= 5 else None
+        confidence = self.late_trend_confidence(market, book, side, now) if side else None
+        source_times = latest, book["time"]
+        threshold = late_trend_threshold(market["end"] - now)
+        self.update_confidence_streak(self.late_trend_streaks, key, slug, side, confidence, threshold, now, source_times)
+        if self.paper_trend_test_applies(market):
+            paper_confidence = self.entry_confidence("paper", market, book, side, now) if side else None
+            self.update_confidence_streak(self.paper_trend_streaks, key, slug, side, paper_confidence, threshold,
+                                          now, source_times)
+        if slug in timing.observations and (0 <= now - latest <= 5 and 0 <= now - book["time"] <= 5
+                and 0 <= now - book.get("observed", book["time"]) <= 5 and reference_window(history, latest)
+                and late_trend.market_midpoint(book) is not None):
+            self.observe_late_trend_timing(market, book, side, confidence, now)
+
+    def observe_late_trend_timing(self, market, book, side, confidence, now):
+        candidate = None
+        earliest = late_trend_timing.STARTS[0]
+        if side and confidence is not None and confidence > late_trend_threshold(market["end"] - now):
+            try:
+                price = self.late_trend_quote(market, book, side, DEFAULT_STRATEGY_SPREAD,
+                                              confidence=confidence, now=now, starts_after=earliest)
+            except TradeError:
+                pass
+            else:
+                minimum = num(market["minimum"])
+                available = sum((size for level, size in levels_for(book, side, "buy") if level <= price), D(0))
+                cost = price + max(FEE * price * (1 - price), fee(minimum, price) / minimum)
+                if available >= minimum and confidence > cost:
+                    streak = self.late_trend_streaks[market_key(market)]
+                    eligible_through = streak.latest - LATE_TREND_STABLE_SECONDS - market["start"]
+                    candidate = (side, float(cost), eligible_through)
+        self.ledger.late_trend_timing.observe(market["slug"], now - market["start"], candidate=candidate)
+
+    @staticmethod
+    def update_confidence_streak(streaks, key, slug, side, confidence, threshold, now, source_times):
+        if confidence is None or confidence <= threshold:
+            streaks[key] = ConfidenceStreak(slug, side, None, now, source_times)
+            return
+        previous = streaks.get(key)
+        same_round = previous and previous.slug == slug
+        # Reusing cached inputs cannot start or extend a streak as the threshold falls.
+        if same_round and previous.source_times == source_times:
+            if previous.side != side and previous.started is not None:
+                streaks[key] = ConfidenceStreak(slug, side, None, now, source_times)
+            return
+        continuous = (same_round and previous.side == side and previous.started is not None
+                      and 0 <= now - previous.latest <= LATE_TREND_SAMPLE_GAP)
+        started = previous.started if continuous else now
+        streaks[key] = ConfidenceStreak(slug, side, started, now, source_times)
+
+    def late_trend_stable_seconds(self, market, side, now, *, starts_after=DEFAULT_LATE_TREND_START, mode="live"):
+        streaks = self.paper_trend_streaks if mode == "paper" and self.paper_trend_test_applies(market) else self.late_trend_streaks
+        streak = streaks.get(market_key(market))
+        if (streak and streak.started is not None and streak.slug == market["slug"] and streak.side == side
+                and 0 <= now - streak.latest <= LATE_TREND_SAMPLE_GAP):
+            return max(0, streak.latest - max(streak.started, market["start"] + starts_after))
+        return 0
+
+    def late_trend_quote(self, market, book, side, spread, *, confidence, now=None, limit=None,
+                         starts_after=DEFAULT_LATE_TREND_START, mode="live"):
+        now = self.clock() if now is None else now
+        require_late_trend_window(market, now, starts_after=starts_after)
+        if not usable_book(book, now):
+            raise TradeError("Waiting for a fresh, open order book for this round")
+        if now - book["time"] > 5:
+            raise TradeError("No recent exchange book update for this signal")
+        asks, bids = (levels_for(book, side, action) for action in ("buy", "sell"))
+        if not asks:
+            raise TradeError("No offer for the Late Trend side")
+        price = asks[0][0]
+        if not bids or not 0 < price - bids[0][0] <= min(spread, MAX_STRATEGY_SPREAD):
+            raise TradeError("No two-sided quote within the strategy spread limit")
+        if price > LATE_TREND_MAX_PRICE:
+            raise TradeError("Late Trend requires an offer of 98¢ or less")
+        if limit is not None and price > limit:
+            raise TradeError("Entry offer rose above the checked limit")
+        if mode == "paper" and self.paper_trend_test_applies(market) and not late_trend.confirms_direction(
+                self.reference[market["asset"]], side, now):
+            raise TradeError("Waiting for the 10-second index move to confirm the trend")
+        if confidence is None:
+            raise TradeError("Waiting for enough fresh index data to estimate win probability")
+        threshold = late_trend_threshold(market["end"] - now)
+        if confidence <= threshold:
+            raise TradeError("Estimated win chance is at or below the current threshold")
+        worst_price = price if limit is None else limit
+        required = worst_price + FEE * worst_price * (1 - worst_price)
+        if confidence <= required:
+            raise TradeError(f"Estimated win chance must exceed {required:.2%} at the entry limit")
+        if self.late_trend_stable_seconds(market, side, now, starts_after=starts_after, mode=mode) < LATE_TREND_STABLE_SECONDS:
+            raise TradeError(f"Waiting for {LATE_TREND_STABLE_SECONDS} continuous seconds above the threshold")
+        return price
+
+    def strategy_quote(self, market, book, side, spread, *, strategy):
+        now = self.clock()
+        if now >= strategy_deadline(market, strategy):
+            raise TradeError("Round is near close")
+        if not -1 <= now - book["time"] <= 5:
+            raise TradeError("No recent exchange book update for this signal")
+        asks, bids = (levels_for(book, side, action) for action in ("buy", "sell"))
+        profile = STRATEGY_PROFILES[strategy]
+        if not asks or not bids or bids[0][1] < 4 or asks[0][0] - bids[0][0] > min(spread, MAX_STRATEGY_SPREAD):
+            raise TradeError("Spread or displayed depth outside strategy limits")
+        tick = num(market["tick"])
+        price = min(bids[0][0] + tick, asks[0][0] - tick)
+        if not profile.min_price <= price <= profile.max_price:
+            raise EntryPriceOutsideBand(price, profile)
+        if strategy == "range_scalp":
+            prices = range_prices(self.range_midpoints[market["slug"]], now, side)
+            if len(prices) < 8:
+                raise TradeError("Too few recent range quotes")
+            target = floor_step(min(RANGE_MAX_TARGET, median(prices[:-3]) - tick), tick)
+            if target - price < RANGE_MIN_MOVE:
+                raise TradeError("Range target is less than 8¢ above the maker bid")
+        else:
+            target = D(".98") if price <= D(".95") else D(".99")
+        if target % tick or target - price - FEE * (price * (1 - price) + target * (1 - target)) < SCALP_MIN_NET:
+            raise TradeError("Target leaves less than 1¢ estimated net per contract")
+        stop = floor_step(price - D(".05"), tick)
+        return price, {"stop": str(stop), "take": str(target), "timed": RANGE_CLOSE_BUFFER if strategy == "range_scalp" else 25}
+
+    def late_trend_edge(self, book, order, win):
+        requested = num(order["qty"])
+        chunks = self.cross(order, self.paper_depth(order, book), requested) if requested > 0 else []
+        quantity = sum((q for q, _ in chunks), D(0))
+        gross = sum((q * px for q, px in chunks), D(0))
+        break_even = (gross + fee_total(chunks)) / quantity if quantity else None
+        edge = win - break_even if win is not None and break_even is not None else None
+        if win is None:
+            reason = "Waiting for enough fresh index data to estimate probability"
+        elif requested <= 0:
+            reason = "Paper size is below the market minimum"
+        elif quantity < requested:
+            reason = "Insufficient depth at the current order limit for the paper size"
+        elif edge < late_trend.MIN_EDGE:
+            reason = "After-fee edge is below 1¢ per contract"
+        else:
+            reason = None
+        return {"probability": win, "break_even": break_even, "edge": edge, "requested": requested,
+                "available": quantity, "reason": reason}
+
+    def late_trend_entry_depth(self, order, book):
+        levels = (self.paper_depth(order, book) if order["mode"] == "paper"
+                  else levels_for(book, order["side"], "buy"))
+        return sum((size for price, size in levels if price <= num(order["limit"])), D(0))
+
+    def late_trend_decision(self, market):
+        now, slug = self.clock(), market["slug"]
+        starts_after = self.late_trend_start_after("paper", market)
+        history = self.reference.get("BTC", {})
+        index_up = late_trend.up_probability(history, market["target"], market["end"], now)
+        latest = max(history, default=0)
+        signal = (late_trend_signal(market, history, now, latest, starts_after=starts_after)
+                  if -1 <= now - latest <= 5 else None)
+        side = signal or (None if index_up is None else "UP" if index_up >= .5 else "DOWN")
+        book = self.books.get(slug)
+        fresh = usable_book(book, now) and now - book["time"] <= 5
+        market_mid = late_trend.market_midpoint(book) if fresh else None
+        momentum_test = self.paper_trend_test_applies(market)
+        weight = late_trend.PAPER_MARKET_WEIGHT if momentum_test else late_trend.BASE_MARKET_WEIGHT
+        forecast = late_trend.market_adjusted_probability(index_up, market_mid, market_weight=weight)
+        confidence = late_trend.side_probability(forecast, side)
+        price, estimate = None, {}
+        sizing = self.paper_late_trend_sizing(confidence, late_trend_threshold(market["end"] - now))
+        budget = sizing["budget"]
+        sizing_skip = None
+        if fresh:
+            offers = levels_for(book, side, "buy") if side else []
+            if offers:
+                price = offers[0][0]
+                requested = estimate_size(budget, price, num(market["step"]))
+                order = {"slug": slug, "side": side, "qty": requested, "limit": price, "action": "buy"}
+                estimate = self.late_trend_edge(book, order, confidence)
+                if requested < num(market["minimum"]):
+                    estimate["reason"] = ("Dynamic paper size is below the market minimum"
+                                          if sizing["enabled"] else "Paper size is below the market minimum")
+                    if sizing["enabled"]:
+                        sizing_skip = estimate["reason"]
+        if not late_trend_window_open(market, now, starts_after=starts_after):
+            remaining = market["end"] - now
+            reason = ("Entry window has closed" if remaining <= LATE_TREND_CLOSE_BUFFER else
+                      f"Entry window opens {elapsed_label(starts_after)} into the round")
+        elif not fresh:
+            reason = "Waiting for a fresh, open order book for this round"
+        elif not -1 <= now - latest <= 5:
+            reason = "Waiting for a fresh index reading"
+        elif not signal:
+            reason = "Waiting for the required trend to align with the price to beat"
+        else:
+            try:
+                self.late_trend_quote(market, book, side, self.spread, confidence=confidence, now=now,
+                                      starts_after=starts_after, mode="paper")
+                reason = None
+            except TradeError as exc:
+                reason = str(exc)
+        filtered = self.paper_late_trend_filter()
+        return {"time": now, "model": late_trend.PAPER_TREND_MODEL if momentum_test else late_trend.MODEL,
+                "filter_enabled": filtered, "budget": budget,
+                "late_trend_sizing": sizing,
+                "side": side, "price": price, "index_probability_up": index_up,
+                "probability_up": float(forecast) if forecast is not None else None, "probability": confidence,
+                "market_mid": market_mid, **estimate,
+                "reason": reason or sizing_skip or (estimate.get("reason") if filtered else None),
+                "baseline_ready": reason is None}
+
+    def observe_late_trend(self):
+        if not self.late_trend_journal or not (slug := self.active.get(late_trend.MARKET)):
+            return
+        market = self.markets[slug]
+        if market["end"] - market["start"] != 900:
+            return
+        if slug != self.checkpoint_slug:
+            self.checkpoint_slug = slug
+            self.saved_checkpoints = self.ledger.late_trend.checkpoints(slug)
+        now = self.clock()
+        left = market["end"] - now
+        for checkpoint in late_trend.CHECKPOINTS:
+            if checkpoint in self.saved_checkpoints or left > checkpoint:
+                continue
+            if left <= checkpoint - late_trend.CHECKPOINT_GRACE:
+                row = {"time": None, "model": late_trend.MODEL, "reason": "Checkpoint missed"}
+            else:
+                row = self.late_trend_decision(market)
+                book = self.books.get(slug)
+                row["book"] = {**book, "bid": book["bid"][:8], "ask": book["ask"][:8]} if book else None
+                row["target"] = market["target"]
+            self.ledger.late_trend.save(slug, market["end"], checkpoint, row)
+            self.saved_checkpoints.add(checkpoint)
+
+    def draft_strategy_entry(self, mode, slug, name, side, budget, price, exits, *, risk_plan=None):
+        late = name == LATE_TREND
+        if late and budget < CENT:
+            raise TradeError("Balance-based order budget is under 1¢")
+        depth = requested = None
+        if late:
+            market, book = self.market_orderable(slug)
+            requested = estimate_size(budget, price, num(market["step"]))
+            needed = reserve(requested, price)
+            if needed > self.buying_headroom(mode, self.metrics(mode)):
+                raise TradeError("Buying power or exposure headroom is below the Late Trend entry size")
+            probe = {"mode": mode, "slug": slug, "side": side, "action": "buy", "limit": price}
+            depth = self.late_trend_entry_depth(probe, book)
+        order = self.draft({
+            "mode": mode, "slug": slug, "side": side, "action": "buy", "kind": "immediate" if late else "limit",
+            "budget": budget, "limit": price, "exits": exits,
+        }, source=name, scalp_profile=not late, buy_depth=depth if mode == "live" else None, risk_plan=risk_plan)
+        if late:
+            order["late_trend_execution"] = {"displayed_depth": str(depth),
+                                             "budget_quantity": str(requested)}
+            if mode == "paper":
+                order["expiry"] = min(order["expiry"], strategy_deadline(self.markets[slug], name))
+                if self.paper_trend_test_applies(market):
+                    order["late_trend_model"] = late_trend.PAPER_TREND_MODEL
+                if self.paper_late_trend_hedge():
+                    order["late_trend_hedge"] = True
+            if self.late_trend_rug_test(mode):
+                order["late_trend_rug_test"] = True
+            if ((mode == "paper" and self.paper_slow_reversal()) or
+                (mode == "live" and self.automation and self.automation.late_trend_slow_reversal)):
+                order["late_trend_slow_reversal"] = True
+        return order
+
+    def funded_strategy_budget(self, session, market, book, strategy, side):
+        budget = min(session.budget, self.per_buy_limit("live"))
+        if strategy == LATE_TREND:
+            now = self.clock()
+            confidence = self.late_trend_confidence(market, book, side, now)
+            budget = self.late_trend_budget("live", session.late_trend_percent, budget)
+            budget = self.late_trend_sizing(budget, confidence, late_trend_threshold(market["end"] - now),
+                                            session.late_trend_dynamic_sizing)["budget"]
+        return budget
+
+    def validate_funded_entry(self, order, session):
+        self.check_funded_session(session)
+        slug, strategy = order["slug"], order["source"]
+        late = strategy == LATE_TREND
+        kind, maker_only = ("immediate", False) if late else ("limit", True)
+        budget = self.late_trend_budget("live", session.late_trend_percent, session.budget) if late else session.budget
+        if (order["mode"] != "live" or order["action"] != "buy" or order["kind"] != kind
+            or bool(order.get("post_only")) != maker_only or bool(order.get("scalp_profile")) != maker_only
+            or bool(order.get("late_trend_rug_test")) != (late and session.late_trend_rug_test)
+            or bool(order.get("late_trend_slow_reversal")) != (late and session.late_trend_slow_reversal)
+            or order["key"] not in session.markets or strategy not in session.strategies
+            or reserve(num(order["qty"]), num(order["limit"])) > budget):
+            raise TradeError("Order is outside the armed funded strategy settings")
+        if self.funded_round_attempted(slug):
+            raise TradeError("Funded automation already attempted an entry in this round")
+        if self.funded_entry_waiting(slug):
+            raise TradeError("Wait for the previous funded order to finish reconciling")
+        market, book = self.market_orderable(order["slug"])
+        self.require_stable_strategy_entry(order, market, self.clock())
+        plan = order.get("hypervisor")
+        if bool(plan) != session.hypervisor_cap:
+            raise TradeError("Order differs from the armed hypervisor setting")
+        if session.hypervisor_cap:
+            base = self.funded_strategy_budget(session, market, book, strategy, order["side"])
+            current = self.hypervisor_allowance("live", market, order["side"], "entry", base, num(order["limit"]),
+                                                reference=session.hypervisor_reference_balance, require_full_size=late)
+            if reserve(num(order["qty"]), num(order["limit"])) > min(num(current["budget"]), num(plan["budget"])):
+                raise TradeError("Funded hypervisor cap decreased during order checks")
+        history = self.reference[market["asset"]]
+        if not late:
+            signal = strategy_signals(market, history, self.midpoints[slug], self.clock(),
+                                      range_midpoints=self.range_midpoints[slug]).get(strategy)
+            if signal != order["side"]:
+                raise TradeError("Strategy signal changed during order checks")
+            current_price, exits = self.strategy_quote(market, book, signal, session.max_spread, strategy=strategy)
+            if current_price != num(order["limit"]) or exits != order["exits"]:
+                raise TradeError("Entry quote changed during order checks")
+            if order["expiry"] > self.clock() + STRATEGY_PROFILES[strategy].order_lifetime:
+                raise TradeError("Maker order would outlast its authorized window")
+        elif order["exits"]:
+            raise TradeError("Late Trend entries cannot include maker exits")
+        if order["expiry"] > session.expires:
+            raise TradeError("Order would outlast the authorized session")
+        order["send_by"] = min(order["expiry"], session.expires, strategy_deadline(market, strategy),
+                               book["time"] + 5, book.get("observed", book["time"]) + 5, max(history) + 5)
+        if session.hypervisor_cap:
+            # Price freshness and clock-based multipliers can change before the signed request leaves.
+            checked = current["sample"]
+            order["send_by"] = min(order["send_by"], checked["reference_time"] + 5, market["end"] - 30,
+                                   (int(checked["time"]) // 60 + 1) * 60)
+
+    @staticmethod
+    def retired_entry(order):
+        return order["action"] == "buy" and (
+            order["key"] in RETIRED_MARKET_KEYS or order["source"] in {"manual", "reversal", HOURLY_LATE_TREND}
+        )
+
+    async def cancel_paused_funded_entries(self):
+        session = self.automation
+        for order in self.active_orders("live"):
+            entry_session = order.get("automation_id")
+            now = self.clock()
+            retired = self.retired_entry(order) and order["kind"] == "limit"
+            if ((not retired and (not entry_session or not order.get("post_only"))) or not order.get("venue_id")
+                or now >= order["expiry"] or now - order.get("cancel_requested_at", 0) < 3):
+                continue
+            market = self.markets.get(order["slug"])
+            chaos = self.market_chaos_reason("live", market, now) if market else None
+            session_active = session and session.id == entry_session and now < session.expires
+            if session_active and not retired and not chaos:
+                continue
+            reason = "Entry feature retired" if retired else chaos if session_active else "Automation stopped"
+            order["cancel_requested_at"] = now
+            try:
+                async with asyncio.timeout(3):
+                    await self.cancel("live", order["id"])
+            except VenueError as exc:
+                order["message"] = f"{reason}. Cancellation awaiting exchange: {exc}"
+                self.ledger.save("live")
+            except TimeoutError:
+                order["message"] = f"{reason}. Cancellation confirmation timed out."
+                self.ledger.save("live")
+
+    async def evaluate_funded(self):
+        session = self.automation
+        if session is None:
+            return
+        try:
+            self.check_funded_session(session)
+        except TradeError:
+            return
+        if self.funded_entry_waiting():
+            return
+        for key in sorted(session.markets):
+            slug = self.active.get(key)
+            market = self.markets.get(slug)
+            if not market:
+                continue
+            starts_after = self.late_trend_start_after("live", market)
+            history = self.reference[market["asset"]]
+            signals = strategy_signals(market, history, self.midpoints[slug], self.clock(),
+                                       range_midpoints=self.range_midpoints[slug],
+                                       late_trend_start_after=starts_after)
+            for name in STRATEGIES:
+                if name not in session.strategies:
+                    continue
+                side = signals.get(name)
+                if side is None:
+                    previous = self.funded_signals.get((key, name))
+                    if previous and previous["slug"] == slug and previous["status"].startswith(("Skipped", "Waiting")):
+                        previous["status"] = "Signal cooled"
+                        previous.pop("maker_bid", None)
+                        previous.pop("confidence", None)
+                    continue
+                if self.funded_round_attempted(slug):
+                    break
+                scan = (key, name)
+                if self.clock() < self.next_funded_scan.get(scan, 0):
+                    continue
+                candidate = {"slug": slug, "side": side, "name": name, "key": key, "time": self.clock()}
+                try:
+                    _, book = self.market_orderable(slug)
+                    if name == LATE_TREND:
+                        now = self.clock()
+                        confidence = candidate["confidence"] = self.late_trend_confidence(market, book, side, now)
+                        price = self.late_trend_quote(market, book, side, session.max_spread, confidence=confidence,
+                                                      now=now, starts_after=starts_after)
+                        exits = {}
+                    else:
+                        price, exits = self.strategy_quote(market, book, side, session.max_spread, strategy=name)
+                    self.next_funded_scan[scan] = self.clock() + 6
+                    async with asyncio.timeout(5):
+                        balance = None
+                        if name == LATE_TREND:
+                            balance = await self.venue.balance()
+                            self.update_account_balance(balance)
+                            market, book = self.market_orderable(slug)
+                            now = self.clock()
+                            candidate["time"] = now
+                            confidence = candidate["confidence"] = self.late_trend_confidence(market, book, side, now)
+                            price = self.late_trend_quote(
+                                market, book, side, session.max_spread, confidence=confidence, now=now,
+                                starts_after=starts_after,
+                            )
+                        budget = self.funded_strategy_budget(session, market, book, name, side)
+                        plan = None
+                        if session.hypervisor_cap:
+                            plan = self.hypervisor_allowance("live", market, side, "entry", budget, price,
+                                                            reference=session.hypervisor_reference_balance,
+                                                            require_full_size=name == LATE_TREND)
+                            budget = num(plan["budget"])
+                        order = self.draft_strategy_entry("live", slug, name, side, budget, price, exits, risk_plan=plan)
+                        order["decision"] = {
+                            "time": candidate["time"], "book_time": book["time"],
+                            "book_observed": book.get("observed"), "confidence": candidate.get("confidence"),
+                            "budget": str(budget), "session_budget": str(session.budget),
+                            "start_after": starts_after, "fee_coefficient": str(FEE),
+                            "max_spread": str(session.max_spread),
+                        }
+                        order["expiry"] = min(order["expiry"], int(session.expires))
+                        self.validate_funded_entry(order, session)
+                        await self.check_account(order, balance=balance)
+                        if session.hypervisor_cap:
+                            self.validate_funded_entry(order, session)
+                        await self.preview_funded(order, manual=False)
+                    order = await self.submit(order, session=session)
+                    candidate["status"] = f"Funded {order['state']}"
+                except EntryPriceOutsideBand as exc:
+                    candidate.update(status=str(exc), maker_bid=str(exc.price))
+                except VenueError as exc:
+                    if exc.status in {401, 403}:
+                        self.stop_funded_automation("Exchange denied automated account access")
+                    candidate["status"] = f"Skipped · {exc}"
+                except TimeoutError:
+                    candidate["status"] = "Skipped · signed order checks timed out"
+                except (ValueError, KeyError, ArithmeticError, TypeError) as exc:
+                    candidate["status"] = f"Skipped · {exc}"
+                previous = self.funded_signals.get(scan, {})
+                self.funded_signals[scan] = candidate
+                if (previous.get("slug"), previous.get("side"), previous.get("status")) != (slug, side, candidate["status"]):
+                    self.event("live", f"{key} {name} {side} · {candidate['status']}",
+                               key=key, slug=slug, end=market["end"], session=session.id,
+                               decision="skipped" if candidate["status"].startswith("Skipped") else "order")
+                    self.ledger.save("live")
+                if self.automation is not session or self.funded_entry_waiting():
+                    return
+
+    def volatility_bid(self, mode, position, market, book, limit):
+        if not -1 <= self.clock() - book["time"] <= volatility.FRESH_SECONDS:
+            raise TradeError("Waiting for a fresh executable bid")
+        probe = {"slug": position["slug"], "side": position["side"], "action": "sell"}
+        levels = self.paper_depth(probe, book) if mode == "paper" else levels_for(book, position["side"], "sell")
+        available = [(px, size) for px, size in levels if px >= limit and size > 0]
+        if not available or sum((size for _, size in available), D(0)) < num(market["minimum"]):
+            raise TradeError("Insufficient executable bid depth at the sell limit")
+        return available[0][0]
+
+    def validate_volatility_exit(self, order, position, market, book):
+        mode = order["mode"]
+        if mode == "live":
+            self.require_funded_volatility_armed()
+        settings = self.volatility_settings[mode]
+        reading = self.volatility_reading(mode, position)
+        if (not settings.enabled or position["key"] not in (*MARKET_KEYS, *RETIRED_SHORT_KEYS) or order["kind"] != "immediate"
+                or reading.count < settings.confirmation):
+            raise TradeError("Volatility cash-out needs a current confirmed adverse spike")
+        if any(previous["source"] == volatility.SOURCE and previous["slug"] == order["slug"]
+               and previous["volatility"]["book_time"] >= book["time"]
+               for previous in self.state(mode)["orders"].values()):
+            raise TradeError("Waiting for a new book after the previous volatility cash-out")
+        limit = num(order["limit"])
+        bid = self.volatility_bid(mode, position, market, book, limit)
+        if limit < bid - 2 * num(market["tick"]):
+            raise TradeError("Volatility cash-out limit is more than two ticks below the executable bid")
+        order["volatility"] = {"stamp": reading.stamp, "ratio": reading.ratio, "adverse_bps": reading.adverse_bps,
+                               "count": reading.count, "bid": str(bid), "quantity": order["qty"],
+                               "book_time": book["time"]}
+        order["send_by"] = min(order["expiry"], book["time"] + volatility.FRESH_SECONDS,
+                               book.get("observed", book["time"]) + volatility.FRESH_SECONDS,
+                               reading.stamp + volatility.FRESH_SECONDS)
+        if self.clock() >= order["send_by"]:
+            raise TradeError("Volatility cash-out quote or reference signal expired")
+
+    def late_trend_hold(self, position, market, now):
+        threshold = {"BTC": D("150"), "ETH": D("6")}.get(market["asset"])
+        if position["source"] != LATE_TREND or threshold is None:
+            return False
+        history = self.reference[market["asset"]]
+        stamp = max(history, default=0)
+        if not 0 <= now - stamp <= 5:
+            return False
+        try:
+            distance = num(history[stamp]["close"]) - num(market["target"])
+            return distance * (1 if position["side"] == "UP" else -1) > threshold
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            return False
+
+    def late_trend_hedge_plan(self, position, market, book):
+        if (not position.get("late_trend_hedge") or position.get("late_trend_hedged")
+            or position["source"] != LATE_TREND or market_key(market) not in {"BTC-15", "ETH-15"}
+            or not hypervisor.supported(market)):
+            return None
+        sample = self.hypervisor_sample(market)
+        direction = 1 if position["side"] == "UP" else -1
+        if sample["issue"] or any(direction * sample[key] >= 0 for key in (
+            "distance_bps", "index_bps_s", "contract_cents_s",
+        )):
+            return None
+        probe = {"slug": position["slug"], "side": position["side"], "action": "sell"}
+        bids = [(price, size) for price, size in self.paper_depth(probe, book) if size > 0]
+        holding = num(position["qty"])
+        if not bids or num(position["entry_gross"]) / holding - bids[0][0] < LATE_TREND_HEDGE_DROP:
+            return None
+        tick, step = num(market["tick"]), num(market["step"])
+        floor = (LATE_TREND_HEDGE_FLOOR / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+        limit = max(floor, bids[0][0] - 2 * tick)
+        depth = sum((size for price, size in bids if price >= limit), D(0))
+        quantity = floor_step(min(holding / 2, depth), step)
+        if quantity >= num(market["minimum"]):
+            return limit, quantity
+        return None
+
+    def primary_exit(self, mode, position, market, book, bid, now, cash_out, rug_test):
+        high = max(bid, num(position["high"]))
+        if high != num(position["high"]):
+            position["high"] = str(high)
+            self.ledger.save(mode)
+        cash_out = cash_out and not self.late_trend_hold(position, market, now)
+        trigger = AUTO_CASH_OUT if cash_out else exit_trigger(position["exits"], bid, high, position["end"] - now)
+        if "scalp_opened_at" in position:
+            trigger = self.scalp_exit(position, book, bid, trigger)
+        if (not trigger and position["source"] == "range_scalp"
+                and now - position["scalp_opened_at"] >= RANGE_MAX_HOLD):
+            trigger = "Max hold"
+        if not trigger and rug_test and -1 <= now - book["time"] <= 5:
+            if "rug_cashout_at" not in position and late_trend_rug_detected(
+                market, position, self.reference[market["asset"]], now, bid,
+            ):
+                position["rug_cashout_at"] = now
+                self.event(mode, f"{position['key']} {position['side']} · Rug cash-out triggered")
+                self.ledger.save(mode)
+            if "rug_cashout_at" in position:
+                trigger = "Rug cash-out"
+        return trigger
+
+    async def try_volatility_exit(self, mode, position, reading, market, book, levels, rug_test):
+        slug, now = position["slug"], self.clock()
+        active = self.active_orders(mode, slug)
+        if active:
+            status = "Awaiting reconciliation" if mode == "live" else "Blocked"
+            self.update_volatility_status(mode, position, reading, status, "An order already owns this round")
+            return True
+        if now < max(self.last_exit.get((mode, slug), 0), self.volatility_next_attempt.get((mode, slug), 0)):
+            if self.volatility_positions.get((mode, slug), {}).get("status") != "Triggered":
+                self.update_volatility_status(mode, position, reading, "Blocked", "Waiting after an exit attempt")
+            return True
+        tick = num(market["tick"])
+        limit = max(tick, levels[0][0] - 2 * tick)
+        quantity = floor_step(num(position["qty"]), num(market["step"]))
+        bid = None
+        try:
+            bid = self.volatility_bid(mode, position, market, book, limit)
+            order = self.draft({"mode": mode, "slug": slug, "side": position["side"], "action": "sell",
+                                "kind": "immediate", "limit": limit}, source=volatility.SOURCE)
+        except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
+            self.update_volatility_status(mode, position, reading, "Blocked", str(exc), bid=bid, quantity=quantity)
+            return False
+        self.volatility_next_attempt[mode, slug] = now + 5
+        self.update_volatility_status(mode, position, reading, "Triggered", "Executable bid available",
+                                      bid=bid, quantity=quantity)
+        try:
+            if mode == "live":
+                await self.check_account(order)
+                market, book = self.market_orderable(slug)
+                now = self.clock()
+                top_bid = levels_for(book, position["side"], "sell")[0][0]
+                cash_out = top_bid >= AUTO_CASH_OUT_PRICE and -1 <= now - book["time"] <= 5
+                competing = self.primary_exit(mode, position, market, book, top_bid, now, cash_out, rug_test)
+                if competing:
+                    raise TradeError(f"{competing} has priority")
+            await self.submit(order)
+        except (ValueError, VenueError, ArithmeticError, TypeError, KeyError) as exc:
+            self.update_volatility_status(mode, position, reading, "Blocked", str(exc), bid=bid, quantity=quantity)
+            return True
+        status = ("Awaiting reconciliation" if order["state"] in ACTIVE else
+                  "Blocked" if order["state"] == "rejected" else "Triggered")
+        outcome = f"{order['state'].capitalize()}, filled {order['filled']} of {order['qty']}"
+        self.update_volatility_status(mode, position, reading, status, outcome,
+                                      bid=num(order["volatility"]["bid"]), quantity=quantity)
+        return True
+
+    def position_settlement(self, mode, position, *, now, has_active_order):
+        if now < position["end"]:
+            return None
+        if has_active_order:
+            return {"status": "Awaiting order reconciliation", "detail": "An order for this round is still unresolved."}
+        if mode == "live" and position.get("settlement_pending"):
+            detail = ("Connect the funded account to verify settlement." if self.venue.signer is None
+                      else position.get("settlement_issue", ResolutionCheck.UNAVAILABLE))
+            return {"status": "Awaiting account reconciliation", "detail": detail}
+        return {"status": "Awaiting settlement", "detail": "PolySniper15m is waiting to verify the exchange payout."}
+
+    async def manage_position(self, mode, position):
+        slug, now = position["slug"], self.clock()
+        if now >= position["end"]:
+            if self.active_orders(mode, slug) or now < self.settlement_attempts.get((mode, slug), 0):
+                return
+            self.settlement_attempts[mode, slug] = now + 20
+            try:
+                payout = await self.venue.settlement(slug)
+            except (VenueError, ValueError, ArithmeticError, TypeError, KeyError):
+                return
+            if payout is None:
+                return
+            quantity = num(position["qty"])
+            held_payout = payout if position["side"] == "UP" else 1 - payout
+            recovered_entry = False
+            if mode == "live":
+                check = ResolutionCheck.UNAVAILABLE
+                if self.venue.signer is not None:
+                    turnover = {"BID": D(0), "ASK": D(0)}
+                    for order in self.state(mode)["orders"].values():
+                        if order["slug"] == slug:
+                            filled = num(order["filled"])
+                            turnover[yes_side(order)] += filled
+                            if filled and order["action"] == "buy" and order.get("recovered"):
+                                recovered_entry = True
+                    try:
+                        async with asyncio.timeout(3):
+                            check = await self.venue.check_resolution(
+                                slug, quantity if position["side"] == "UP" else -quantity,
+                                turnover["BID"], turnover["ASK"], held_payout, recovered_entry=recovered_entry,
+                            )
+                    except (TimeoutError, VenueError, ValueError, ArithmeticError, TypeError, KeyError):
+                        check = ResolutionCheck.UNAVAILABLE
+                if check != ResolutionCheck.CONFIRMED:
+                    self.settlement_attempts[mode, slug] = now + 120
+                    pending = position.get("settlement_pending", False)
+                    if not pending:
+                        self.event(mode, f"{position['key']} settlement awaiting account reconciliation",
+                                   key=position["key"], slug=slug)
+                    if not pending or position.get("settlement_issue") != check:
+                        position["settlement_pending"] = True
+                        position["settlement_issue"] = check.value
+                        self.ledger.save(mode)
+                    return
+            settlement_time = {"closed_at": position["end"]} if recovered_entry else {}
+            self.dispose(mode, slug, quantity, quantity * held_payout, D(0), "Settlement", **settlement_time)
+            self.ledger.save(mode)
+            self.record("settlement", {"slug": slug, "payout": payout})
+            return
+        if (mode == "paper" and position["source"] == HOURLY_LATE_TREND
+                and await self.manage_hourly_cash_out(position)):
+            return
+        rug_test = position["source"] == LATE_TREND and position.get("late_trend_rug_test")
+        slow_test = position["source"] == LATE_TREND and position.get("late_trend_slow_reversal")
+        hedge_test = mode == "paper" and position.get("late_trend_hedge") and not position.get("late_trend_hedged")
+        reading = None
+        settings = self.volatility_settings[mode]
+        if settings.enabled and position["key"] in (*MARKET_KEYS, *RETIRED_SHORT_KEYS):
+            sample = self.volatility_reading(mode, position)
+            if sample.count >= settings.confirmation:
+                reading = sample
+            else:
+                self.update_volatility_status(mode, position, sample, "Monitoring", sample.reason)
+        if mode == "live" and self.venue.signer is None:
+            if reading:
+                self.update_volatility_status(mode, position, reading, "Blocked", "Funded account is disconnected")
+            return
+        try:
+            market, book = self.market_orderable(slug)
+            levels = levels_for(book, position["side"], "sell")
+            if not levels:
+                if reading:
+                    self.update_volatility_status(mode, position, reading, "Blocked", "No bid on the held side")
+                return
+            bid = levels[0][0]
+            cash_out = bid >= AUTO_CASH_OUT_PRICE and -1 <= now - book["time"] <= 5
+            risk_stop = None
+            if mode == "paper" and position.get("hypervisor") and self.state(mode).get("hypervisor_enabled"):
+                average = num(position["entry_gross"]) / num(position["qty"])
+                available = self.paper_depth({"slug": slug, "action": "sell", "side": position["side"]}, book)
+                risk_bid = next((px for px, depth in available if depth > 0), None)
+                if risk_bid is not None:
+                    risk_stop = hypervisor.stop_reason(self.hypervisor_sample(market), position["side"], risk_bid, average)
+            if (not risk_stop and not cash_out and not position["exits"] and not rug_test and not slow_test
+                and not hedge_test and not reading and not (mode == "paper" and self.paper_knn_enabled)):
+                return
+            trigger = self.primary_exit(mode, position, market, book, bid, now, cash_out, rug_test)
+            if risk_stop and not trigger:
+                trigger = hypervisor.STOP
+            if reading:
+                if trigger:
+                    self.update_volatility_status(mode, position, reading, "Blocked", f"{trigger} has priority")
+                elif await self.try_volatility_exit(mode, position, reading, market, book, levels, rug_test):
+                    return
+            slow_qty = None
+            if not trigger and slow_test and -1 <= now - book["time"] <= 5 and late_trend_slow_detected(market, position, self.reference[market["asset"]], now, bid):
+                remaining = floor_step(num(position["qty"]), num(market["step"]))
+                probe = {"slug": slug, "side": position["side"], "action": "sell"}
+                available = self.paper_depth(probe, book) if mode == "paper" else levels
+                tick = num(market["tick"])
+                floor = (D(".20") / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+                depth = sum((size for px, size in available if px >= floor), D(0))
+                if remaining >= num(market["minimum"]) and depth >= remaining:
+                    slow_qty, trigger = remaining, "Slow-reversal exit"
+            knn_limit = None
+            if (not trigger and mode == "paper" and self.paper_knn_enabled and position["key"] in (*MARKET_KEYS, *RETIRED_MARKET_KEYS)
+                    and 0 <= now - book["time"] <= 5 and not self.active_orders(mode, slug)):
+                knn_limit = self.knn_exit_limit(position, market, book, now)
+                if knn_limit is not None:
+                    trigger = knn_exit.SOURCE
+            hedge = self.late_trend_hedge_plan(position, market, book) if hedge_test and not trigger else None
+            if hedge:
+                trigger = LATE_TREND_HEDGE
+            if not trigger or (now < self.last_exit.get((mode, slug), 0)
+                               and trigger != "Rug cash-out"):
+                return
+            self.last_exit[mode, slug] = now + 5
+            active = self.active_orders(mode, slug)
+            if active:
+                for order in active:
+                    if order["kind"] == "limit" and order["state"] != "uncertain":
+                        await self.cancel(mode, order["id"])
+                return
+            draft = {
+                "mode": mode, "slug": slug, "side": position["side"], "action": "sell", "kind": "immediate",
+            }
+            if trigger == hypervisor.STOP:
+                draft["limit"] = str(risk_bid)
+            if knn_limit is not None:
+                draft["limit"] = str(knn_limit)
+            if hedge:
+                draft["limit"] = str(hedge[0])
+            if slow_qty is not None:
+                tick = num(market["tick"])
+                draft["limit"] = str((D(".20") / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
+            if trigger == AUTO_CASH_OUT:
+                tick = num(market["tick"])
+                draft["limit"] = str((AUTO_CASH_OUT_PRICE / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
+            elif trigger == "Take profit" and "scalp_opened_at" in position:
+                draft["limit"] = position["exits"]["take"]
+            order = self.draft(draft, source=trigger, sell_quantity=hedge[1] if hedge else slow_qty)
+            if trigger == hypervisor.STOP:
+                order.update(trigger=trigger, trigger_bid=risk_bid, hypervisor_reason=risk_stop)
+            if position["source"] == HOURLY_LATE_TREND:
+                order.update(trigger=trigger, trigger_bid=bid)
+            if mode == "live":
+                await self.check_account(order)
+                if slow_qty is not None:
+                    market, book = self.market_orderable(slug)
+                    levels = levels_for(book, position["side"], "sell")
+                    now = self.clock()
+                    if (not levels or not -1 <= now - book["time"] <= 5
+                        or not late_trend_slow_detected(market, position, self.reference[market["asset"]], now, levels[0][0])
+                        or sum((size for px, size in levels if px >= num(order["limit"])), D(0)) < slow_qty
+                        or rug_test and ("rug_cashout_at" in position or late_trend_rug_detected(
+                            market, position, self.reference[market["asset"]], now, levels[0][0]))):
+                        raise TradeError("Slow-reversal conditions changed during account verification")
+            if slow_qty is not None:
+                filled = position.setdefault("slow_trim_filled", "0")
+                position["slow_trim_target"] = str(num(filled) + slow_qty)
+                self.ledger.save(mode)
+            await self.submit(order)
+        except (TradeError, VenueError, ArithmeticError, TypeError, KeyError) as exc:
+            if reading:
+                self.update_volatility_status(mode, position, reading, "Blocked", str(exc))
+            if self.clock() < self.last_exit.get((mode, slug), 0):
+                message = f"Exit waiting for {position['key']}: {exc}"
+                if not self.state(mode)["events"] or self.state(mode)["events"][-1]["message"] != message:
+                    self.event(mode, message)
+                    self.ledger.save(mode)
+
+    def knn_exit_limit(self, position, market, book, now):
+        side = position["side"]
+        sample = knn_exit.features(self.reference[market["asset"]], market, now)
+        if sample is None:
+            return
+        order = {"slug": market["slug"], "action": "sell", "side": side, "limit": market["tick"]}
+        quantity = num(position["qty"])
+        chunks = self.cross(order, self.paper_depth(order, book), quantity)
+        if not chunks or sum(q for q, _ in chunks) != quantity:
+            return
+        net = sum(q * price for q, price in chunks) - fee_total(chunks)
+        minute, vector = sample
+        if self.knn.observe(market, side, minute, vector, float(net / quantity), now) and net > num(position["basis"]):
+            return chunks[-1][1]
+
+    def scalp_exit(self, position, book, bid, trigger):
+        if trigger != "Stop loss":
+            position.pop("scalp_adverse", None)
+            return trigger
+        stop, stamp = num(position["exits"]["stop"]), book["time"]
+        if bid <= stop - SCALP_HARD_STOP_GAP:
+            return trigger
+        adverse = position.get("scalp_adverse")
+        if not adverse or stamp - adverse["last"] > 5:
+            adverse = position["scalp_adverse"] = {"first": stamp, "last": stamp}
+        adverse["last"] = max(adverse["last"], stamp)
+        if (stamp - adverse["first"] >= SCALP_STOP_CONFIRM and
+            stamp - position["scalp_opened_at"] >= SCALP_STOP_GRACE):
+            return trigger
+        return exit_trigger({k: v for k, v in position["exits"].items() if k != "stop"},
+                            bid, num(position["high"]), position["end"] - self.clock())
+
+    async def manage_hourly_cash_out(self, position):
+        slug, side = position["slug"], position["side"]
+        triggered = "hourly_cash_out_bid" in position
+        try:
+            market, book = self.market_orderable(slug)
+        except TradeError:
+            return triggered
+        if self.clock() - book["time"] > 5:
+            return triggered
+        probe = {"slug": slug, "side": side, "action": "sell"}
+        bids = [(px, size) for px, size in self.paper_depth(probe, book) if size > 0]
+        if not bids or (not triggered and bids[0][0] > HOURLY_EXIT_BID):
+            return triggered
+        if not triggered:
+            position["hourly_cash_out_bid"] = str(bids[0][0])
+            self.ledger.save("paper")
+        active = self.active_orders("paper", slug)
+        for order in active:
+            if order["kind"] == "limit" and order["state"] in {"working", "partial"}:
+                await self.cancel("paper", order["id"])
+        if self.active_orders("paper", slug):
+            return True
+        # Scope retries to the held side for journals with an older opposite-side entry.
+        prior = [o for o in self.state("paper")["orders"].values()
+                 if o["slug"] == slug and o["side"] == side and o["source"] == HOURLY_CASH_OUT]
+        if prior and book["time"] <= prior[-1]["trigger_book_time"]:
+            return True
+        quantity = num(position["qty"])
+        remaining = quantity
+        limit = bids[-1][0]
+        for price, depth in bids:
+            limit = price
+            remaining -= depth
+            if remaining <= 0:
+                break
+        if quantity < num(market["minimum"]) or quantity % num(market["step"]):
+            return True
+        try:
+            order = self.draft({"mode": "paper", **probe, "kind": "immediate", "limit": limit},
+                               source=HOURLY_CASH_OUT, sell_quantity=quantity)
+            order.update(trigger=HOURLY_CASH_OUT if not prior else "1h Late Trend 45¢ cash-out retry",
+                         trigger_book_time=book["time"], trigger_bid=bids[0][0] if prior else position["hourly_cash_out_bid"])
+            await self.submit(order)
+        except TradeError:
+            # If the quote expired while drafting, recheck on the next tick.
+            pass
+        return True
+
+    async def evaluate(self, slug):
+        try:
+            market, book = self.market_orderable(slug)
+        except TradeError:
+            return
+        if market_key(market) not in MARKET_KEYS:
+            return
+        starts_after = self.late_trend_start_after("paper", market)
+        signals = strategy_signals(market, self.reference[market["asset"]], self.midpoints[slug], self.clock(),
+                                   range_midpoints=self.range_midpoints[slug], late_trend_start_after=starts_after)
+        for name in STRATEGIES:
+            side = signals.get(name)
+            key = market_key(market)
+            if name == LATE_TREND and self.late_trend_comparison_market and key != self.late_trend_comparison_market:
+                continue
+            ident = (slug, name)
+            previous = self.signals.get((key, name))
+            if side is None:
+                if previous and previous["slug"] == slug and (
+                    previous["status"].startswith(("Candidate", "Skipped", "Waiting"))
+                ):
+                    previous["status"] = "Signal cooled"
+                    previous.pop("maker_bid", None)
+                    previous.pop("confidence", None)
+                    previous.pop("late_trend_sizing", None)
+                continue
+            candidate = {"slug": slug, "side": side, "name": name, "key": key, "time": self.clock(), "status": "Candidate"}
+            if not self.running[name] and name != LATE_TREND:
+                self.signals[key, name] = candidate
+                continue
+            managed = self.state("paper").get("hypervisor_enabled", False) and hypervisor.supported(market)
+            if ident in self.signal_keys and not managed:
+                continue
+            try:
+                if name == LATE_TREND:
+                    now = self.clock()
+                    confidence = candidate["confidence"] = self.entry_confidence("paper", market, book, side, now)
+                    price = self.late_trend_quote(market, book, side, self.spread, confidence=confidence,
+                                                  now=now, starts_after=starts_after, mode="paper")
+                    threshold = late_trend_threshold(market["end"] - now)
+                    sizing = self.paper_late_trend_sizing(confidence, threshold)
+                    if sizing["enabled"]:
+                        candidate["late_trend_sizing"] = sizing
+                    exits = {}
+                    if not self.running[name]:
+                        self.signals[key, name] = candidate
+                        continue
+                if not managed and any(o["slug"] == slug and o["source"] in STRATEGIES for o in self.state("paper")["orders"].values()):
+                    raise TradeError("A strategy already entered this round")
+                if name != LATE_TREND:
+                    price, exits = self.strategy_quote(market, book, side, self.spread, strategy=name)
+                if name == LATE_TREND and self.late_trend_eligible is not None:
+                    self.late_trend_eligible.add(slug)
+                if name == "scalp" and self.paper_scalp_guard:
+                    tick = num(market["tick"])
+                    target = num(exits["take"])
+                    stress_exit = max(tick, num(exits["stop"]) - SCALP_HARD_STOP_GAP - tick)
+                    net_reward = target - price - FEE * target * (1 - target)
+                    stressed_loss = price - stress_exit + FEE * stress_exit * (1 - stress_exit)
+                    if net_reward < stressed_loss:
+                        raise TradeError("Net target gain is smaller than the stressed stop loss")
+                if name == LATE_TREND:
+                    budget = sizing["budget"]
+                    if sizing["enabled"] and estimate_size(budget, price, num(market["step"])) < num(market["minimum"]):
+                        raise TradeError("Dynamic paper size is below the market minimum")
+                else:
+                    budget = min(D(3), self.per_buy_limit("paper"))
+                plan = self.hypervisor_plan(market, name, side, budget, price) if managed else None
+                if plan:
+                    budget = num(plan["budget"])
+                order = self.draft_strategy_entry("paper", slug, name, side, budget, price, exits, risk_plan=plan)
+                if name == LATE_TREND:
+                    order["late_trend_sizing"] = sizing
+                    if self.paper_eth15_entry_guard and key == "ETH-15":
+                        entry_reserve = reserve(num(order["qty"]), num(order["limit"]))
+                        if entry_reserve > ETH_15_PAPER_ENTRY_CAP:
+                            candidate.update(limit=order["limit"], quantity=order["qty"], entry_reserve=entry_reserve)
+                            raise TradeError(f"ETH-15 paper entry reserve exceeds ${ETH_15_PAPER_ENTRY_CAP:.2f}")
+                    if key == late_trend.MARKET and self.paper_late_trend_filter():
+                        edge = self.late_trend_edge(book, order, confidence)
+                        if edge["reason"]:
+                            raise TradeError(edge["reason"])
+                await self.submit(order)
+                self.signal_keys.add(ident)
+                candidate["status"] = f"Paper {order['state']}"
+            except EntryPriceOutsideBand as exc:
+                candidate.update(status=str(exc), maker_bid=str(exc.price))
+            except TradeError as exc:
+                candidate["status"] = f"Skipped · {exc}"
+            self.signals[key, name] = candidate
+            if self.running[name] and (not previous or (previous["slug"], previous["side"], previous["status"])
+                                       != (slug, side, candidate["status"])):
+                self.event("paper", f"{key} {name} {side} · {candidate['status']}")
+                self.ledger.save("paper")
+        self.signal_keys = {k for k in self.signal_keys if k[0] in self.active.values()}
+
+
+def paper_liquidity_key(order, price):
+    # Opposing outcome actions consume the same underlying YES side.
+    yes_price = price if order["side"] == "UP" else 1 - price
+    return f"{yes_side(order)}:{yes_price.normalize()}"
+
+
+def fee_total(chunks):
+    gross_fees = sum((FEE * q * px * (1 - px) for q, px in chunks), D(0))
+    rounded = sum((fee(q, px) for q, px in chunks), D(0))
+    return min(rounded, gross_fees.quantize(CENT, rounding=ROUND_HALF_EVEN))
+
+
+def exit_trigger(exits, bid, high, seconds_left):
+    if exits.get("stop") and bid <= num(exits["stop"]):
+        return "Stop loss"
+    if exits.get("trail") and high - bid >= num(exits["trail"]):
+        return "Trailing stop"
+    if exits.get("take") and bid >= num(exits["take"]):
+        return "Take profit"
+    if exits.get("timed") and seconds_left <= exits["timed"]:
+        return "Timed exit"
+    return None
+
+
+def range_prices(midpoints, now, side):
+    return [price if side == "UP" else 1 - price
+            for stamp, price in midpoints if now - RANGE_LOOKBACK <= stamp <= now + 1]
+
+
+def reference_window(history, end):
+    try:
+        return [history[t]["close"] for t in range(end - RANGE_LOOKBACK, end + 1)]
+    except KeyError:
+        return []
+
+
+def late_trend_slow_detected(market, position, history, now, bid):
+    if market["asset"] not in {"BTC", "ETH"} or market["end"] - market["start"] != 900:
+        return False
+    if num(position["entry_gross"]) / num(position["qty"]) - bid < RUG_BID_DROP:
+        return False
+    end = max(history, default=0)
+    if not 0 <= int(now) - end <= 1 or end - 9 < market["start"]:
+        return False
+    direction = 1 if position["side"] == "UP" else -1
+    try:
+        return all(direction * (history[t]["close"] - float(market["target"])) < 0
+                   for t in range(end - 9, end + 1))
+    except (KeyError, TypeError):
+        return False
+
+
+def late_trend_rug_detected(market, position, history, now, bid):
+    entry = num(position["entry_gross"]) / num(position["qty"])
+    if entry - bid < RUG_BID_DROP:
+        return False
+    end = max(history, default=0)
+    if not -1 <= now - end <= 5:
+        return False
+    prices = reference_window(history, end)
+    if not prices or end - RANGE_LOOKBACK < market["start"]:
+        return False
+    strike = float(market["target"])
+    direction = 1 if position["side"] == "UP" else -1
+    if any(direction * (price - strike) >= 0 for price in prices[-RUG_CONFIRM:]):
+        return False
+    baseline = prices[:-RUG_LOOKBACK]
+    noise = median(abs(b - a) for a, b in pairwise(baseline))
+    adverse_move = direction * (prices[-RUG_LOOKBACK - 1] - prices[-1])
+    return adverse_move >= max(RUG_MIN_INDEX_MOVE * strike, RUG_NOISE_MULTIPLE * noise)
+
+
+def reference_regime(prices):
+    change = prices[-1] - prices[0]
+    movement = sum(abs(b - a) for a, b in pairwise(prices))
+    efficiency = min(1.0, abs(change) / movement) if movement else 0.0
+    if efficiency <= .25:
+        regime = "RANGE"
+    elif efficiency >= .55:
+        regime = "UPWARD TREND" if change > 0 else "DOWNWARD TREND"
+    else:
+        regime = "TRANSITION"
+    return {"regime": regime, "efficiency": efficiency}
+
+
+def range_signal(market, history, midpoints, now, end):
+    stamps = [stamp for stamp, _ in midpoints if now - RANGE_LOOKBACK <= stamp <= now + 1]
+    if (len(stamps) < 8 or stamps[-1] - stamps[0] < 12 or now - stamps[-3] > 7 or now - stamps[-1] > 5
+        or stamps[-1] - stamps[-3] < 1.5 or end - RANGE_LOOKBACK < market["start"]):
+        return None
+    prices = reference_window(history, end)
+    if not prices or reference_regime(prices)["regime"] != "RANGE":
+        return None
+    low, high, strike = min(prices), max(prices), float(market["target"])
+    width = high - low
+    if not low < strike < high or abs(prices[-1] - strike) > width / 2:
+        return None
+    recent_move = prices[-1] - prices[-4]
+    for side, direction in (("UP", 1), ("DOWN", -1)):
+        quotes = range_prices(midpoints, now, side)
+        trough, turn, current = quotes[-3:]
+        if (trough < turn <= current and current - trough >= D(".015")
+            and trough <= min(quotes) + D(".02") and current < median(quotes[:-3])
+            and recent_move * direction >= -0.10 * width):
+            return side
+    return None
+
+
+def late_trend_signal(market, history, now, end, *, starts_after=DEFAULT_LATE_TREND_START):
+    if not late_trend_window_open(market, now, starts_after=starts_after):
+        return None
+    return aligned_late_trend(market, history, end)
+
+
+def aligned_late_trend(market, history, end):
+    prices = reference_window(history, end)
+    if not prices or end - RANGE_LOOKBACK < market["start"]:
+        return None
+    trend = reference_regime(prices)
+    strike = float(market["target"])
+    if trend["regime"] == "UPWARD TREND" and prices[-1] > strike:
+        return "UP"
+    if trend["regime"] == "DOWNWARD TREND" and prices[-1] < strike:
+        return "DOWN"
+    return None
+
+
+def strategy_signals(market, history, midpoints, now, *, range_midpoints=(), late_trend_start_after=DEFAULT_LATE_TREND_START):
+    if not history:
+        return {}
+    end = max(history)
+    if not -1 <= now - end <= 5:
+        return {}
+    result = {}
+    if side := late_trend_signal(market, history, now, end, starts_after=late_trend_start_after):
+        result[LATE_TREND] = side
+    if not midpoints:
+        return result
+    try:
+        recent = [history[t]["close"] for t in range(end - 15, end + 1)]
+    except KeyError:
+        return result
+    price = recent[-1]
+    target = float(market["target"])
+    noise = max(target * 0.00001, sum(abs(b - a) for a, b in pairwise(recent)) / 15)
+    recent_books = [float(v) for t, v in midpoints if now - 7 <= t <= now + 1][-3:]
+    fast, slow = price - recent[-6], price - recent[0]
+    if len(recent_books) == 3 and abs(fast) >= 3 * noise and abs(slow) >= 5 * noise:
+        trend = 1 if fast > 0 else -1
+        if (slow * trend > 0 and all((b - a) * trend >= 0 for a, b in pairwise(recent_books))
+                and (recent_books[-1] - recent_books[0]) * trend >= 0.005):
+            result["scalp"] = "UP" if trend > 0 else "DOWN"
+    if "scalp" not in result and (side := range_signal(market, history, range_midpoints, now, end)):
+        result["range_scalp"] = side
+    return result

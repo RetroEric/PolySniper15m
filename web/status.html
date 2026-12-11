@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d1116">
+  <title>Status &amp; Account · PolySniper15m</title>
+</head>
+<body class="status-page">
+  <a class="skip-link" href="#dashboard">Skip to dashboard</a>
+  <header class="topbar">
+    <div class="shell flex items-center justify-between gap-4">
+      <a class="brand" href="/"><span class="logo" aria-hidden="true">◭</span><span>PolySniper15m <small>BTC &amp; ETH 15M · POLYMARKET US</small></span></a>
+      <nav aria-label="Terminal sections" class="status-nav">
+        <a href="/">Trading terminal</a>
+        <a href="/status" aria-current="page">Status &amp; Account</a>
+      </nav>
+    </div>
+  </header>
+  <main id="dashboard" class="shell status-shell" tabindex="-1">
+    <div class="status-intro">
+      <h1>Status &amp; Account</h1>
+      <span id="dashboard-clock" class="small mono muted"></span>
+    </div>
+    <div class="status-summary" aria-label="Funded account summary">
+      <section class="panel status-tile">
+        <h2>Exchange balance</h2><strong id="balance" class="status-value">—</strong>
+        <span id="balance-meta" class="small muted">Loading</span>
+      </section>
+      <section class="panel status-tile">
+        <h2>24h realized P&amp;L</h2><strong id="day-pnl" class="status-value">—</strong>
+        <span id="pnl-meta" class="small muted">PolySniper15m funded trades</span>
+      </section>
+      <section class="panel status-tile">
+        <h2>Funded automation</h2><strong id="automation" class="status-value">—</strong>
+        <span id="automation-meta" class="small muted">Loading</span>
+      </section>
+      <section class="panel status-tile">
+        <h2>PolySniper15m open exposure</h2><strong id="exposure" class="status-value">—</strong>
+        <span id="exposure-meta" class="small muted">Cost basis and order reserves</span>
+      </section>
+    </div>
+    <dl class="status-funds">
+      <div><dt>Buying power</dt><dd id="buying-power">—</dd></div>
+    </dl>
+    <section class="panel status-rounds" aria-labelledby="rounds-heading">
+      <div class="status-panel-head">
+        <h2 id="rounds-heading">Funded market activity</h2>
+        <span id="worker-status" class="status" role="status"><i aria-hidden="true"></i><span id="worker-label">Connecting</span></span>
+      </div>
+      <div id="rounds" class="status-round-list"><p class="muted small">Waiting for worker status.</p></div>
+    </section>
+    <section class="status-history" aria-labelledby="history-heading">
+      <div class="status-panel-head">
+        <h2 id="history-heading">Account history</h2>
+        <div id="ranges" class="segmented status-ranges" role="group" aria-label="Chart time range">
+          <button data-hours="1" aria-pressed="false">1h</button><button data-hours="4" aria-pressed="false">4h</button>
+          <button data-hours="12" aria-pressed="false">12h</button><button data-hours="24" class="on" aria-pressed="true">24h</button>
+          <button data-hours="72" aria-pressed="false">72h</button><button data-hours="168" aria-pressed="false">168h</button>
+        </div>
+      </div>
+      <div class="status-chart-grid">
+        <section class="panel status-chart-panel">
+          <div class="status-panel-head"><h2>Exchange balance</h2><span id="balance-chart-meta" class="small muted">Loading</span></div>
+          <div class="status-plot"><canvas id="balance-chart" aria-label="Exchange balance history in US dollars" role="img"></canvas><span id="balance-empty" class="status-chart-empty"></span></div>
+          <div class="status-chart-note"><span id="balance-tooltip">Five-minute snapshots</span><span><i class="status-legend"></i> Worker heartbeat stale</span></div>
+        </section>
+        <section class="panel status-chart-panel">
+          <div class="status-panel-head"><h2>PolySniper15m realized P&amp;L</h2><span id="profit-chart-meta" class="small muted">Loading</span></div>
+          <div class="status-plot"><canvas id="profit-chart" aria-label="Cumulative realized funded trading profit and loss in US dollars" role="img"></canvas><span id="profit-empty" class="status-chart-empty"></span></div>
+          <div class="status-chart-note" id="profit-tooltip">After recorded fees</div>
+        </section>
+      </div>
+    </section>
+    <section class="panel status-performance" aria-labelledby="performance-heading">
+      <div><h2 id="performance-heading">PolySniper15m performance</h2><p id="performance-period" class="small muted">Up to seven days</p></div>
+      <dl>
+        <div><dt>Rating</dt><dd id="rating" title="Positive realized P&amp;L is profitable, negative is losing, and zero with closed trades is flat.">—</dd></div>
+        <div><dt>Realized P&amp;L</dt><dd id="week-pnl">—</dd></div>
+        <div><dt>Max realized drawdown</dt><dd id="drawdown">—</dd></div>
+        <div><dt>Recorded exits</dt><dd id="exit-count">—</dd></div>
+      </dl>
+    </section>
+    <div class="status-lower">
+      <section class="panel status-log-panel" aria-labelledby="logs-heading">
+        <div class="status-panel-head"><h2 id="logs-heading">Funded activity log</h2><span id="log-meta" class="small muted">Loading</span></div>
+        <div class="status-log-controls">
+          <label>Severity <select id="severity"><option value="">All</option><option>Info</option><option>Warning</option><option>Error</option></select></label>
+          <label>Market <select id="log-market"><option value="">All</option><option>BTC-15</option><option>ETH-15</option></select></label>
+          <button type="button" class="secondary" id="follow" aria-pressed="true">Pause auto-scroll</button>
+        </div>
+        <div id="logs" class="status-log-list"><p class="small muted">Waiting for funded events.</p></div>
+      </section>
+      <section class="status-context" aria-labelledby="context-heading">
+        <h2 id="context-heading">Market context</h2>
+        <div class="panel status-context-panel">
+          <div class="status-panel-head"><h3>Regional sessions</h3><a class="small muted" href="https://corporatefinanceinstitute.com/resources/capital_markets/trading-session/" target="_blank" rel="noopener noreferrer">Reference ↗</a></div>
+          <div id="sessions" class="status-context-list"><p class="small muted">Loading</p></div>
+        </div>
+        <div class="panel status-context-panel">
+          <div class="status-panel-head"><h3>Crypto Fear &amp; Greed</h3><a class="small muted" href="https://www.coingecko.com/en/charts/fear-and-greed-index" target="_blank" rel="noopener noreferrer">CoinGecko ↗</a></div>
+          <div id="sentiment" class="status-context-list"><p class="small muted">Loading</p></div>
+        </div>
+        <div class="panel status-context-panel">
+          <div class="status-panel-head"><h3 id="holiday-heading">This month’s calendar</h3></div>
+          <div id="holidays" class="status-context-list"><p class="small muted">Loading</p></div>
+          <div class="status-calendar-sources small">
+            <a href="https://www.hebcal.com/api-docs/" target="_blank" rel="noopener noreferrer">Hebcal ↗</a>
+            <a href="https://www.frbservices.org/about/holiday-schedules/" target="_blank" rel="noopener noreferrer">Federal Reserve ↗</a>
+            <a href="https://www.nyse.com/trade/hours-calendars" target="_blank" rel="noopener noreferrer">NYSE ↗</a>
+          </div>
+        </div>
+        <div class="panel status-context-panel">
+          <div class="status-panel-head"><h3>Crypto headlines</h3><a class="small muted" href="https://cryptopanic.com/" target="_blank" rel="noopener noreferrer">CryptoPanic ↗</a></div>
+          <div id="news" class="status-context-list"><p class="small muted">Loading</p></div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/status.ts"></script>
+</body>
+</html>

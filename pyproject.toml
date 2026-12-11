@@ -1,0 +1,29 @@
+[project]
+name = "polysniper15m-terminal"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=46,<49",
+    "exchange-calendars>=4.11,<5",
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "uvicorn>=0.34,<1",
+    "websockets>=15,<17",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+# Keep the CI baseline explicit across Ruff versions.
+select = ["E4", "E7", "E9", "F"]

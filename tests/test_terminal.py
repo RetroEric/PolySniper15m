@@ -1,0 +1,4724 @@
+import asyncio
+import base64
+import json
+import time
+from datetime import datetime
+from decimal import Decimal as D
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from relay import app as relay
+from terminal import feeds, late_trend, late_trend_timing, stock_sessions, volatility
+from terminal.app import (
+    compare_late_trend,
+    create_app,
+    replay_late_trend_arm,
+    run_replay,
+    snapshot,
+)
+from terminal.engine import (
+    HOURLY_CASH_OUT,
+    HOURLY_LATE_TREND,
+    LATE_TREND_HEDGE,
+    MARKET_KEYS,
+    Engine,
+    Ledger,
+    TradeError,
+    estimate_size,
+    exit_trigger,
+    fee_total,
+    jsonify,
+    late_trend_threshold,
+    reserve,
+    strategy_signals,
+)
+from terminal.late_trend_study import PaperSettlements, apply_tick, make_arm
+from terminal.venue import (
+    TIF,
+    AccountBalance,
+    OrderPlacement,
+    ResolutionCheck,
+    Signer,
+    Venue,
+    VenueError,
+    levels_for,
+    utc,
+)
+
+START = 1_796_274_300
+OFF_MARKET_START = int(datetime.fromisoformat("2026-12-12T16:45:00+00:00").timestamp())
+
+
+class MockVenue:
+    preview_fee = "0.03"
+    signer = object()
+    payout = None
+    unknown = False
+    remote_net = D(0)
+    working = None
+
+    def __init__(self):
+        self.sent = []
+        self.canceled = []
+        self.previews = []
+        self.report = ("working", D(0), D(0), D(0))
+
+    async def balance(self):
+        return AccountBalance(D(75), D(80))
+
+    async def net(self, slug):
+        return self.remote_net
+
+    async def open_ids(self, slug):
+        return self.working or set()
+
+    async def preview(self, order, *, manual=True):
+        self.previews.append((order["id"], manual))
+        return self.preview_fee
+
+    async def place(self, order):
+        self.sent.append(order["id"])
+        if self.unknown:
+            raise VenueError("Connection was lost")
+        return OrderPlacement("mock-order")
+
+    async def get(self, order, order_id):
+        return self.report
+
+    async def find_order_id(self, order):
+        return None
+
+    async def settlement(self, slug):
+        return self.payout
+
+    async def cancel(self, order):
+        self.canceled.append(order["venue_id"])
+
+
+@pytest.fixture
+def rig(tmp_path, request):
+    now = [START + 30]
+    sdk = MockVenue()
+    engine = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    # Existing strategy scenarios isolate their own entry rules from the chaos pause.
+    if getattr(request, "param", None) != "market_chaos_default":
+        for mode in ("paper", "live"):
+            engine.state(mode)["pause_during_market_chaos"] = False
+    market = {
+        "slug": "btc-15-test", "asset": "BTC", "minutes": 15, "index": "BRTI", "target": "60000",
+        "start": START, "end": START + 900, "tick": ".01", "step": ".01", "minimum": ".01",
+    }
+    engine.active["BTC-15"] = market["slug"]
+    engine.markets[market["slug"]] = market
+    book(engine)
+    yield engine, sdk, now
+    engine.ledger.conn.close()
+
+
+def book(engine, *, bid=".47", ask=".50", size="20", stamp=None, observed=None, slug="btc-15-test"):
+    data = {
+        "slug": slug, "bid": [(D(bid), D(size))], "ask": [(D(ask), D(size))], "open": True,
+        "time": engine.clock() if stamp is None else stamp, "source": "REST", "volume": "1",
+    }
+    if observed is not None:
+        data["observed"] = observed
+    engine.update_book(data)
+    return data
+
+
+def order_payload(**overrides):
+    return {
+        "mode": "paper", "slug": "btc-15-test", "side": "UP", "action": "buy",
+        "kind": "immediate", "budget": "3.00", **overrides,
+    }
+
+
+async def accept(engine, payload):
+    preview = await engine.preview(payload)
+    return await engine.confirm(preview["token"])
+
+
+def test_fill_size_preserves_ten_dollar_cap():
+    for hundredth in range(1, 100):
+        price = D(hundredth) / 100
+        qty = estimate_size(D(10), price, D(".01"))
+        assert reserve(qty, price) <= 10
+    assert fee_total([(D(100), D("0.50"))]) == D("1.74")
+
+
+def test_paper_partial_ioc_half_cashout_and_delayed_settlement(rig):
+    engine, sdk, now = rig
+    book(engine, size="2")
+
+    async def workflow():
+        buy = await accept(engine, order_payload())
+        assert buy["state"] == "canceled" and D(buy["filled"]) == 2
+        assert not engine.state("live")["orders"]
+        now[0] += 1
+        book(engine, bid=".54", ask=".57")
+        sell = await accept(engine, order_payload(action="sell", fraction="0.5"))
+        assert sell["state"] == "filled" and D(sell["filled"]) == 1
+        assert D(engine.state("paper")["positions"]["btc-15-test"]["qty"]) == 1
+        assert len(engine.state("paper")["blotter"]) == 1
+        now[0] = START + 900
+        await engine.maintain()
+        assert engine.state("paper")["positions"]
+        assert engine.metrics("paper")["equity"] is None
+        settlement = snapshot(engine, "paper", "BTC-15")["positions"][0]["settlement"]
+        assert settlement["status"] == "Awaiting settlement"
+        sdk.payout = D(1)
+        now[0] += 21
+        await engine.maintain()
+        assert not engine.state("paper")["positions"]
+        assert engine.state("paper")["blotter"][-1]["reason"] == "Settlement"
+        assert engine.metrics("paper")["equity"] > 100
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("filled", [D(0), D(1)])
+def test_paper_restarts_cancel_interrupted_ioc(rig, tmp_path, filled):
+    engine, sdk, now = rig
+    order = engine.draft(order_payload())
+    order["state"] = "partial" if filled else "working"
+    if filled:
+        engine.apply_fill(order, filled, D(".50"), D(0))
+    engine.state("paper")["orders"][order["id"]] = order
+    engine.ledger.save("paper")
+
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        restored.active.update(engine.active)
+        restored.markets.update(engine.markets)
+        now[0] += 1
+        book(restored)
+        asyncio.run(restored.maintain())
+
+        stored = restored.state("paper")["orders"][order["id"]]
+        assert stored["state"] == "canceled"
+        assert D(stored["filled"]) == filled
+        assert restored.state("paper")["positions"] == engine.state("paper")["positions"]
+        assert restored.state("paper")["cash"] == engine.state("paper")["cash"]
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_paper_preview_excludes_depth_already_consumed(rig):
+    engine, _, _ = rig
+    book(engine, size="2")
+
+    async def workflow():
+        buy = await accept(engine, order_payload())
+        assert D(buy["filled"]) == 2
+        await accept(engine, order_payload(action="sell"))
+
+        preview = await engine.preview(order_payload())
+        assert preview["estimated_qty"] == preview["estimated_gross"] == preview["estimated_fee"] == 0
+        order = await engine.confirm(preview["token"])
+        assert D(order["filled"]) == 0
+
+    asyncio.run(workflow())
+
+
+def test_recording_failure_does_not_lose_a_settlement(rig, tmp_path, caplog):
+    engine, sdk, now = rig
+    engine.recording = tmp_path / "missing" / "market.ndjson"
+
+    async def workflow():
+        await accept(engine, order_payload())
+        now[0] = START + 900
+        sdk.payout = D(1)
+        await engine.maintain()
+
+        restored = Ledger(tmp_path / "engine.sqlite")
+        try:
+            assert not restored.data["paper"]["positions"]
+            assert [row["reason"] for row in restored.data["paper"]["blotter"]] == ["Settlement"]
+        finally:
+            restored.conn.close()
+
+        engine.record("settlement", {"slug": "btc-15-test", "payout": sdk.payout})
+        assert caplog.text.count("Market recording unavailable") == 1
+        engine.recording.parent.mkdir()
+        await feeds.record_settlements(engine)
+        [line] = engine.recording.read_text().splitlines()
+        assert json.loads(line)["kind"] == "settlement"
+
+    asyncio.run(workflow())
+
+
+def test_resting_limit_requires_later_trade_through_and_cancels_remainder(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        order = engine.draft(order_payload(kind="limit", limit=".48"), source="scalp")
+        await engine.submit(order)
+        assert order["state"] == "working"
+        now[0] += 1
+        book(engine, ask=".48", size="1")
+        await engine.maintain()
+        assert D(order["filled"]) == 0
+        now[0] += 1
+        book(engine, bid=".45", ask=".46", size="1")
+        await engine.maintain()
+        await engine.maintain()
+        assert D(order["filled"]) == 1 and order["state"] == "partial"
+        assert D(order["gross"]) == D(".48")
+        await engine.halt("paper", True)
+        assert order["state"] == "canceled"
+        assert engine.state("paper")["positions"]
+
+    asyncio.run(workflow())
+
+
+def test_snapshot_age_preserves_current_uncrossed_book_and_blocks_cached(rig):
+    engine, _, now = rig
+    now[0] += 30
+    book(engine, stamp=now[0] - 29, observed=now[0] - 28)
+    with pytest.raises(TradeError, match="fresh"):
+        engine.draft(order_payload())
+    book(engine, stamp=now[0] - 29, observed=now[0] - 1)
+    assert engine.draft(order_payload())["kind"] == "immediate"
+
+
+def test_quote_is_one_time_and_cannot_roll_into_next_round(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        preview = await engine.preview(order_payload())
+        now[0] += 13
+        book(engine)
+        with pytest.raises(TradeError, match="expired"):
+            await engine.confirm(preview["token"])
+        next_preview = await engine.preview(order_payload())
+        engine.active.pop("BTC-15")
+        with pytest.raises(TradeError, match="fresh"):
+            await engine.confirm(next_preview["token"])
+        assert not engine.state("paper")["orders"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("kind", ["immediate", "limit"])
+def test_funded_approval_expires_waiting_for_exchange_throttle(rig, monkeypatch, kind):
+    engine, sdk, now = rig
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    signer = Signer("mock-key", base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode())
+    requests = []
+
+    def exchange(request):
+        requests.append(request)
+        return httpx.Response(200, json={"id": "mock-exchange-order"})
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        preview = await engine.preview(order_payload(mode="live", kind=kind))
+        now[0] = preview["deadline"] - 0.25
+        book(engine)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+            venue = Venue(signer, client)
+            monkeypatch.setattr(sdk, "place", venue.place)
+            venue.blocked_until = time.monotonic() + 0.5
+            order = await engine.confirm(preview["token"])
+
+        assert not requests
+        assert order["state"] == "rejected"
+        assert "deadline" in order["message"]
+        assert not engine.state("live")["halt"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("exits,bid,reason", [
+    ({"stop": ".40"}, ".38", "Stop loss"),
+    ({"trail": ".08"}, ".54", "Trailing stop"),
+    ({"take": ".55"}, ".59", "Take profit"),
+    ({"timed": 95}, ".48", "Timed exit"),
+])
+def test_each_position_exit_uses_bid_and_logs_reason(rig, exits, bid, reason):
+    engine, _, now = rig
+
+    async def workflow():
+        await accept(engine, order_payload(exits=exits))
+        engine.state("paper")["positions"]["btc-15-test"]["high"] = ".63"
+        now[0] = START + 810
+        book(engine, bid=bid, ask=".65")
+        await engine.maintain()
+        assert not engine.state("paper")["positions"]
+        assert engine.state("paper")["blotter"][-1]["reason"] == reason
+
+    asyncio.run(workflow())
+
+
+def cash_out_book(engine, side, price, *, size="20", stamp=None):
+    price = D(price)
+    engine.update_book({
+        "slug": "btc-15-test", "open": True, "time": engine.clock() if stamp is None else stamp,
+        "observed": engine.clock(), "source": "REST", "volume": "1",
+        "bid": [(price, D(size))] if side == "UP" else [],
+        "ask": [] if side == "UP" else [(1 - price, D(size))],
+    })
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_99_cent_cash_out_applies_to_manual_holdings_with_entries_paused(rig, mode, side):
+    from terminal.venue import yes_price, yes_side
+
+    engine, sdk, now = rig
+
+    async def workflow():
+        if mode == "live":
+            await connect_and_arm_manual(engine)
+        entry = await accept(engine, order_payload(mode=mode, side=side))
+        quantity = D(entry["qty"])
+        if mode == "live":
+            sdk.report = ("filled", quantity, D(".50"), D(".03"))
+            sdk.remote_net = quantity if side == "UP" else -quantity
+            await engine.maintain()
+        await engine.halt(mode, True)
+        assert engine.state(mode)["positions"]["btc-15-test"]["exits"] == {}
+
+        now[0] += 7
+        cash_out_book(engine, side, ".99", stamp=now[0] - 6)
+        await engine.maintain()
+        now[0] += 1
+        cash_out_book(engine, side, ".98")
+        await engine.maintain()
+        assert len(engine.state(mode)["orders"]) == 1
+
+        now[0] += 1
+        cash_out_book(engine, side, ".99")
+        await engine.maintain()
+        [sell] = [order for order in engine.state(mode)["orders"].values() if order["action"] == "sell"]
+        assert sell["source"] == "99¢ cash-out" and sell["kind"] == "immediate"
+        assert sell["limit"] == "0.99" and D(sell["qty"]) == quantity and sell["side"] == side
+        assert yes_price(sell) == (D(".99") if side == "UP" else D(".01"))
+        assert yes_side(sell) == ("ASK" if side == "UP" else "BID")
+        if mode == "live":
+            assert sdk.sent == [entry["id"], sell["id"]]
+            sdk.report = ("filled", quantity, D(".99"), D(0))
+            await engine.maintain()
+        assert not engine.state(mode)["positions"]
+        assert engine.state(mode)["blotter"][-1]["reason"] == "99¢ cash-out"
+
+    asyncio.run(workflow())
+
+
+def test_99_cent_cash_out_keeps_the_remainder_for_another_qualifying_bid(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        entry = await accept(engine, order_payload())
+        quantity = D(entry["filled"])
+        slug = entry["slug"]
+        now[0] += 1
+        cash_out_book(engine, "UP", ".99", size="1")
+        engine.update_book({**engine.books[slug], "bid": [(D(".99"), D(1)), (D(".98"), D(50))]})
+        await engine.maintain()
+        [first_sale] = [order for order in engine.state("paper")["orders"].values() if order["action"] == "sell"]
+        assert first_sale["state"] == "canceled" and D(first_sale["filled"]) == 1
+        assert D(engine.state("paper")["positions"][slug]["qty"]) == quantity - 1
+
+        now[0] += 5
+        cash_out_book(engine, "UP", ".98")
+        await engine.maintain()
+        assert len(engine.state("paper")["orders"]) == 2
+        now[0] += 1
+        cash_out_book(engine, "UP", ".99")
+        await engine.maintain()
+        assert not engine.state("paper")["positions"]
+        exits = engine.state("paper")["blotter"]
+        assert [D(item["exit"]) for item in exits] == [D(".99"), D(".99")]
+
+    asyncio.run(workflow())
+
+
+def test_funded_99_cent_cash_out_rechecks_bid_after_account_verification(rig, monkeypatch):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        entry = await accept(engine, order_payload(mode="live"))
+        quantity = D(entry["qty"])
+        sdk.report = ("filled", quantity, D(".50"), D(0))
+        sdk.remote_net = quantity
+        await engine.maintain()
+
+        async def lower_bid(_slug):
+            cash_out_book(engine, "UP", ".98")
+            return quantity
+
+        now[0] += 1
+        cash_out_book(engine, "UP", ".99")
+        monkeypatch.setattr(sdk, "net", lower_bid)
+        await engine.maintain()
+        assert sdk.sent == [entry["id"]]
+        assert engine.state("live")["positions"] and len(engine.state("live")["orders"]) == 1
+
+    asyncio.run(workflow())
+
+
+def test_resting_sell_exit_canceled_then_enabled_stop_runs(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        await accept(engine, order_payload(exits={"stop": ".40"}))
+        order = await accept(engine, order_payload(action="sell", kind="limit", limit=".72"))
+        assert order["state"] == "working"
+        now[0] += 1
+        book(engine, bid=".36", ask=".42")
+        await engine.maintain()
+        assert order["state"] == "canceled"
+        now[0] += 6
+        book(engine, bid=".36", ask=".42")
+        await engine.maintain()
+        assert engine.state("paper")["blotter"][-1]["reason"] == "Stop loss"
+
+    asyncio.run(workflow())
+
+
+def test_paper_signal_uses_direction_and_does_not_place_funded_order(rig):
+    engine, sdk, now = rig
+    funded_signal(engine, bid=".84", ask=".86")
+    engine.running["scalp"] = True
+    asyncio.run(engine.maintain())
+    assert engine.signals["BTC-15", "scalp"]["status"] == "Paper working"
+    now[0] += 1
+    book(engine, bid=".82", ask=".84")
+    asyncio.run(engine.maintain())
+    assert engine.state("paper")["positions"]["btc-15-test"]["entry_gross"] != "0"
+    assert not sdk.sent and not engine.state("live")["orders"]
+    [order] = engine.state("paper")["orders"].values()
+    assert order["source"] == "scalp" and D(order["limit"]) == D(".85")
+    assert exit_trigger({"take": ".70"}, D(".60"), D(".65"), 20) is None
+
+
+def test_live_permission_risk_and_duplicate_approval(rig):
+    engine, sdk, _ = rig
+    engine.state("live")["account"] = "account"
+
+    async def workflow():
+        with pytest.raises(TradeError, match="paused"):
+            await engine.preview(order_payload(mode="live"))
+        await engine.halt("live", False)
+        sdk.remote_net = D(1)
+        with pytest.raises(TradeError, match="differ"):
+            await engine.preview(order_payload(mode="live"))
+        sdk.remote_net = D(0)
+        result = await engine.preview(order_payload(mode="live", side="DOWN"))
+        assert not sdk.sent
+        order = await engine.confirm(result["token"])
+        assert order["state"] == "submitted" and len(sdk.sent) == 1
+        with pytest.raises(TradeError, match="already used"):
+            await engine.confirm(result["token"])
+        sdk.report = ("partial", D(2), D(".53"), D(".03"))
+        await engine.reconcile(order)
+        await engine.reconcile(order)
+        assert D(engine.state("live")["positions"]["btc-15-test"]["qty"]) == D(2)
+        await engine.halt("live", True)
+        assert sdk.canceled == ["mock-order"]
+        assert order["state"] == "partial" and not engine.live_armed
+
+    asyncio.run(workflow())
+
+
+def test_uncertain_live_order_keeps_entries_paused_after_restart(rig, tmp_path):
+    engine, sdk, now = rig
+    engine.state("live")["account"] = "account"
+    sdk.unknown = True
+
+    async def workflow():
+        await engine.halt("live", False)
+        order = await accept(engine, order_payload(mode="live"))
+        assert order["state"] == "uncertain" and len(sdk.sent) == 1
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            assert restored.state("live")["orders"][order["id"]]["state"] == "uncertain"
+            with pytest.raises(TradeError, match="Reconcile"):
+                await restored.halt("live", False)
+            assert restored.state("live")["halt"]
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_acknowledged_expired_uncertain_order_stays_reserved(rig, monkeypatch):
+    engine, sdk, now = rig
+    engine.state("live")["account"] = "account"
+    sdk.unknown = True
+
+    async def workflow():
+        await engine.halt("live", False)
+        order = await accept(engine, order_payload(mode="live"))
+        monkeypatch.setenv("ROUNDLINE_ACKNOWLEDGE_UNCERTAIN_ORDER", order["id"])
+        with pytest.raises(TradeError, match="Reconcile"):
+            await engine.halt("live", False)
+        now[0] = order["expiry"] + 1
+        await engine.halt("live", False)
+        assert order["state"] == "uncertain"
+        assert engine.metrics("live")["reserved"] > 0
+        assert engine.metrics("live")["loss_check"] < 0
+        assert engine.funded_entry_waiting(order["slug"])
+        assert not engine.funded_entry_waiting("another-round")
+        monkeypatch.setenv("ROUNDLINE_ACKNOWLEDGE_UNCERTAIN_ORDER", "different-order")
+        with pytest.raises(TradeError, match="Reconcile"):
+            await engine.halt("live", False)
+
+    asyncio.run(workflow())
+
+
+def test_http_approval_and_csv_security(rig, tmp_path):
+    engine, _, _ = rig
+    base = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            assert (await client.get("/api/state")).json()["stats"]["equity"] == "100"
+            assert (await client.post("/api/preview", json=order_payload())).status_code == 403
+            token = (await client.get("/api/session")).json()["token"]
+            session = {"Origin": base, "X-Roundline-Token": token}
+            assert (await client.post("/api/preview", headers={**session, "Origin": "http://other.test"},
+                               json=order_payload())).status_code == 403
+            for mode in ("paper", "live"):
+                response = await client.post("/api/preview", headers=session, json=order_payload(mode=mode))
+                assert response.status_code == 422
+            assert not engine.state("paper")["orders"] and not engine.state("live")["orders"]
+            legacy = await accept(engine, order_payload())
+            assert legacy["state"] == "filled"
+            sell_body = {"mode": "paper", "slug": legacy["slug"], "side": "UP", "action": "sell"}
+            sell = (await client.post("/api/preview", headers=session, json=sell_body)).json()
+            confirmed = await client.post("/api/confirm", headers=session, json={"token": sell["token"]})
+            assert confirmed.status_code == 200 and confirmed.json()["state"] == "filled"
+            state = (await client.get("/api/state")).json()
+            assert state["key"] == "BTC-15" and set(state["markets"]) == {"BTC-15", "ETH-15"}
+            for key in ("BTC-5", "ETH-5", "BTC-60", "ETH-60"):
+                assert (await client.get("/api/state", params={"key": key})).status_code == 422
+                arm = await client.post("/api/funded-automation/arm", headers=session,
+                                        json={"markets": [key], "strategies": ["scalp"]})
+                assert arm.status_code == 422
+            assert (await client.post("/api/strategy", headers=session,
+                                      json={"name": "reversal", "enabled": True})).status_code == 422
+            assert (await client.post("/api/paper-hourly-late-trend", headers=session, json={})).status_code == 404
+            assert "BTC-15,UP" in (await client.get("/api/blotter.csv")).text
+            assert "BTC-15,UP" not in (await client.get("/api/blotter.csv?mode=live")).text
+
+    asyncio.run(workflow())
+
+
+def test_daily_loss_limit_api_persists_by_mode_and_rechecks_buy_approvals(rig, tmp_path):
+    engine, _, now = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+    path = "/api/daily-loss-limit"
+    engine.state("paper")["blotter"].append({"time": now[0], "key": "BTC-15", "source": "manual", "pnl": "-3", "fees": "0"})
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            stats = (await client.get("/api/state")).json()["stats"]
+            assert D(stats["daily_loss_limit"]) == 10 and not stats["daily_loss_reached"]
+            assert (await client.post(path, json={"mode": "paper", "amount": "3"})).status_code == 403
+            for amount in ("0", "-1", "2.001", "NaN"):
+                invalid = await client.post(path, headers=headers, json={"mode": "paper", "amount": amount})
+                assert invalid.status_code == 422
+
+            preview = await engine.preview(order_payload())
+            assert (await client.post(path, headers=headers, json={"mode": "paper", "amount": "3"})).status_code == 200
+            stats = (await client.get("/api/state")).json()["stats"]
+            assert D(stats["daily_loss_limit"]) == 3 and stats["daily_loss_reached"]
+            confirm = await client.post("/api/confirm", headers=headers, json={"token": preview["token"]})
+            assert confirm.status_code == 409 and confirm.json()["error"] == "Daily loss limit reached"
+            assert not engine.state("paper")["orders"]
+            assert D((await client.get("/api/state?mode=live")).json()["stats"]["daily_loss_limit"]) == 10
+
+            await client.post(path, headers=headers, json={"mode": "paper", "amount": "3.01"})
+            assert (await accept(engine, order_payload()))["state"] == "filled"
+            assert engine.metrics("paper")["daily_loss_reached"]
+            assert (await accept(engine, order_payload(action="sell")))["state"] == "filled"
+            await client.post(path, headers=headers, json={"mode": "live", "amount": "7.50"})
+
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), engine.venue, clock=lambda: now[0])
+        try:
+            assert restored.metrics("paper")["daily_loss_limit"] == D("3.01")
+            assert restored.metrics("live")["daily_loss_limit"] == D("7.50")
+            assert restored.metrics("paper")["daily_loss_reached"]
+            now[0] += 86400
+            assert not restored.metrics("paper")["daily_loss_reached"]
+            assert restored.metrics("paper")["daily_loss_limit"] == D("3.01")
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_paper_equity_api_adjusts_cash_and_preserves_positions_pnl_and_funded_ledger(rig, tmp_path):
+    engine, _, now = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+    path = "/api/paper-equity"
+
+    async def workflow():
+        await accept(engine, order_payload())
+        paper = engine.state("paper")
+        paper["blotter"].append({"time": now[0], "key": "BTC-15", "source": "manual", "pnl": "-2", "fees": "0"})
+        before = json.loads(json.dumps(paper))
+        funded = json.loads(json.dumps(engine.state("live")))
+        mark = engine.mark(paper["positions"]["btc-15-test"])
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            assert (await client.post(path, json={"amount": "122"})).status_code == 403
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            for payload in ({"amount": "-1"}, {"amount": "0.001"}, {"amount": "122", "mode": "live"}):
+                assert (await client.post(path, headers=headers, json=payload)).status_code == 422
+            assert (await client.post(path, headers=headers, json={"amount": "122.00"})).status_code == 200
+            state = (await client.get("/api/state?mode=paper")).json()
+            assert state["can_edit_paper_equity"] and D(state["stats"]["equity"]) == D(122)
+            assert D(state["stats"]["cash"]) == D(122) - mark
+            assert D(state["stats"]["day"]) == -2
+            assert not (await client.get("/api/state?mode=live")).json()["can_edit_paper_equity"]
+        assert paper["orders"] == before["orders"] and paper["positions"] == before["positions"]
+        assert paper["blotter"] == before["blotter"] and engine.state("live") == funded
+        restored = Ledger(tmp_path / "engine.sqlite")
+        try:
+            assert restored.data["paper"]["cash"] == paper["cash"]
+        finally:
+            restored.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_paper_equity_respects_reserved_cash_and_open_position_value(rig):
+    engine, _, _ = rig
+
+    async def workflow():
+        resting = await accept(engine, order_payload(kind="limit", limit=".45"))
+        with pytest.raises(TradeError, match="cash reserved"):
+            engine.set_paper_equity(D(0))
+        await engine.cancel("paper", resting["id"])
+        await accept(engine, order_payload())
+        with pytest.raises(TradeError, match="value of open paper positions"):
+            engine.set_paper_equity(D(0))
+        engine.books.clear()
+        with pytest.raises(TradeError, match="current value or settlement"):
+            engine.set_paper_equity(D(122))
+
+    asyncio.run(workflow())
+
+
+def test_funded_daily_pnl_reset_preserves_trade_history_and_loss_check(rig, tmp_path):
+    engine, _, now = rig
+    live = engine.state("live")
+    loss = {"time": now[0], "key": "BTC-15", "source": "manual", "pnl": "-9", "fees": "0"}
+    live["blotter"].append(loss)
+    engine.state("paper")["blotter"].append({**loss, "pnl": "-3"})
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+    path = "/api/funded-daily-pnl/reset"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            assert (await client.post(path, json={})).status_code == 403
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            assert (await client.post(path, headers=headers, json={})).status_code == 200
+            stats = (await client.get("/api/state?mode=live")).json()["stats"]
+            assert D(stats["day"]) == 0 and D(stats["realized"]) == D(stats["loss_check"]) == -9
+            assert stats["day_pnl_reset_at"] == now[0]
+            assert live["blotter"] == [loss] and engine.metrics("paper")["day"] == -3
+
+        live["blotter"].append({**loss, "pnl": "-1"})
+        engine.ledger.save("live")
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), engine.venue, clock=lambda: now[0])
+        try:
+            assert restored.metrics("live")["day"] == -1 and restored.metrics("live")["daily_loss_reached"]
+            now[0] += 86400
+            assert restored.metrics("live")["day"] == 0 and restored.metrics("live")["day_pnl_reset_at"] is None
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_signed_venue_adapter_maps_down_prices_and_stable_idempotency(rig, monkeypatch):
+    engine, _, now = rig
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    key = Ed25519PrivateKey.generate()
+    signer = Signer("test-key", base64.b64encode(key.private_bytes_raw()).decode())
+    order = engine.draft(order_payload(side="DOWN", kind="limit", limit=".50"))
+    order["submitted_at"] = order["created"]
+    request_paths = []
+
+    def route(request):
+        path = request.url.path
+        stamp = request.headers["X-PM-Timestamp"]
+        key.public_key().verify(base64.b64decode(request.headers["X-PM-Signature"]),
+                                f"{stamp}{request.method}{path}".encode())
+        request_paths.append(path)
+        if path == "/v1/order/preview":
+            payload = json.loads(request.content)["request"]
+            assert payload["intent"] == "ORDER_INTENT_BUY_SHORT"
+            assert payload["manualOrderIndicator"] == "MANUAL_ORDER_INDICATOR_MANUAL"
+            return httpx.Response(200, json={"order": {**payload, "state": "ORDER_STATE_NEW"}})
+        if path == "/v2/orders":
+            payload = json.loads(request.content)
+            assert payload["side"] == "ASK" and D(payload["price"]["value"]) == D(".50")
+            assert request.headers["Idempotency-Key"] == order["id"]
+            return httpx.Response(200, json={"id": "test-order"})
+        if path == "/v2/order/test-order":
+            return httpx.Response(200, json={"order": {
+                "id": "test-order", "marketSlug": order["slug"], "side": "ASK",
+                "price": {"value": ".50"}, "avgPx": {"value": ".52"}, "quantity": order["qty"],
+                "cumQuantity": order["qty"], "time_in_force": TIF["limit"],
+                "good_till_time_ms": str(int(order["expiry"] * 1000)),
+                "create_time_ms": str(int(order["created"] * 1000)), "state": "ORDER_STATE_FILLED",
+                "commissionNotionalTotalCollected": {"value": "0.03"},
+            }})
+        return httpx.Response(404)
+
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as client:
+            venue = Venue(signer, client)
+            await venue.preview(order)
+            result = await venue.place(order)
+            status, quantity, price, fees = await venue.get(order, result.id)
+            assert status == "filled" and quantity == D(order["qty"]) and price == D(".48") and fees == D(".03")
+            assert request_paths == ["/v1/order/preview", "/v2/orders", "/v2/order/test-order"]
+            assert levels_for(engine.books[order["slug"]], "DOWN", "buy")[0][0] == D(".53")
+
+    asyncio.run(workflow())
+
+
+def test_rate_limit_backoff(rig):
+    _, _, _ = rig
+
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(429, json={}))) as client:
+            venue = Venue(client=client)
+            with pytest.raises(VenueError) as error:
+                await venue.request("GET", "/test")
+            assert error.value.status == 429
+            assert venue.blocked_until >= time.monotonic() + 0.9
+
+    asyncio.run(workflow())
+
+
+def test_relay_auth_rejects_stale_and_only_acknowledges_delivered(monkeypatch, tmp_path, rig):
+    engine, _, _ = rig
+    monkeypatch.setattr(relay, "path", tmp_path / "relay.sqlite")
+    monkeypatch.setenv("ROUNDLINE_RELAY_TOKEN", "test-key-" + "x" * 27)
+    token = {"Authorization": "Bearer test-key-" + "x" * 27}
+    trusted = {"X-Roundline-TradingView": "verified"}
+    signal = {"id": "alert-1", "asset": "ETH", "minutes": 15, "side": "UP",
+              "timestamp": utc(time.time()), "label": "Test"}
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://relay") as client:
+            assert (await client.post("/tradingview", json=signal)).status_code == 403
+            stale = await client.post("/tradingview", headers=trusted, json={**signal, "timestamp": 100})
+            assert stale.status_code == 422
+            for _ in range(2):
+                assert (await client.post("/tradingview", headers=trusted, json=signal)).status_code == 202
+            assert (await client.get("/queue")).status_code == 401
+            alerts = (await client.get("/queue", headers=token)).json()["alerts"]
+            assert len(alerts) == 1
+            engine.ledger.import_alerts(alerts)
+            engine.ledger.import_alerts(alerts)
+            assert len(engine.ledger.alerts()) == 1
+            assert (await client.post("/ack", json={"ids": ["alert-1"]}, headers=token)).status_code == 200
+            assert (await client.get("/queue", headers=token)).json()["alerts"] == []
+            assert not engine.state("live")["orders"]
+
+    asyncio.run(workflow())
+
+
+def test_replay_stream_uses_recorded_market_and_realized_fees(tmp_path, capsys):
+    async def workflow():
+        venue = feeds.DemoVenue()
+        clock = [OFF_MARKET_START]
+        engine = Engine(Ledger(tmp_path / "capture.sqlite"), venue, demo=True, clock=lambda: clock[0],
+                        recording=tmp_path / "capture.ndjson")
+        try:
+            await feeds.demo_tick(engine)
+            slug = engine.active["BTC-15"]
+            market = engine.markets[slug]
+            for offset in range(16):
+                stamp = OFF_MARKET_START + 17 + offset
+                price = float(market["target"]) + offset * 3
+                clock[0] = stamp
+                engine.update_reference({"BTC": [{"time": stamp, "open": price, "high": price,
+                                                  "low": price, "close": price}]})
+                if offset in (11, 13, 15):
+                    quotes = {11: (".80", ".82"), 13: (".82", ".84"), 15: (".85", ".87")}
+                    bid, ask = quotes[offset]
+                    book(engine, bid=bid, ask=ask, slug=slug)
+            clock[0] += 1
+            book(engine, bid=".83", ask=".85", slug=slug)
+            clock[0] += 1
+            book(engine, bid=".98", ask=".99", slug=slug)
+        finally:
+            engine.ledger.conn.close()
+        replay = Engine(Ledger(tmp_path / "replay.sqlite"), feeds.DemoVenue(), demo=True, clock=lambda: clock[0])
+        replay.running.update({"scalp": True, "range_scalp": True})
+        try:
+            await feeds.replay(tmp_path / "capture.ndjson", replay, lambda stamp: clock.__setitem__(0, stamp))
+            assert set(replay.active) == set(MARKET_KEYS)
+            assert replay.state("paper")["orders"]
+            assert replay.state("paper")["blotter"]
+            assert not replay.state("live")["orders"]
+            return json.loads(jsonify({
+                "metrics": replay.metrics("paper"), "blotter": replay.state("paper")["blotter"],
+                "decisions": replay.state("paper")["events"],
+            })), len(replay.state("paper")["orders"])
+        finally:
+            replay.ledger.conn.close()
+    expected, attempts = asyncio.run(workflow())
+    run_replay(tmp_path / "capture.ndjson")
+    result = json.loads(capsys.readouterr().out)
+    coverage = result.pop("coverage")
+    assert result == expected
+    assert coverage["status"] == "orders_attempted"
+    assert sum(group["order_attempts"] for group in coverage["by_market"].values()) == attempts
+
+
+@pytest.mark.parametrize(("minutes", "bid", "reference_offset", "status"), [
+    (None, False, None, "empty_input"),
+    (5, True, 0, "wrong_interval"),
+    (15, False, 0, "missing_two_sided_books"),
+    (15, True, 900, "missing_in_round_reference_for_booked_rounds"),
+    (15, True, 0, "observed_inputs_zero_orders"),
+])
+def test_standard_replay_coverage(tmp_path, capsys, minutes, bid, reference_offset, status):
+    frames = []
+    if minutes:
+        market = {"slug": "round", "asset": "BTC", "minutes": minutes, "start": START,
+                  "end": START + 60 * minutes, "target": "100", "tick": ".01",
+                  "step": ".01", "minimum": ".01"}
+        book = {"slug": "round", "open": True, "time": START, "volume": "0",
+                "bid": [[".40", "1"]] if bid else [], "ask": [[".60", "1"]]}
+        ref = {"asset": "BTC", "time": START + reference_offset, "close": 100.0}
+        # Reference history may precede discovery. Duplicate frames describe the same round.
+        for kind, data in [("reference", ref), ("market", market), ("book", book),
+                           ("settlement", {"slug": "round", "payout": 0})]:
+            frames.extend([{"received": market["end"] if kind == "settlement" else START,
+                            "kind": kind, "data": data}] * 2)
+    path = tmp_path / "coverage.ndjson"
+    path.write_text("\n".join(map(jsonify, frames)) + "\n")
+    run_replay(path, strategy="late_trend")
+    coverage = json.loads(capsys.readouterr().out)["coverage"]
+    assert coverage["status"] == status
+    assert coverage["strategy_intervals_minutes"] == [15]
+    assert coverage["by_market"] == ({
+        f"BTC-{minutes}": {"rounds": 1, "two_sided_book": int(bid),
+                           "in_round_reference": int(reference_offset == 0),
+                           "both_inputs": int(bid and reference_offset == 0),
+                           "official_payout": 1, "order_attempts": 0}
+    } if minutes else {})
+
+
+def test_daily_loss_pause_and_funded_buy_require_separate_approval(rig):
+    engine, sdk, now = rig
+    engine.state("live")["account"] = "account"
+
+    async def workflow():
+        await engine.halt("live", False)
+        order = engine.draft(order_payload(mode="live"))
+        with pytest.raises(TradeError, match="require an unexpired user approval"):
+            await engine.submit(order)
+        engine.state("live")["blotter"].append({"time": now[0], "pnl": "-10"})
+        with pytest.raises(TradeError, match="Daily loss limit"):
+            await engine.preview(order_payload(mode="live"))
+        assert not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def test_resting_fill_cannot_use_cached_cross_from_before_order(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        book(engine, stamp=now[0] - 3, observed=now[0])
+        order = engine.draft(order_payload(kind="limit", limit=".48"), source="scalp")
+        await engine.submit(order)
+        now[0] += 1
+        book(engine, ask=".46", bid=".44", stamp=now[0] - 2, observed=now[0])
+        await engine.maintain()
+        assert order["filled"] == "0"
+        now[0] += 1
+        book(engine, ask=".46", bid=".44")
+        await engine.maintain()
+        assert order["state"] == "filled"
+
+    asyncio.run(workflow())
+
+
+def test_missing_book_does_not_prevent_other_market_refresh(rig):
+    engine, sdk, _ = rig
+    engine.active["ETH-15"] = "eth-15-test"
+
+    async def remote(slug, *, fresh=False):
+        assert fresh
+        if slug == "eth-15-test":
+            raise VenueError("Book unavailable", status=404)
+        return book(engine)
+
+    sdk.book = remote
+
+    async def workflow():
+        results = await asyncio.gather(feeds.book(engine, "ETH-15"), feeds.book(engine, "BTC-15"),
+                                       return_exceptions=True)
+        assert isinstance(results[0], VenueError)
+        assert results[1] is None
+        assert engine.books["btc-15-test"]["open"]
+
+    asyncio.run(workflow())
+
+
+def test_terminal_pulls_and_acknowledges_https_relay_alerts(monkeypatch, tmp_path, rig):
+    engine, sdk, now = rig
+    now[0] = int(time.time())
+    token = "relay-test-" + "x" * 24
+    monkeypatch.setattr(relay, "path", tmp_path / "pull-relay.sqlite")
+    monkeypatch.setenv("ROUNDLINE_RELAY_TOKEN", token)
+    monkeypatch.setenv("ROUNDLINE_RELAY_URL", "https://relay.test")
+    alert = {"id": "eth-15-qa", "asset": "ETH", "minutes": 15, "side": "DOWN",
+             "timestamp": utc(time.time()), "label": "Relay integration"}
+    mrea = {"id": "mrea-btc-15-new", "kind": "mrea", "asset": "BTC", "minutes": 15, "timestamp": now[0],
+            "symbol": "COINBASE:BTCUSD", "trend_tf": "3D", "range_tf": "60",
+            "macro": "NEUTRAL", "regime": "RANGE", "efficiency": .18}
+
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app),
+                                     base_url="https://relay.test") as http:
+            sdk.http = http
+            submitted = await http.post("/tradingview", headers={"X-Roundline-TradingView": "verified"}, json=alert)
+            assert submitted.status_code == 202
+            for update in (mrea, {**mrea, "id": "mrea-btc-15-old", "timestamp": now[0] - 60, "regime": "TRANSITION"}):
+                delivered = await http.post("/tradingview", headers={"X-Roundline-TradingView": "verified"}, json=update)
+                assert delivered.status_code == 202
+            await feeds.relay_pull(engine)
+            await feeds.relay_pull(engine)
+            assert engine.relay_status == "Relay connected"
+            assert [row["id"] for row in engine.ledger.alerts()] == [alert["id"]]
+            queue = await http.get("/queue", headers={"Authorization": f"Bearer {token}"})
+            assert queue.json()["alerts"] == []
+            app = create_app(tmp_path / "unused.sqlite", supplied_engine=engine)
+            async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8787") as client:
+                assert (await client.get("/api/state?key=BTC-15")).json()["mrea"] == {**mrea, "stale": False}
+                assert (await client.get("/api/state?key=ETH-15")).json()["mrea"] is None
+                now[0] += 1801
+                assert (await client.get("/api/state?key=BTC-15")).json()["mrea"]["stale"]
+            assert not engine.state("paper")["orders"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def test_account_setup_verifies_before_saving_and_reuses_credentials(monkeypatch, tmp_path, rig):
+    from terminal.auth import password_hash
+
+    engine, _, _ = rig
+    monkeypatch.delenv("ROUNDLINE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("ROUNDLINE_CREDENTIAL_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    key = Ed25519PrivateKey.generate()
+    secret = base64.b64encode(key.private_bytes_raw()).decode()
+    key_id = "qa-us-key"
+    requests = []
+    good_pair = [False]
+    base = "http://127.0.0.1:8787"
+    db = tmp_path / "auth-web.sqlite"
+    user_data = tmp_path / "UserData.json"
+    password = "test-only passphrase"
+    salt = bytes(16)
+    credentials = {"username": "operator", "salt": salt.hex(), "hash": password_hash(password, salt).hex()}
+    payload = {"key_id": key_id, "secret_key": secret}
+
+    def exchange(request):
+        assert request.url.path == "/v1/account/balances"
+        assert request.method == "GET"
+        assert request.headers["X-PM-Access-Key"] == key_id
+        stamp = request.headers["X-PM-Timestamp"]
+        key.public_key().verify(base64.b64decode(request.headers["X-PM-Signature"]),
+                                f"{stamp}GET/v1/account/balances".encode())
+        assert secret not in str(request.headers)
+        if not good_pair[0]:
+            requests.append("rejected")
+            return httpx.Response(401, json={})
+        requests.append("authorized")
+        return httpx.Response(200, json={"balances": [{"currency": "USD", "buyingPower": 25, "currentBalance": "27.50"}]})
+
+    async def login(client, saved_id):
+        form = {"username": "operator", "password": password}
+        assert (await client.post("/login", data=form, headers={"Origin": base})).status_code == 303
+        session = await client.get("/api/session")
+        assert session.headers["cache-control"] == "no-store"
+        assert session.json()["saved_key_id"] == saved_id and secret not in session.text
+        return {"Origin": base, "X-Roundline-Token": session.json()["token"]}
+
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as exchange_client:
+            engine.venue = Venue(client=exchange_client)
+            app = create_app(db, supplied_engine=engine, credentials=credentials)
+            async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+                assert (await client.get("/api/session")).status_code == 401
+                assert (await client.post("/api/account", headers={"Origin": base}, json=payload)).status_code == 401
+                headers = await login(client, None)
+                assert (await client.post("/api/account", headers={"Origin": base}, json=payload)).status_code == 403
+                missing = await client.post("/api/account", headers=headers, json={"key_id": key_id})
+                assert missing.status_code == 409 and "No secret is saved" in missing.json()["error"]
+                malformed = await client.post("/api/account", headers=headers,
+                                              json={"key_id": key_id, "secret_key": {key_id: secret}})
+                assert malformed.status_code == 422 and secret not in malformed.text
+                bad_secret = await client.post("/api/account", headers=headers,
+                                               json={"key_id": key_id, "secret_key": "invalid format"})
+                assert bad_secret.status_code == 409 and "base64" in bad_secret.json()["error"]
+                rejected = await client.post("/api/account", headers=headers, json=payload)
+                assert rejected.status_code == 409 and "rejected the key pair" in rejected.json()["error"]
+                assert not user_data.exists() and engine.venue.signer is None and engine.state("live")["account"] is None
+                assert secret not in rejected.text
+                good_pair[0] = True
+                connected = await client.post("/api/account", headers=headers, json=payload)
+                assert connected.status_code == 200 and connected.json() == {"ok": True, "saved": True}
+                assert user_data.stat().st_mode & 0o777 == 0o600
+                assert json.loads(user_data.read_text()) == payload
+                live = (await client.get("/api/state?mode=live")).json()
+                assert live["account"]["buying_power"] == "25" and live["account"]["balance"] == "27.50" and live["halt"]
+                assert secret not in json.dumps(live) and secret not in json.dumps(engine.state("live"))
+                assert (await client.post("/logout", headers={"Origin": base})).status_code == 303
+                assert (await client.get("/api/session")).status_code == 401
+                await login(client, key_id)
+
+            new_ledger = Ledger(tmp_path / "engine.sqlite")
+            try:
+                restored = Engine(new_ledger, Venue(client=exchange_client))
+                app = create_app(db, supplied_engine=restored, credentials=credentials)
+                async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+                    assert restored.venue.signer is None
+                    headers = await login(client, key_id)
+                    reuse = await client.post("/api/account", headers=headers, json={"key_id": key_id})
+                    assert reuse.status_code == 200 and requests == ["rejected", "authorized", "authorized"]
+                    assert restored.venue.signer.key_id == key_id and not restored.live_armed and restored.automation is None
+            finally:
+                new_ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_credentials_private_storage_and_environment(monkeypatch, tmp_path):
+    from terminal import venue as venue_module
+
+    monkeypatch.delenv("ROUNDLINE_SECRET_KEY", raising=False)
+    monkeypatch.setenv("ROUNDLINE_CREDENTIAL_DIR", str(tmp_path / "credentials"))
+    secret = base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode()
+    venue_module.save_credentials("qa-us-key", secret)
+    path = venue_module.credential_path("qa-us-key")
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert venue_module.read_credentials("qa-us-key") == secret
+    user_data = venue_module.user_data_path(tmp_path)
+    assert user_data == path.parent / "UserData.json"
+    assert venue_module.read_credentials("qa-us-key", user_data=user_data) == secret
+    other = base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode()
+    venue_module.save_credentials("qa-us-key", other, user_data=user_data)
+    assert venue_module.read_credentials("qa-us-key", user_data=user_data) == other
+    path.chmod(0o644)
+    with pytest.raises(venue_module.CredentialError, match="owner-only"):
+        venue_module.read_credentials("qa-us-key")
+    monkeypatch.setenv("ROUNDLINE_SECRET_KEY", secret)
+    monkeypatch.setenv("ROUNDLINE_KEY_ID", "qa-us-key")
+    assert venue_module.read_credentials("qa-us-key") == secret
+    assert venue_module.read_credentials("qa-us-key", user_data=user_data) == secret
+    assert not venue_module.save_credentials("qa-us-key", secret, user_data=user_data)
+    assert venue_module.read_user_data(user_data) == ("qa-us-key", other)
+    with pytest.raises(venue_module.CredentialError, match="must match"):
+        venue_module.read_credentials("another-key")
+    with pytest.raises(venue_module.CredentialError, match="environment"):
+        venue_module.save_credentials("qa-us-key", other)
+    assert not list(path.parent.glob(".credential-*"))
+
+
+def test_credentials_atomic_replacement_and_symlink_rejection(monkeypatch, tmp_path):
+    from terminal import venue as venue_module
+
+    monkeypatch.delenv("ROUNDLINE_SECRET_KEY", raising=False)
+    monkeypatch.setenv("ROUNDLINE_CREDENTIAL_DIR", str(tmp_path / "credentials"))
+    secret = base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode()
+    replacement = base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode()
+    venue_module.save_credentials("qa", secret)
+    path = venue_module.credential_path("qa")
+    original_replace = venue_module.os.replace
+
+    def fail_replace(*args):
+        raise OSError("simulated failure")
+
+    monkeypatch.setattr(venue_module.os, "replace", fail_replace)
+    with pytest.raises(venue_module.CredentialError, match="could not save"):
+        venue_module.save_credentials("qa", replacement)
+    assert venue_module.read_credentials("qa") == secret
+    assert not list(path.parent.glob(".credential-*"))
+    monkeypatch.setattr(venue_module.os, "replace", original_replace)
+    venue_module.save_credentials("qa", replacement)
+    assert venue_module.read_credentials("qa") == replacement
+    path.unlink()
+    target = tmp_path / "target"
+    target.write_text(secret)
+    target.chmod(0o600)
+    path.symlink_to(target)
+    with pytest.raises(venue_module.CredentialError, match="could not read"):
+        venue_module.read_credentials("qa")
+
+
+def test_unix_data_directory(monkeypatch, tmp_path):
+    from terminal import app as terminal_app
+
+    monkeypatch.setattr(terminal_app.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    assert terminal_app.default_data_dir() == tmp_path / "roundline"
+    monkeypatch.setenv("XDG_DATA_HOME", "relative-path")
+    assert terminal_app.default_data_dir() == terminal_app.Path.home() / ".local/share/roundline"
+    monkeypatch.setattr(terminal_app.sys, "platform", "darwin")
+    assert terminal_app.default_data_dir() == terminal_app.Path.home() / "Library/Application Support/Roundline"
+
+
+def funded_signal(engine, *, slug="btc-15-test", bid=".94", ask=".96"):
+    market = engine.markets[slug]
+    book(engine, bid=bid, ask=ask, slug=slug)
+    end = int(engine.clock())
+    target = float(market["target"])
+    engine.reference[market["asset"]] = {
+        end - 15 + i: {field: target + i * 3 for field in ("open", "high", "low", "close")}
+        for i in range(16)
+    }
+    engine.midpoints[slug].clear()
+    mid = (D(bid) + D(ask)) / 2
+    engine.midpoints[slug].extend([(end - 5, mid - D(".04")), (end - 3, mid - D(".02")), (end, mid)])
+
+
+@pytest.mark.parametrize("rig", ["market_chaos_default"], indirect=True)
+def test_market_chaos_pauses_and_resumes_paper_entries(rig, monkeypatch):
+    engine, sdk, now = rig
+    opening = (START, "XNYS", "open")
+    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _: (opening, None))
+    assert all(engine.market_chaos_enabled(mode) for mode in ("paper", "live"))
+    engine.running["scalp"] = True
+    funded_signal(engine, bid=".84", ask=".86")
+    asyncio.run(engine.maintain())
+    assert not engine.state("paper")["orders"]
+    assert "XNYS open" in engine.signals["BTC-15", "scalp"]["status"]
+
+    now[0] = START + 45 * 60
+    market = engine.markets["btc-15-test"]
+    market.update(start=now[0], end=now[0] + 900)
+    funded_signal(engine, bid=".84", ask=".86")
+    engine.reference["BTC"][now[0] - 5]["close"] = 59800
+    with pytest.raises(TradeError, match="still swinging"):
+        engine.draft_strategy_entry("paper", "btc-15-test", "scalp", "UP", D(3), D(".85"), {})
+    assert not engine.state("paper")["orders"]
+
+    now[0] += 5
+    funded_signal(engine, bid=".84", ask=".86")
+    asyncio.run(engine.maintain())
+    order, = engine.state("paper")["orders"].values()
+    assert order["state"] == "working"
+    assert not sdk.sent
+
+
+@pytest.mark.parametrize("rig", ["market_chaos_default"], indirect=True)
+def test_market_chaos_funded_close_and_override(rig, monkeypatch):
+    engine, _, now = rig
+    market = engine.markets["btc-15-test"]
+    next_hour = (START // 3600 + 1) * 3600
+    closing = (next_hour, "XHKG", "close")
+    monkeypatch.setattr(stock_sessions, "adjacent_events",
+                        lambda stamp: (None, closing) if stamp < next_hour else (closing, None))
+    market.update(start=next_hour - 60, end=next_hour + 840)
+    now[0] = next_hour - 1
+    book(engine)
+    body = {"mode": "live", "slug": market["slug"], "side": "UP",
+            "action": "buy", "kind": "limit", "budget": D(3), "limit": D(".47")}
+    asyncio.run(connect_and_arm_manual(engine))
+    order = engine.draft(body, source="scalp", scalp_profile=True)
+    assert order["expiry"] == next_hour
+
+    now[0] += 1
+    book(engine)
+    with pytest.raises(TradeError, match="XHKG close"):
+        engine.validate(order)
+    engine.state("live")["pause_during_market_chaos"] = False
+    assert engine.draft(body, source="scalp", scalp_profile=True)["expiry"] > now[0]
+    assert engine.market_chaos_enabled("paper")
+
+
+@pytest.mark.parametrize("rig", ["market_chaos_default"], indirect=True)
+def test_funded_automation_resumes_and_ignores_off_market_swings(rig, monkeypatch):
+    engine, sdk, now = rig
+
+    opening = (START, "XHKG", "open")
+    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _: (opening, None))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine, bid=".84", ask=".86")
+        await engine.maintain()
+        assert not sdk.sent
+        assert "XHKG open" in engine.funded_signals["BTC-15", "scalp"]["status"]
+
+        now[0] = START + 45 * 60
+        market = engine.markets["btc-15-test"]
+        market.update(start=now[0], end=now[0] + 900)
+        funded_signal(engine, bid=".84", ask=".86")
+        await engine.maintain()
+        assert len(sdk.sent) == 1
+
+        now[0] += 6
+        funded_signal(engine, bid=".84", ask=".86")
+        engine.reference["BTC"][now[0] - 5]["close"] = 59800
+        await engine.maintain()
+        assert not sdk.canceled
+        assert engine.automation is not None
+
+    asyncio.run(workflow())
+
+
+def test_global_stock_calendar_uses_early_closes_holidays_and_off_market_hours():
+    def stamp(value):
+        return int(datetime.fromisoformat(value).timestamp())
+
+    events = stock_sessions.session_events(2026, 11)
+    assert (stamp("2026-11-27T18:00:00+00:00"), "XNYS", "close") in events
+    assert not any(code == "XNYS" and stamp("2026-11-26T00:00:00+00:00") <= when
+                   < stamp("2026-11-27T00:00:00+00:00") for when, code, _ in events)
+    assert (stamp("2026-11-27T01:30:00+00:00"), "XSHG", "open") in events
+    previous, upcoming = stock_sessions.adjacent_events(OFF_MARKET_START)
+    assert previous[0] + 45 * 60 < OFF_MARKET_START < upcoming[0]
+
+
+async def arm_auto(engine, **settings):
+    kwargs = {"markets": {"BTC-15"}, "strategies": {"scalp"}, "budget": D("3.00"),
+              "max_orders": 6, "duration_minutes": 60}
+    await engine.arm_funded_automation(**(kwargs | settings))
+
+
+async def connect_and_arm_manual(engine):
+    engine.state("live")["account"] = "account"
+    await engine.halt("live", False)
+
+
+def test_order_lookup_404_blocks_its_round_but_allows_other_markets(rig):
+    engine, sdk, _ = rig
+    eth = "eth-15-test"
+    engine.markets[eth] = {**engine.markets["btc-15-test"], "slug": eth, "asset": "ETH"}
+    engine.active["ETH-15"] = eth
+
+    async def missing(order, venue_id):
+        raise VenueError("Order lookup returned HTTP 404", status=404)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, markets={"BTC-15", "ETH-15"})
+        funded_signal(engine)
+        await engine.maintain()
+        [first] = engine.active_orders("live")
+        sdk.get = missing
+        funded_signal(engine, slug=eth)
+        await engine.maintain()
+        orders = list(engine.state("live")["orders"].values())
+        assert [order["key"] for order in orders] == ["BTC-15", "ETH-15"]
+        assert first["state"] == "submitted" and first["lookup_missing"]
+        assert engine.funded_round_attempted(first["slug"]) and engine.funded_entry_waiting(first["slug"])
+        assert engine.metrics("live")["loss_check"] < 0
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("status", ["canceled", "filled"])
+def test_funded_ioc_final_receipt_controls_retry_without_lookup(rig, status):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 280
+
+    async def place(order):
+        sdk.sent.append(order["id"])
+        fill = (D(order["qty"]), D(order["limit"]), D(".01")) if status == "filled" else (D(0), D(0), D(0))
+        return OrderPlacement(f"order-{len(sdk.sent)}", (status, *fill))
+
+    async def workflow():
+        sdk.place = place
+        sdk.preview_fee = "0.01"
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        late_trend_streak(engine, now)
+        for _ in range(15):
+            late_trend_offer(engine)
+            await engine.maintain()
+            now[0] += 1
+        assert len(sdk.sent) == (1 if status == "filled" else 2)
+        assert not engine.active_orders("live")
+        assert bool(engine.state("live")["positions"]) == (status == "filled")
+
+    asyncio.run(workflow())
+
+
+def test_lowering_funded_daily_loss_limit_stops_active_automation(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.state("live")["blotter"].append({"time": now[0], "pnl": "-3"})
+        engine.set_daily_loss_limit("live", D(3))
+        with pytest.raises(TradeError, match="Daily loss limit"):
+            await arm_auto(engine)
+
+        engine.set_daily_loss_limit("live", D("3.01"))
+        await arm_auto(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        [order] = engine.active_orders("live")
+        engine.set_daily_loss_limit("live", D(3))
+        assert engine.funded_automation_status() == {"active": False, "reason": "Daily loss limit reached"}
+        await engine.maintain()
+        assert sdk.canceled == [order["venue_id"]]
+        assert sdk.sent == [order["id"]]
+
+    asyncio.run(workflow())
+
+
+def test_unattended_session_runs_funded_lifecycle_with_no_manual_order_intent(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        assert not sdk.sent
+        await arm_auto(engine)
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert sdk.sent == [order["id"]]
+        assert sdk.previews == [(order["id"], False)]
+        assert order["automation_id"] == engine.automation.id
+        assert order["kind"] == "limit" and order["limit"] == "0.95" and order["post_only"]
+        assert reserve(D(order["qty"]), D(order["limit"])) <= 3
+        assert not engine.previews and not engine.state("paper")["orders"]
+        assert engine.funded_automation_status()["attempts"] == 1
+        sdk.report = ("filled", D(order["qty"]), D(".95"), D(".00"))
+        await engine.maintain()
+        holding = engine.state("live")["positions"][order["slug"]]
+        assert holding["exits"] == {"stop": "0.90", "take": "0.98", "timed": 25}
+        assert engine.funded_signals["BTC-15", "scalp"]["status"] == "Funded filled"
+
+        engine.stop_funded_automation("Stopped by the operator")
+        sdk.remote_net = D(holding["qty"])
+        now[0] += 1
+        book(engine, bid=".98", ask=".99")
+        await engine.maintain()
+        [sale] = [o for o in engine.state("live")["orders"].values() if o["action"] == "sell"]
+        assert sale["source"] == "Take profit" and sale["limit"] == "0.98"
+        sdk.report = ("filled", D(sale["qty"]), D(".98"), D(".00"))
+        await engine.maintain()
+        assert not engine.state("live")["positions"]
+        assert D(engine.state("live")["blotter"][-1]["pnl"]) > 0
+
+    asyncio.run(workflow())
+
+
+def test_funded_session_scope_budget_and_disarm_are_enforced(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        funded_signal(engine)
+        await arm_auto(engine, markets={"ETH-15"})
+        await engine.maintain()
+        assert not sdk.sent
+        engine.stop_funded_automation("New session")
+        with pytest.raises(TradeError, match="Select funded markets and strategies"):
+            await arm_auto(engine, strategies={"reversal"})
+        await arm_auto(engine)
+        forged = engine.draft(order_payload(mode="live", budget="5"), source="scalp")
+        with pytest.raises(TradeError, match="outside the armed"):
+            await engine.submit(forged, session=engine.automation)
+        session = engine.automation
+        now[0] += 1
+        book(engine)
+        funded_signal(engine)
+        candidate = engine.draft(order_payload(mode="live"), source="scalp")
+        await engine.halt("live", True)
+        with pytest.raises(TradeError, match="automation is off"):
+            await engine.submit(candidate, session=session)
+        await engine.maintain()
+        assert not sdk.sent and not engine.funded_automation_status()["active"]
+
+    asyncio.run(workflow())
+
+
+def test_funded_session_expiry_and_attempt_cap(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, duration_minutes=1)
+        now[0] += 61
+        book(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        assert not sdk.sent and engine.automation_reason == "Session time expired"
+        await arm_auto(engine, max_orders=1)
+        await engine.maintain()
+        assert len(sdk.sent) == 1
+        sdk.report = ("canceled", D(0), D(0), D(0))
+        await engine.maintain()
+        assert engine.automation is None and engine.automation_reason == "Session order limit reached"
+
+    asyncio.run(workflow())
+
+
+def test_funded_round_attempt_is_journaled_across_restart_and_rearm(rig, tmp_path):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        sdk.report = ("canceled", D(0), D(0), D(0))
+        await engine.maintain()
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            assert not restored.live_armed and restored.automation is None
+            restored.markets.update(engine.markets)
+            restored.active.update(engine.active)
+            book(restored)
+            funded_signal(restored)
+            await restored.maintain()
+            await connect_and_arm_manual(restored)
+            await arm_auto(restored)
+            await restored.maintain()
+            assert len(sdk.sent) == 1
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("changed", ["stale", "signal", "depth", "balance", "halt"])
+def test_funded_order_revalidates_after_signed_checks(rig, changed):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        bid, ask = (".84", ".86") if changed == "signal" else (".94", ".96")
+        funded_signal(engine, bid=bid, ask=ask)
+        preview = sdk.preview
+
+        async def drift(order, *, manual):
+            result = await preview(order, manual=manual)
+            if changed == "stale":
+                now[0] += 6
+            elif changed == "signal":
+                points = engine.midpoints[order["slug"]]
+                for index, (stamp, _) in enumerate(points):
+                    points[index] = (stamp, D(".87") - D(".01") * index)
+            elif changed == "depth":
+                now[0] += 1
+                book(engine, bid=".94", ask=".96", size="2")
+            elif changed == "balance":
+                engine.account = D(0)
+            else:
+                engine.state("live")["halt"] = True
+            return result
+
+        sdk.preview = drift
+        await engine.maintain()
+        assert len(sdk.previews) == 1
+        assert not sdk.sent
+        assert "Skipped" in engine.funded_signals["BTC-15", "scalp"]["status"]
+
+    asyncio.run(workflow())
+
+
+def test_funded_unknown_disarms_and_requires_reconciliation(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine)
+        sdk.unknown = True
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert order["state"] == "uncertain"
+        assert engine.state("live")["halt"]
+        assert engine.automation_reason == "Uncertain exchange order"
+        with pytest.raises(TradeError, match="Reconcile"):
+            await engine.halt("live", False)
+        now[0] += 3
+        book(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        assert len(sdk.sent) == 1
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("distinct_second_match", [False, True])
+def test_worker_recovers_old_order_by_signed_trade_history(rig, distinct_second_match):
+    engine, _, now = rig
+    market = engine.markets["btc-15-test"]
+    order = engine.draft(order_payload(side="DOWN")) | {"mode": "live", "state": "uncertain"}
+    state = engine.state("live")
+    state["account"], state["halt"] = "account", True
+    state["orders"][order["id"]] = order
+    for i in range(81):
+        state["orders"][str(i)] = order | {"id": str(i), "state": "canceled", "created": order["created"] + i + 1}
+    assert snapshot(engine, "live", "BTC-15")["orders"][0] == order
+    yes_limit = str(1 - D(order["limit"]))
+    fill = {"id": "exchange-fill", "marketSlug": order["slug"], "side": "ORDER_SIDE_SELL", "price": yes_limit,
+            "type": "ORDER_TYPE_LIMIT", "quantity": order["qty"], "tif": TIF["immediate"],
+            "createTime": utc(order["created"] + 1)}
+    qty = D(order["qty"])
+    seen = []
+
+    async def request(method, path, *, signed=False, params=None):
+        assert method == "GET"
+        seen.append(path)
+        if path == "/v2/orders/open":
+            assert signed and params["slugs"] == order["slug"]
+            return {"orders": [], "eof": True}
+        if path == "/v1/portfolio/activities":
+            assert signed and params["marketSlug"] == order["slug"]
+            if params["types"] == "ACTIVITY_TYPE_POSITION_RESOLUTION":
+                return {"activities": [{"positionResolution": {
+                    "marketSlug": order["slug"], "beforePosition": {"netPositionDecimal": str(-qty - 1),
+                        "qtyBoughtDecimal": "0", "qtySoldDecimal": str(qty + 1), "bodPositionDecimal": "0",
+                        "baseCost": "1", "realized": "0"},
+                    "afterPosition": {"netPositionDecimal": "0", "realized": str(qty)},
+                }}], "eof": True}
+            assert params["types"] == "ACTIVITY_TYPE_TRADE"
+            candidate = fill
+            if params.get("cursor") and distinct_second_match:
+                candidate = fill | {"id": "different-fill"}
+            activity = {"trade": {"marketSlug": order["slug"], "isAggressor": True, "state": "TRADE_STATE_NEW",
+                                  "aggressorExecution": {"order": candidate},
+                                  "passiveExecution": {"order": fill | {"id": "counterparty"}}}}
+            return {"activities": [activity], "eof": True} if params.get("cursor") else {
+                "activities": [activity], "nextCursor": "two"}
+        if path == "/v2/order/exchange-fill":
+            assert signed
+            return {"order": fill | {"side": "ASK", "time_in_force": TIF["immediate"],
+                                     "create_time_ms": int((order["created"] + 1) * 1000),
+                                     "cumQuantity": order["qty"], "avgPx": yes_limit,
+                                     "commissionNotionalTotalCollected": ".01", "state": "ORDER_STATE_FILLED"}}
+        assert path == f"/v1/markets/{order['slug']}/settlement"
+        return {"slug": order["slug"], "settlement": "0"}
+
+    venue = object.__new__(Venue)
+    venue.signer, venue.request = object(), request
+    engine.venue = venue
+    now[0] = market["end"] + 3600
+    asyncio.run(engine.maintain())
+    assert state["halt"] and engine.automation is None
+    if distinct_second_match:
+        assert order["state"] == "uncertain" and engine.metrics("live")["reserved"] > 0
+        assert "/v2/order/exchange-fill" not in seen
+        return
+    assert order["state"] == "filled" and order["venue_id"] == "exchange-fill"
+    assert engine.metrics("live")["reserved"] == engine.metrics("live")["exposure"] == 0
+    [closed] = state["blotter"]
+    assert closed["time"] == market["end"] and D(closed["pnl"]) == qty * (1 - D(order["limit"])) - D(".01")
+    assert not state["positions"]
+
+
+@pytest.mark.parametrize("deadline_field", ["expiry", "send_by"])
+def test_place_does_not_send_past_deadline_after_exchange_throttle(rig, monkeypatch, deadline_field):
+    engine, _, now = rig
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    signer = Signer("mock-key", base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode())
+
+    def exchange(_request):
+        pytest.fail("expired order was sent over the network")
+
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+            venue = Venue(signer, client)
+            venue.blocked_until = time.monotonic() + 5
+            order = engine.draft(order_payload())
+            order[deadline_field] = now[0] + 1
+            with pytest.raises(VenueError) as result:
+                await venue.place(order)
+            assert result.value.definite_rejection
+            assert "LOCAL_DEADLINE_PASSED" in result.value.reasons
+
+    asyncio.run(workflow())
+
+
+def test_funded_automation_http_boundary_and_independent_paper_state(rig, tmp_path):
+    engine, sdk, _ = rig
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        app = create_app(tmp_path / "funded-http.sqlite", supplied_engine=engine)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            payload = {"markets": ["BTC-15"], "strategies": ["scalp"], "budget": "10",
+                       "max_orders": 2, "duration_minutes": 60}
+            path = "/api/funded-automation/arm"
+            assert (await client.post(path, json=payload)).status_code == 403
+            assert (await client.post(path, headers=headers, json=payload)).status_code == 422
+            payload["confirmation"] = "ARM FUNDED AUTOMATION"
+            assert (await client.post(path, headers=headers, json=payload | {"budget": "10.01"})).status_code == 409
+            assert (await client.post(path, headers=headers, json=payload | {"max_spread": ".06"})).status_code == 422
+            assert (await client.post(path, headers=headers, json=payload | {"late_trend_edge_filter": True})).status_code == 409
+            armed = await client.post(path, headers=headers, json=payload)
+            assert armed.json()["active"] and not any(engine.running.values())
+            assert armed.json()["budget"] == "10"
+            assert armed.json()["max_spread"] == "0.02"
+            assert armed.json()["late_trend_edge_filter"] is False
+            assert not sdk.sent
+            live = (await client.get("/api/state?mode=live")).json()
+            assert live["funded_automation"]["markets"] == ["BTC-15"]
+            funded_signal(engine)
+            await engine.maintain()
+            assert len(sdk.sent) == 1
+            stopped = await client.post("/api/funded-automation/disarm", headers=headers, json={})
+            assert stopped.status_code == 200 and stopped.json()["active"] is False
+            assert engine.live_armed
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("cap,widen_after_preview,allowed", [
+    (".02", False, False), (".03", False, True), (".03", True, False),
+])
+def test_funded_maker_spread_cap_at_scan_and_submission(rig, monkeypatch, cap, widen_after_preview, allowed):
+    engine, sdk, _ = rig
+
+    async def preview(order, *, manual):
+        if widen_after_preview:
+            book(engine, bid=".94", ask=".98")
+        return "0.00"
+
+    async def workflow():
+        funded_signal(engine, bid=".94", ask=".97")
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, max_spread=D(cap))
+        monkeypatch.setattr(sdk, "preview", preview)
+        await engine.maintain()
+        assert bool(sdk.sent) == allowed
+        if not allowed:
+            assert "Spread" in engine.funded_signals["BTC-15", "scalp"]["status"]
+
+    asyncio.run(workflow())
+
+
+def test_edit_funded_limits_and_refresh_balance_without_arming(rig, tmp_path):
+    engine, sdk, _ = rig
+    engine.state("live")["account"] = "fixture"
+    base = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "settings.sqlite", supplied_engine=engine)
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            assert (await client.post("/api/account/refresh", headers=headers, json={})).status_code == 200
+            edited = {"mode": "live", "per_buy": "12.25", "allocation": "125"}
+            assert (await client.post("/api/trade-limits", headers=headers, json=edited)).status_code == 200
+            live = (await client.get("/api/state?mode=live")).json()
+            assert live["account"]["balance"] == "80" and live["stats"]["available"] == "75"
+            assert live["per_order_limit"] == "12.25" and live["funded_allocation"] == "125"
+            assert live["halt"] and not sdk.sent and engine.per_buy_limit("paper") == 10
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk)
+        try:
+            assert restored.per_buy_limit("live") == D("12.25") and restored.funded_allocation() == 125
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_display_resets_preserve_positions_and_trade_history(rig, tmp_path):
+    engine, _, now = rig
+    base = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "display.sqlite", supplied_engine=engine)
+
+    async def workflow():
+        order = engine.draft(order_payload())
+        await engine.submit(order)
+        position = engine.state("paper")["positions"][order["slug"]]
+        engine.state("paper")["blotter"].append({"time": now[0], "slug": "old", "key": "BTC-15",
+            "side": "UP", "qty": "1", "entry": ".5", "exit": "1", "fees": "0", "pnl": ".5",
+            "source": "manual", "reason": "Settlement"})
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            url = "/api/display/paper/clear-pending-positions"
+            assert (await client.post(url, headers=headers, json={})).status_code == 200
+            assert len((await client.get("/api/state?mode=paper")).json()["positions"]) == 1
+            now[0] = position["end"] + 1
+            assert (await client.post(url, headers=headers, json={})).status_code == 200
+            assert (await client.post("/api/display/paper/reset-win-rate", headers=headers, json={})).status_code == 200
+            result = (await client.get("/api/state?mode=paper")).json()
+            assert result["positions"] == [] and result["stats"]["count"] == 0
+            assert len(result["blotter"]) == 1 and order["slug"] in engine.state("paper")["positions"]
+            assert engine.metrics("paper")["exposure"] > 0
+            assert engine.state("live").get("win_rate_reset_index") is None
+        restored = Ledger(tmp_path / "engine.sqlite")
+        try:
+            assert restored.data["paper"]["positions"][order["slug"]]["hidden_pending"]
+            assert restored.data["paper"]["win_rate_reset_index"] == 1
+        finally:
+            restored.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_funded_fifty_dollar_ceiling_allows_one_full_order_with_headroom(rig, tmp_path):
+    engine, _, _ = rig
+    base = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "limits.sqlite", supplied_engine=engine)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            settings = "/api/trade-limits"
+            assert (await client.post(settings, headers=headers, json={"mode": "live", "per_buy": "50.01"})).status_code == 422
+            assert (await client.post(settings, headers=headers, json={"mode": "paper", "per_buy": "50"})).status_code == 422
+            assert (await client.post(settings, headers=headers, json={"mode": "live", "per_buy": "50"})).status_code == 200
+            state = (await client.get("/api/state?mode=live")).json()
+            assert state["per_order_limit"] == state["exposure_limit"] == "50"
+            assert engine.exposure_limit("paper") == 15
+            arm = {"markets": ["BTC-15"], "strategies": ["scalp"], "duration_minutes": 30,
+                   "max_orders": 2, "confirmation": "ARM FUNDED AUTOMATION"}
+            assert (await client.post("/api/funded-automation/arm", headers=headers, json=arm)).json()["budget"] == "10"
+            engine.stop_funded_automation("Testing $50 budget")
+            armed = await client.post("/api/funded-automation/arm", headers=headers, json=arm | {"budget": "50"})
+            assert armed.json()["budget"] == "50"
+        order = engine.draft(order_payload(mode="live", budget="50"))
+        assert D("49.90") < reserve(D(order["qty"]), D(order["limit"])) <= 50
+
+    asyncio.run(workflow())
+
+
+def test_funded_worker_signs_preview_places_maker_order_and_reconciles(rig):
+    engine, _, now = rig
+    now[0] = int(time.time())
+    market = engine.markets["btc-15-test"]
+    market.update(start=now[0] - 30, end=now[0] + 270)
+    engine.books.clear()
+    book(engine)
+    funded_signal(engine)
+    account_key = Ed25519PrivateKey.generate()
+    signer = Signer("mock-api-key", base64.b64encode(account_key.private_bytes_raw()).decode())
+    signed_orders = []
+
+    def mock_exchange(request):
+        path, method = request.url.path, request.method
+        assert request.url.host == "api.polymarket.us"
+        stamp = request.headers["X-PM-Timestamp"]
+        account_key.public_key().verify(base64.b64decode(request.headers["X-PM-Signature"]),
+                                        f"{stamp}{method}{path}".encode())
+        if path == "/v1/account/balances":
+            return httpx.Response(200, json={"balances": [{"currency": "USD", "buyingPower": "50"}]})
+        if path == "/v1/portfolio/positions":
+            assert request.url.params["market"] == market["slug"]
+            return httpx.Response(200, json={"positions": {}, "eof": True})
+        if path == "/v2/orders/open":
+            assert request.url.params["slugs"] == market["slug"]
+            return httpx.Response(200, json={"orders": [], "eof": True})
+        if path == "/v1/order/preview":
+            preview = json.loads(request.content)["request"]
+            assert preview["manualOrderIndicator"] == "MANUAL_ORDER_INDICATOR_AUTOMATIC"
+            assert preview["tif"] == TIF["limit"] and preview["intent"] == "ORDER_INTENT_BUY_LONG"
+            assert preview["participateDontInitiate"] is True
+            estimate = {**preview, "commissionNotionalTotalCollected": {"value": ".03", "currency": "USD"}}
+            return httpx.Response(200, json={"order": estimate})
+        if path == "/v2/orders":
+            assert method == "POST"
+            [journaled] = engine.state("live")["orders"].values()
+            assert journaled["state"] == "submitting"
+            assert request.headers["Idempotency-Key"] == journaled["id"]
+            payload = json.loads(request.content)
+            assert payload == {
+                "marketSlug": market["slug"], "side": "BID", "price": {"value": "0.95", "currency": "USD"},
+                "quantity": journaled["qty"], "time_in_force": TIF["limit"], "post_only": True,
+                "expiration_time_ms": str(journaled["expiry"] * 1000),
+            }
+            signed_orders.append(payload)
+            return httpx.Response(200, json={"id": "venue-auto-order"})
+        if path == "/v2/order/venue-auto-order":
+            [original] = signed_orders
+            return httpx.Response(200, json={"order": {
+                **original, "id": "venue-auto-order", "cumQuantity": original["quantity"],
+                "avgPx": {"value": ".95", "currency": "USD"}, "create_time_ms": int(now[0] * 1000),
+                "good_till_time_ms": original["expiration_time_ms"],
+                "state": "ORDER_STATE_FILLED", "commissionNotionalTotalCollected": {"value": ".00", "currency": "USD"},
+            }})
+        pytest.fail(f"Unexpected exchange request {method} {path}")
+
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_exchange)) as client:
+            engine.venue = Venue(signer, client)
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine)
+            await engine.maintain()
+            await engine.maintain()
+            await engine.maintain()
+            assert len(signed_orders) == 1
+            [order] = engine.state("live")["orders"].values()
+            assert order["state"] == "filled" and order["venue_id"] == "venue-auto-order"
+            assert not engine.previews and not engine.state("paper")["orders"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize(
+    "bid,ask,target",
+    [(".83", ".85", None), (".84", ".86", ".98"), (".89", ".91", ".98"),
+     (".90", ".92", ".98"), (".94", ".96", ".98"),
+     (".95", ".97", ".99"), (".96", ".98", ".99"), (".97", ".99", None), (".92", ".96", None)],
+)
+def test_refined_funded_entry_band_and_profit_floor(rig, bid, ask, target):
+    engine, sdk, _ = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine, bid=bid, ask=ask)
+        await engine.maintain()
+        orders = list(engine.state("live")["orders"].values())
+        if target is None:
+            assert not orders and not sdk.sent
+        else:
+            [order] = orders
+            assert D(".85") <= D(order["limit"]) <= D(".97")
+            assert D(order["limit"]) == D(bid) + D(".01")
+            assert order["post_only"] and order["kind"] == "limit"
+            assert order["expiry"] <= engine.clock() + 12
+            assert D(order["exits"]["take"]) == D(target)
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("baseline,bid,ask,allowed", [
+    (False, ".85", ".87", True), (False, ".86", ".88", False), (True, ".86", ".88", True),
+])
+def test_paper_scalp_requires_target_to_cover_stressed_loss(rig, baseline, bid, ask, allowed):
+    engine, sdk, now = rig
+    engine.paper_scalp_guard = not baseline
+    engine.running["scalp"] = True
+    funded_signal(engine, bid=bid, ask=ask)
+
+    async def workflow():
+        await engine.maintain()
+        orders = engine.state("paper")["orders"]
+        if not allowed:
+            assert not orders
+            assert "stressed stop loss" in engine.signals["BTC-15", "scalp"]["status"]
+            now[0] += 1
+            funded_signal(engine, bid=".85", ask=".87")
+            await engine.maintain()
+        [entry] = orders.values()
+        assert entry["state"] == "working" and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side,partial", [("UP", False), ("DOWN", False), ("UP", True)])
+def test_paper_scalp_cancels_before_crossing_after_momentum_reverses(rig, side, partial):
+    engine, sdk, now = rig
+    engine.running["scalp"] = True
+    if side == "UP":
+        funded_signal(engine, bid=".85", ask=".87")
+    else:
+        book(engine, bid=".13", ask=".15")
+        end = now[0]
+        engine.reference["BTC"] = {end - 15 + i: {"close": 60_000 - i * 3} for i in range(16)}
+        engine.midpoints["btc-15-test"].clear()
+        engine.midpoints["btc-15-test"].extend([(end - 5, D(".18")), (end - 3, D(".16")), (end, D(".14"))])
+
+    async def workflow():
+        await engine.maintain()
+        [entry] = engine.state("paper")["orders"].values()
+        assert entry["side"] == side
+        if partial:
+            now[0] += 1
+            book(engine, bid=".83", ask=".85", size="1")
+            await engine.maintain()
+            assert entry["state"] == "partial"
+        now[0] += 1
+        engine.reference["BTC"][now[0]] = {"close": 59_950 if side == "UP" else 60_050}
+        if side == "UP":
+            book(engine, bid=".83", ask=".85")
+        else:
+            book(engine, bid=".15", ask=".17")
+        await engine.maintain()
+        assert entry["state"] == "canceled" and D(entry["filled"]) == int(partial)
+        assert "momentum reversed" in entry["message"]
+        positions = engine.state("paper")["positions"]
+        if partial:
+            assert D(positions[entry["slug"]]["qty"]) == 1
+        else:
+            assert not positions
+        assert not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def test_paper_scalp_skips_crosses_with_stale_reference_until_next_book(rig):
+    engine, _, now = rig
+    engine.running["scalp"] = True
+    funded_signal(engine, bid=".85", ask=".87")
+
+    async def workflow():
+        await engine.maintain()
+        [entry] = engine.state("paper")["orders"].values()
+        now[0] += 6
+        book(engine, bid=".83", ask=".85")
+        await engine.maintain()
+        assert entry["state"] == "working" and D(entry["filled"]) == 0
+        engine.reference["BTC"].update({now[0] - 5: {"close": 60_050}, now[0]: {"close": 60_060}})
+        await engine.maintain()
+        assert entry["state"] == "working" and D(entry["filled"]) == 0
+        now[0] += 1
+        book(engine, bid=".83", ask=".85")
+        await engine.maintain()
+        assert entry["state"] == "filled" and D(entry["filled"]) > 0
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("fill,legacy,halts", [(".85", False, False), (".84", False, True), (".90", True, True)])
+def test_funded_scalp_reconciles_against_its_approved_floor(rig, fill, legacy, halts):
+    engine, sdk, _ = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine, **({} if legacy else {"bid": ".84", "ask": ".86"}))
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        if legacy:
+            del order["entry_min"]
+        sdk.report = ("filled", D(order["qty"]), D(fill), D(0))
+        await engine.maintain()
+        assert order["state"] == "filled"
+        assert engine.state("live")["halt"] is halts
+        assert (engine.automation is None) is halts
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("hard_stop", [False, True])
+def test_refined_stop_ignores_flash_dips_and_keeps_hard_stop(rig, hard_stop):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        [buy] = engine.state("live")["orders"].values()
+        sdk.report = ("filled", D(buy["qty"]), D(".95"), D(0))
+        sdk.remote_net = D(buy["qty"])
+        await engine.maintain()
+        engine.stop_funded_automation("Test")
+
+        now[0] += 1
+        bid = ".85" if hard_stop else ".89"
+        book(engine, bid=bid, ask=".91")
+        await engine.maintain()
+        if hard_stop:
+            assert len(sdk.sent) == 2
+            assert list(engine.state("live")["orders"].values())[-1]["source"] == "Stop loss"
+            return
+        assert len(sdk.sent) == 1
+        now[0] += 2
+        book(engine, bid=".93", ask=".94")
+        await engine.maintain()
+        now[0] += 5
+        book(engine, bid=".89", ask=".90")
+        await engine.maintain()
+        assert len(sdk.sent) == 1
+        now[0] += 3
+        await engine.maintain()
+        assert len(sdk.sent) == 1
+        book(engine, bid=".89", ask=".90")
+        await engine.maintain()
+        assert len(sdk.sent) == 2
+        [sale] = [o for o in engine.state("live")["orders"].values() if o["action"] == "sell"]
+        assert sale["source"] == "Stop loss"
+        sdk.report = ("filled", D(sale["qty"]), D(".89"), D(".01"))
+        await engine.maintain()
+        assert engine.state("live")["blotter"][-1]["held_seconds"] == 11
+
+    asyncio.run(workflow())
+
+
+def test_stopping_refined_strategy_cancels_working_maker_entry(rig):
+    engine, sdk, _ = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert order["state"] == "submitted"
+        engine.stop_funded_automation("Stopped by the operator")
+        await engine.cancel_paused_funded_entries()
+        assert sdk.canceled == [order["venue_id"]]
+        await engine.maintain()
+        assert len(sdk.canceled) == 1
+
+    asyncio.run(workflow())
+
+
+def test_refined_down_entry_and_profit_exit_use_outcome_prices(rig):
+    from terminal.venue import yes_price, yes_side
+
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine, bid=".02", ask=".04")
+        end = int(engine.clock())
+        engine.reference["BTC"] = {end - 15 + i: {"close": 60_000 - i * 3} for i in range(16)}
+        engine.midpoints["btc-15-test"].clear()
+        engine.midpoints["btc-15-test"].extend([(end - 5, D(".07")), (end - 3, D(".05")), (end, D(".03"))])
+        await engine.maintain()
+        [buy] = engine.state("live")["orders"].values()
+        assert buy["side"] == "DOWN" and buy["limit"] == "0.97"
+        assert yes_side(buy) == "ASK" and yes_price(buy) == D(".03")
+        sdk.report = ("filled", D(buy["qty"]), D(".97"), D(0))
+        sdk.remote_net = -D(buy["qty"])
+        await engine.maintain()
+
+        now[0] += 1
+        book(engine, bid=".01", ask=".02")
+        await engine.maintain()
+        assert len(sdk.sent) == 1
+        now[0] += 1
+        engine.update_book({"slug": "btc-15-test", "bid": [], "ask": [(D(".01"), D(20))],
+                            "open": True, "time": now[0], "source": "REST", "volume": "1"})
+        await engine.maintain()
+        [sale] = [o for o in engine.state("live")["orders"].values() if o["action"] == "sell"]
+        assert sale["source"] == "99¢ cash-out" and sale["limit"] == "0.99"
+        assert yes_side(sale) == "BID" and yes_price(sale) == D(".01")
+
+    asyncio.run(workflow())
+
+
+def ranging_market(engine, side="UP", *, baseline=".50", bounce=True, trending=False):
+    now = int(engine.clock())
+    offsets = list(range(-15, 16)) if trending else [0, 3, 0, -3] * 7 + [-3, -3, -3]
+    engine.reference["BTC"] = {now - 30 + i: {"close": 60000 + move} for i, move in enumerate(offsets)}
+    engine.books.clear()
+    engine.midpoints.clear()
+    engine.range_midpoints.clear()
+    prices = [D(baseline)] * 5 + [D(".36"), D(".37"), D(".39")] if bounce else [D(baseline)] * 5 + [
+        D(".43"), D(".41"), D(".39"),
+    ]
+    for age, midpoint in zip((24, 19, 15, 12, 9, 5, 3, 0), prices):
+        mid = midpoint if side == "UP" else 1 - midpoint
+        book(engine, bid=mid - D(".01"), ask=mid + D(".01"), stamp=now - age)
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_range_scalp_funded_maker_and_bounded_profit_in_both_outcomes(rig, side):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"range_scalp"})
+        ranging_market(engine, side)
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert order["side"] == side and order["source"] == "range_scalp"
+        assert order["limit"] == "0.39" and order["post_only"] and order["expiry"] == now[0] + 8
+        assert order["exits"] == {"stop": "0.34", "take": "0.49", "timed": 40}
+        sdk.report = ("filled", D(order["qty"]), D(".39"), D(0))
+        sdk.remote_net = D(order["qty"]) * (1 if side == "UP" else -1)
+        await engine.maintain()
+        assert engine.funded_automation_status()["active"] and not engine.state("live")["halt"]
+        now[0] += 1
+        book(engine, bid=".49", ask=".51")
+        await engine.maintain()
+        [exit_order] = [o for o in engine.state("live")["orders"].values() if o["action"] == "sell"]
+        assert exit_order["side"] == side and exit_order["source"] == "Take profit" and exit_order["limit"] == "0.49"
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("case", ["one-way", "no bounce", "too little upside", "near close"])
+def test_range_scalp_skips_unqualified_setups(rig, case):
+    engine, sdk, now = rig
+    ranging_market(engine, baseline=".45" if case == "too little upside" else ".50",
+                   bounce=case != "no bounce", trending=case == "one-way")
+    if case == "near close":
+        engine.markets["btc-15-test"]["end"] = now[0] + 90
+    engine.running["range_scalp"] = True
+    asyncio.run(engine.maintain())
+    assert not engine.state("paper")["orders"] and not sdk.sent
+
+
+def test_range_scalp_paper_runs_from_fill_to_max_hold(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        ranging_market(engine)
+        engine.running["range_scalp"] = True
+        await engine.maintain()
+        now[0] += 1
+        book(engine, bid=".36", ask=".38")
+        await engine.maintain()
+        assert engine.state("paper")["positions"]["btc-15-test"]["source"] == "range_scalp"
+        now[0] += 44
+        book(engine, bid=".38", ask=".40")
+        await engine.maintain()
+        assert engine.state("paper")["positions"]
+        now[0] += 1
+        book(engine, bid=".38", ask=".40")
+        await engine.maintain()
+        [trade] = engine.state("paper")["blotter"]
+        assert trade["reason"] == "Max hold" and trade["held_seconds"] == 45
+        assert not engine.state("paper")["positions"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def late_trend_index(engine, now, *, direction=1, offset=0):
+    engine.reference["BTC"] = {
+        now - 60 + i: {"close": 60_000 + offset + direction * (i - 29)} for i in range(61)
+    }
+
+
+def late_trend_market(engine):
+    slug = engine.active.pop("BTC-15")
+    market = engine.markets[slug]
+    market.update(minutes=15, end=START + 900)
+    engine.active["BTC-15"] = slug
+    return market
+
+
+def late_trend_offer(engine, *, side="UP", offer=".97", spread=".01", offset=100):
+    direction = 1 if side == "UP" else -1
+    late_trend_index(engine, engine.clock(), direction=direction, offset=direction * offset)
+    ask = D(offer)
+    bid = ask - D(spread)
+    if side == "DOWN":
+        bid, ask = 1 - ask, 1 - bid
+    return book(engine, bid=bid, ask=ask, slug=engine.active["BTC-15"])
+
+
+def late_trend_streak(engine, now, **quote):
+    for stamp in range(now[0] - 10, now[0] + 1):
+        now[0] = stamp
+        late_trend_offer(engine, **quote)
+
+
+@pytest.mark.parametrize("key", ["BTC-15", "ETH-15"])
+def test_book_fallback_checks_websocket_exchange_time(rig, key, monkeypatch):
+    engine, sdk, now = rig
+    slug = engine.active["BTC-15"]
+    engine.active[key] = slug
+    requested = []
+
+    async def fetch(slug, *, fresh=False):
+        requested.append((slug, fresh))
+        return {**engine.books[slug], "time": now[0], "source": "REST"}
+
+    monkeypatch.setattr(sdk, "book", fetch, raising=False)
+    engine.books[slug].update(source="WebSocket", observed=now[0], time=now[0] - 2)
+    asyncio.run(feeds.book(engine, key))
+    assert not requested
+    engine.books[slug]["time"] = now[0] - 6
+    asyncio.run(feeds.book(engine, key))
+    assert requested == [(slug, True)]
+
+
+@pytest.mark.parametrize("capacity_drops", [False, True])
+def test_late_trend_funded_uses_post_balance_quote_and_displayed_depth(rig, capacity_drops):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 250
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"}, late_trend_percent=D(10))
+        late_trend_streak(engine, now, offer=".80")
+
+        async def refreshed_balance():
+            now[0] += 1
+            late_trend_index(engine, now[0], offset=100)
+            book(engine, bid=".80", ask=".81", size="2", slug=slug)
+            return AccountBalance(D(75), D(80))
+
+        sdk.balance = refreshed_balance
+        if capacity_drops:
+            original_preview = sdk.preview
+
+            async def preview(order, *, manual):
+                engine.set_trade_limits("live", engine.per_buy_limit("live"), D(2))
+                return await original_preview(order, manual=manual)
+
+            sdk.preview = preview
+        await engine.maintain()
+        if capacity_drops:
+            assert len(sdk.previews) == 1 and not sdk.sent and not engine.state("live")["orders"]
+            reason = engine.funded_signals["BTC-15", "late_trend"]["status"]
+            assert "headroom is below the Late Trend entry size" in reason
+            return
+        [order] = engine.state("live")["orders"].values()
+        assert sdk.sent == [order["id"]]
+        assert D(order["limit"]) == D(".81") and D(order["qty"]) == 2
+        assert D(order["late_trend_execution"]["budget_quantity"]) > 2
+        assert order["decision"]["time"] == order["decision"]["book_time"] == now[0]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("managed", [False, True])
+def test_late_trend_skips_when_pending_exposure_leaves_only_cents(rig, mode, managed):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 270
+    prior = {"slug": "previous-round", "mode": mode, "action": "buy", "side": "UP", "key": "BTC-15",
+             "end": market["start"], "exits": {}, "source": "late_trend", "filled": "0", "gross": "0", "fees": "0"}
+    engine.apply_fill(prior, D(20), D("14.98"), D(0))
+    engine.set_daily_loss_limit(mode, D(30))
+
+    async def workflow():
+        if mode == "live":
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"}, late_trend_percent=D(5),
+                           hypervisor_cap=managed)
+            sdk.preview_fee = "0"
+            evaluate = engine.evaluate_funded
+            signals = engine.funded_signals
+        else:
+            engine.running["late_trend"] = True
+            engine.set_paper_late_trend_percent(D(5))
+            engine.state("paper")["hypervisor_enabled"] = managed
+
+            async def evaluate():
+                await engine.evaluate(slug)
+
+            signals = engine.signals
+
+        late_trend_streak(engine, now, offer=".88")
+        late_trend_offer(engine, offer=".90")
+        await evaluate()
+        assert not engine.state(mode)["orders"] and not sdk.previews and not sdk.sent
+        assert "exposure headroom is below the Late Trend entry size" in signals["BTC-15", "late_trend"]["status"]
+
+        engine.dispose(mode, prior["slug"], D(20), D(20), D(0), "Settlement")
+        now[0] += 12
+        late_trend_streak(engine, now, offer=".88")
+        late_trend_offer(engine, offer=".90")
+        await evaluate()
+        [order] = engine.state(mode)["orders"].values()
+        budget = D("3.00") if mode == "live" else D("5.25")
+        if managed:
+            assert D(order["hypervisor"]["round_budget"]) == budget
+            budget = D(order["hypervisor"]["budget"])
+        assert D(order["qty"]) == estimate_size(budget, D(".90"), D(".01"))
+
+    asyncio.run(workflow())
+
+
+def test_paper_momentum_streak_does_not_change_funded_confidence(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 260
+    engine.set_paper_late_trend_momentum(True)
+    engine.running["late_trend"] = True
+    late_trend_streak(engine, now, offer=".80")
+    quote = engine.books[slug]
+    baseline = engine.entry_confidence("live", market, quote, "UP", now[0])
+    trial = engine.entry_confidence("paper", market, quote, "UP", now[0])
+    midpoint = late_trend.market_midpoint(quote)
+    assert midpoint < trial < baseline
+    assert engine.late_trend_stable_seconds(market, "UP", now[0], mode="paper") == 10
+
+    now[0] += 1
+    engine.reference["BTC"] = {now[0] - 70 + i: {"close": 60_000 + 4 * min(i, 60) - max(0, i - 60)}
+                               for i in range(71)}
+    book(engine, bid=".79", ask=".80", slug=slug)
+    asyncio.run(engine.evaluate(slug))
+    assert "10-second index move" in engine.signals["BTC-15", "late_trend"]["status"]
+    assert not engine.state("paper")["orders"]
+    assert engine.late_trend_stable_seconds(market, "UP", now[0], mode="paper") == 0
+    assert engine.late_trend_stable_seconds(market, "UP", now[0]) >= 10
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_paper_partial_hedge_uses_depth_once_and_survives_restart(rig, tmp_path, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 240
+    engine.set_paper_late_trend_hedge(True)
+    engine.running["late_trend"] = True
+    late_trend_streak(engine, now, side=side, offer=".90")
+    asyncio.run(engine.evaluate(slug))
+    initial = D(engine.state("paper")["positions"][slug]["qty"])
+    engine.running["late_trend"] = False
+    now[0] += 10
+    direction = 1 if side == "UP" else -1
+    engine.reference["BTC"] = {now[0] - i: {"close": 60_000 + direction * (i - 20)} for i in range(12)}
+    held_bid, held_ask = D(".70"), D(".71")
+    bid, ask = (held_bid, held_ask) if side == "UP" else (1 - held_ask, 1 - held_bid)
+    book(engine, bid=bid, ask=ask, size=".49", slug=slug)
+    asyncio.run(engine.maintain())
+    [hedge] = [order for order in engine.state("paper")["orders"].values() if order["source"] == LATE_TREND_HEDGE]
+    position = engine.state("paper")["positions"][slug]
+    assert hedge["state"] == "filled" and D(hedge["filled"]) == D(".49") < initial / 2
+    assert D(hedge["limit"]) == D(".68")
+    assert D(position["qty"]) == initial - D(".49") and position["late_trend_hedged"]
+    assert engine.state("paper")["blotter"][-1]["reason"] == LATE_TREND_HEDGE
+
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        restored.active, restored.markets = engine.active, engine.markets
+        restored.reference, restored.range_midpoints = engine.reference, engine.range_midpoints
+        now[0] += 1
+        book(restored, bid=bid, ask=ask, slug=slug)
+        asyncio.run(restored.maintain())
+        assert D(restored.state("paper")["positions"][slug]["qty"]) == initial - D(".49")
+        assert not sdk.sent
+    finally:
+        restored.ledger.conn.close()
+
+
+@pytest.mark.parametrize("asset,threshold", [("BTC", 150), ("ETH", 6)])
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_late_trend_99_cent_distance_exception(rig, asset, threshold, side, mode):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 290
+
+    async def workflow():
+        if mode == "live":
+            sdk.preview_fee = "0.01"
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        else:
+            engine.running["late_trend"] = True
+        late_trend_streak(engine, now, side=side)
+        await engine.maintain()
+        [entry] = engine.state(mode)["orders"].values()
+        if mode == "live":
+            sdk.report = ("filled", D(entry["qty"]), D(".97"), D(".01"))
+            sdk.remote_net = D(entry["qty"]) * (1 if side == "UP" else -1)
+            await engine.maintain()
+        market["asset"] = asset
+        # Keep this fixture's BTC market key while exercising both asset thresholds.
+        engine.active[f"{asset}-15"] = market["slug"]
+        direction = 1 if side == "UP" else -1
+        now[0] += 1
+        cash_out_book(engine, side, ".99")
+        engine.reference[asset] = {now[0]: {"close": 60000 + direction * (threshold + 1)}}
+        await engine.maintain()
+        assert len(engine.state(mode)["orders"]) == 1
+        now[0] += 1
+        cash_out_book(engine, side, ".99")
+        engine.reference[asset] = {now[0]: {"close": 60000 + direction * threshold}}
+        await engine.maintain()
+        [sale] = [o for o in engine.state(mode)["orders"].values() if o["action"] == "sell"]
+        assert sale["source"] == "99¢ cash-out" and sale["limit"] == "0.99"
+
+    asyncio.run(workflow())
+
+
+def test_late_trend_hold_requires_fresh_favorable_reference(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    position = {"source": "late_trend", "side": "UP"}
+    engine.reference["BTC"] = {now[0]: {"close": 59800}}
+    assert not engine.late_trend_hold(position, market, now[0])
+    engine.reference["BTC"] = {now[0] - 6: {"close": 60200}}
+    assert not engine.late_trend_hold(position, market, now[0])
+    engine.reference["BTC"] = {now[0]: {"close": 60200}}
+    assert engine.late_trend_hold(position, market, now[0])
+    assert not engine.late_trend_hold({**position, "source": "manual"}, market, now[0])
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_late_trend_positions_cash_out_at_99_cents(rig, mode, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 290
+
+    async def workflow():
+        if mode == "live":
+            sdk.preview_fee = "0.01"
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        else:
+            engine.running["late_trend"] = True
+        late_trend_streak(engine, now, side=side)
+        await engine.maintain()
+        [entry] = engine.state(mode)["orders"].values()
+        assert entry["source"] == "late_trend"
+        if mode == "live":
+            sdk.report = ("filled", D(entry["qty"]), D(".97"), D(".01"))
+            sdk.remote_net = D(entry["qty"]) * (1 if side == "UP" else -1)
+            await engine.maintain()
+        assert engine.state(mode)["positions"][market["slug"]]["source"] == "late_trend"
+
+        now[0] += 1
+        cash_out_book(engine, side, ".98")
+        await engine.maintain()
+        assert len(engine.state(mode)["orders"]) == 1
+        now[0] += 1
+        cash_out_book(engine, side, ".99")
+        await engine.maintain()
+        [sale] = [order for order in engine.state(mode)["orders"].values() if order["action"] == "sell"]
+        assert sale["source"] == "99¢ cash-out" and sale["limit"] == "0.99"
+        assert sale["kind"] == "immediate" and sale["side"] == side
+        assert D(sale["qty"]) == D(entry["filled"])
+        if mode == "live":
+            assert sale["id"] in sdk.sent
+        else:
+            assert not engine.state(mode)["positions"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_late_trend_filter_uses_outcome_cost_and_full_unspent_depth(rig, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 290
+    engine.running["late_trend"] = True
+    engine.set_paper_late_trend_filter(True)
+    engine.state("paper")["cash"] = "1000"
+
+    async def workflow():
+        late_trend_streak(engine, now, side=side, offer=".98")
+        await engine.evaluate(slug)
+        decision = engine.late_trend_decision(market)
+        assert decision["probability"] == D(".9825")
+        assert decision["edge"] < D(".01") and decision["baseline_ready"]
+        assert "After-fee edge" in engine.signals["BTC-15", "late_trend"]["status"]
+        assert not engine.state("paper")["orders"]
+
+        now[0] += 1
+        late_trend_offer(engine, side=side, offer=".95")
+        engine.state("paper")["spent_depth"][slug] = {
+            "time": now[0], "levels": {"BID:0.95" if side == "UP" else "ASK:0.05": "19"}
+        }
+        await engine.evaluate(slug)
+        assert "Insufficient depth" in engine.late_trend_decision(market)["reason"]
+        assert not engine.state("paper")["orders"]
+        now[0] += 1
+        late_trend_offer(engine, side=side, offer=".95")
+        await engine.evaluate(slug)
+        [order] = engine.state("paper")["orders"].values()
+        assert order["side"] == side and order["state"] == "filled"
+        assert not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def test_late_trend_checkpoints_and_official_payout_survive_restart_without_trades(rig, tmp_path):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 300
+    late_trend_index(engine, now[0])
+    book(engine, bid=".58", ask=".60", slug=slug)
+    engine.observe_late_trend()
+    now[0] += 1
+    book(engine, bid=".68", ask=".70", slug=slug)
+    engine.observe_late_trend()
+
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        now[0] = market["end"] + 20
+        sdk.payout = D(".25")
+        asyncio.run(feeds.record_settlements(restored))
+        opening, early, regular = restored.ledger.late_trend.rows()
+        assert opening["checkpoint"] == 540 and opening["time"] is None
+        assert early["checkpoint"] == 420 and early["time"] is None
+        assert regular["checkpoint"] == 300 and regular["book"]["ask"][0][0] == "0.60"
+        assert regular["price"] == "0.60"
+        assert early["payout"] == regular["payout"] == "0.25"
+        assert not restored.state("paper")["orders"]
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_late_trend_replay_compares_same_eligible_rounds_and_forecast_baseline(tmp_path):
+    path = tmp_path / "rounds.ndjson"
+    frames = []
+
+    def add(received, kind, data):
+        frames.append(jsonify({"received": received, "kind": kind, "data": data}))
+
+    for number in range(2):
+        start = OFF_MARKET_START + 3600 * number
+        end, slug = start + 900, f"btc-15-{start}"
+        market = {"slug": slug, "asset": "BTC", "minutes": 15, "start": start, "end": end,
+                  "target": "60000", "tick": ".01", "step": ".01", "minimum": ".01"}
+        add(start, "market", market)
+        for index in range(72):
+            stamp = end - 360 + index
+            close = 60200 + .2 * index
+            add(stamp, "reference", {"asset": "BTC", "time": stamp, "close": close})
+            if index == 59:
+                add(stamp, "book", {"slug": slug, "time": stamp, "open": True, "volume": "0",
+                                    "bid": [[".98", "10"]], "ask": [[".99", "10"]]})
+            if index >= 61:
+                add(stamp, "book", {"slug": slug, "time": stamp, "open": True, "volume": "0",
+                                    "bid": [[".95", "10"]], "ask": [[".96", "10" if number else ".5"]]})
+        add(end, "settlement", {"slug": slug, "payout": number})
+    path.write_text("\n".join(frames))
+
+    report = compare_late_trend(path)
+    assert report["settled_eligible_rounds"] == 2
+    assert report["baseline"]["filled_rounds"] == 2
+    assert report["edge_filter"]["filled_rounds"] == 1
+    assert report["baseline"]["max_realized_drawdown"] > 0
+    assert report["edge_filter"]["max_realized_drawdown"] == 0
+    assert report["net_pnl_change"] > 0
+    assert report["edge_filter"]["net_pnl_per_eligible_round"] == report["edge_filter"]["net_pnl"] / 2
+    calibration = next(row for row in report["forecast_calibration"] if row["checkpoint_seconds_left"] == 300)
+    assert calibration["sample_count"] == calibration["paired_quote_count"] == 2
+
+
+@pytest.mark.parametrize("asset", ["BTC", "ETH"])
+def test_late_trend_sizing_replay_pairs_entries_with_different_budgets(tmp_path, asset):
+    path = tmp_path / "rounds.ndjson"
+    frames = []
+
+    def add(received, kind, data):
+        frames.append(jsonify({"received": received, "kind": kind, "data": data}))
+
+    for number, (bid, ask) in enumerate(((".87", ".88"), (".95", ".96"))):
+        start = OFF_MARKET_START + 3600 * number
+        end, slug = start + 900, f"{asset.lower()}-15-{start}"
+        add(start, "market", {"slug": slug, "asset": asset, "minutes": 15, "start": start, "end": end,
+                              "target": "2000", "tick": ".01", "step": ".01", "minimum": ".01"})
+        for index in range(73):
+            stamp = end - 360 + index
+            add(stamp, "reference", {"asset": asset, "time": stamp, "close": 2200 + .2 * index})
+            add(stamp, "book", {"slug": slug, "time": stamp, "open": True, "volume": "0",
+                                "bid": [[bid, "10"]], "ask": [[ask, "10"]]})
+        add(end, "settlement", {"slug": slug, "payout": number})
+    path.write_text("\n".join(frames))
+
+    report = compare_late_trend(path, sizing_market=f"{asset}-15")
+    fixed, dynamic = report["baseline"], report["dynamic_sizing"]
+    assert report["settled_eligible_rounds"] == 2
+    assert fixed["filled_rounds"] == dynamic["filled_rounds"] == 2
+    assert fixed["reduced_size_rounds"] == 0 and dynamic["reduced_size_rounds"] == 1
+    assert dynamic["filled_entry_cost"] < fixed["filled_entry_cost"]
+    assert dynamic["max_realized_drawdown"] < fixed["max_realized_drawdown"]
+    assert report["net_pnl_change"] > 0
+
+
+@pytest.mark.parametrize(("budget", "guard_fills"), [("5.00", True), ("5.01", False)])
+def test_paired_eth_entry_guard_uses_requested_reserve_before_ioc(tmp_path, budget, guard_fills):
+    now = [OFF_MARKET_START]
+    slug = "eth-15-study"
+    market = {"slug": slug, "asset": "ETH", "minutes": 15, "start": OFF_MARKET_START, "end": OFF_MARKET_START + 900,
+              "target": "2000", "tick": ".01", "step": ".01", "minimum": ".01"}
+    venue = PaperSettlements()
+    arms = {
+        name: make_arm(tmp_path / f"{name}.sqlite", venue, lambda: now[0],
+                       budget=D(budget), starts_after=510, guard=guard)
+        for name, guard in (("baseline", False), ("guarded", True))
+    }
+
+    async def workflow():
+        for elapsed in range(450, 522):
+            now[0] = OFF_MARKET_START + elapsed
+            await apply_tick(arms, venue, {
+                "market": market,
+                "book": {"slug": slug, "time": now[0], "open": True,
+                         "bid": [[".96", "20"]], "ask": [[".97", "2"]]},
+                "reference": [{"time": now[0], "close": 2200 + .2 * elapsed}],
+                "settlements": {},
+            })
+        now[0] = market["end"]
+        await apply_tick(arms, venue, {"market": None, "book": None, "reference": [],
+                                     "settlements": {slug: "1"}})
+
+    try:
+        asyncio.run(workflow())
+        baseline, guarded = (arms[name].state("paper") for name in ("baseline", "guarded"))
+        [order] = baseline["orders"].values()
+        assert D(order["filled"]) == 2 < D(order["qty"])
+        assert order["state"] == "canceled"
+        assert len(baseline["blotter"]) == 1
+        if guard_fills:
+            assert guarded["blotter"] == baseline["blotter"]
+        else:
+            assert not guarded["orders"] and not guarded["blotter"]
+            assert "entry reserve exceeds $5.00" in arms["guarded"].signals["ETH-15", "late_trend"]["status"]
+        assert all(not engine.state("live")["orders"] for engine in arms.values())
+    finally:
+        for engine in arms.values():
+            engine.ledger.conn.close()
+
+
+@pytest.mark.parametrize("asset", ["BTC", "ETH"])
+def test_late_trend_paper_replay_starts_count_when_confidence_first_clears_the_ramp(tmp_path, asset):
+    path = tmp_path / "threshold-ramp.ndjson"
+    end = OFF_MARKET_START + 900
+    slug = f"{asset.lower()}-15-{OFF_MARKET_START}"
+    market = {"slug": slug, "asset": asset, "minutes": 15, "start": OFF_MARKET_START, "end": end,
+              "target": "2000", "tick": ".01", "step": ".01", "minimum": ".01"}
+    with path.open("w") as stream:
+        def add(received, kind, data):
+            stream.write(jsonify({"received": received, "kind": kind, "data": data}) + "\n")
+
+        add(OFF_MARKET_START, "market", market)
+        for stamp in range(end - 360, end - 229):
+            add(stamp, "reference", {"asset": asset, "time": stamp, "close": 2200 + .2 * (stamp - OFF_MARKET_START)})
+            add(stamp, "book", {"slug": slug, "time": stamp, "open": True, "volume": "0",
+                                "bid": [[".56", "10"]], "ask": [[".57", "10"]]})
+        add(end, "settlement", {"slug": slug, "payout": 1})
+
+    engine, payouts = replay_late_trend_arm(path, tmp_path / "replay.sqlite", market=f"{asset}-15", dynamic=True)
+    try:
+        [entry] = engine.state("paper")["orders"].values()
+        # The estimate is 77.75%. At 4:06 it ties the threshold, so the first valid sample is at 4:05.
+        assert entry["submitted_at"] == end - 235
+        assert entry["state"] == "filled"
+        assert entry["late_trend_sizing"]["confidence"] == D(".7775")
+        assert entry["late_trend_sizing"]["budget"] == D(".51")
+        assert payouts == {slug: D(1)}
+        assert not engine.state("live")["orders"]
+    finally:
+        engine.ledger.conn.close()
+
+
+def late_trend_reversal(engine, now, side, *, swing=10, initial=30):
+    direction = 1 if side == "UP" else -1
+    offsets = [initial] * 21 + [initial - swing * step for step in range(1, 11)]
+    engine.reference["BTC"] = {
+        now - 30 + i: {"close": 60_000 + direction * offset} for i, offset in enumerate(offsets)
+    }
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_paper_late_trend_rug_cashout_retries_partial_fill_after_restart(rig, tmp_path, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 290
+    engine.set_paper_late_trend_rug_test(True)
+    engine.running["late_trend"] = True
+    rug_quote = {"bid": ".32", "ask": ".34"} if side == "UP" else {"bid": ".66", "ask": ".68"}
+
+    async def workflow():
+        late_trend_streak(engine, now, side=side)
+        await engine.maintain()
+        position = engine.state("paper")["positions"][slug]
+        assert position["side"] == side and position["late_trend_rug_test"] and not position["exits"]
+        original_qty = D(position["qty"])
+
+        now[0] += 20
+        late_trend_reversal(engine, now[0], side)
+        book(engine, **rug_quote, size=".50")
+        await engine.maintain()
+        assert position["rug_cashout_at"] == now[0] and D(position["qty"]) == original_qty - D(".50")
+        assert engine.state("paper")["blotter"][-1]["reason"] == "Rug cash-out"
+
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            restored.markets[slug] = market
+            restored.active["BTC-15"] = slug
+            restored.set_paper_late_trend_rug_test(False)
+            now[0] += 5
+            book(restored, **rug_quote)
+            await restored.maintain()
+            rows = restored.state("paper")["blotter"]
+            assert len(rows) == 2 and all(row["reason"] == "Rug cash-out" for row in rows)
+            assert sum(D(row["qty"]) for row in rows) == original_qty
+            assert not restored.state("paper")["positions"] and not sdk.sent
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("case", ["disabled", "stale index", "stale book", "slow move", "no bid drop", "failed confirmation"])
+def test_paper_rug_cashout_skips_unconfirmed_reversals(rig, case):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 290
+    engine.set_paper_late_trend_rug_test(case != "disabled")
+    engine.running["late_trend"] = True
+
+    async def workflow():
+        late_trend_streak(engine, now)
+        await engine.maintain()
+        position = engine.state("paper")["positions"][slug]
+        now[0] += 20
+        if case == "slow move":
+            late_trend_reversal(engine, now[0], "UP", swing=2, initial=10)
+        else:
+            late_trend_reversal(engine, now[0] - 6 if case == "stale index" else now[0], "UP")
+        if case == "failed confirmation":
+            engine.reference["BTC"][now[0] - 1]["close"] = 60_001
+        if case == "no bid drop":
+            book(engine, bid=".93", ask=".94")
+        elif case == "stale book":
+            book(engine, bid=".32", ask=".34", stamp=now[0] - 6, observed=now[0])
+        else:
+            book(engine, bid=".32", ask=".34")
+        await engine.maintain()
+        assert "rug_cashout_at" not in position and not engine.state("paper")["blotter"]
+        assert len(engine.state("paper")["orders"]) == 1
+
+    asyncio.run(workflow())
+
+
+def test_funded_rug_cashout_uses_existing_exit_path_when_session_is_stopped(rig):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 290
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.preview_fee = "0.01"
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"}, late_trend_rug_test=True)
+        late_trend_streak(engine, now, side="DOWN")
+        await engine.maintain()
+        [entry] = engine.state("live")["orders"].values()
+        quantity = D(entry["qty"])
+        sdk.report = ("filled", quantity, D(entry["limit"]), D(".01"))
+        sdk.remote_net = -quantity
+        await engine.maintain()
+        assert engine.state("live")["positions"][slug]["late_trend_rug_test"]
+        await engine.halt("live", True)
+
+        now[0] += 20
+        late_trend_reversal(engine, now[0], "DOWN")
+        book(engine, bid=".66", ask=".68")
+        await engine.maintain()
+        [sale] = [order for order in engine.state("live")["orders"].values() if order["action"] == "sell"]
+        assert sale["kind"] == "immediate" and sale["source"] == "Rug cash-out" and D(sale["limit"]) == D(".30")
+        assert sdk.sent == [entry["id"], sale["id"]]
+        sdk.report = ("filled", quantity, D(".32"), D(".01"))
+        await engine.maintain()
+        assert engine.state("live")["blotter"][-1]["reason"] == "Rug cash-out"
+        assert not engine.state("live")["positions"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("seconds_left,side,offer,offset,expected", [
+    (290, "UP", ".88", 2, True), (290, "DOWN", ".88", 2, True),
+    (290, "DOWN", ".98", 2, False), (290, "DOWN", ".94", 100, True),
+    (290, "UP", ".98", 100, True), (290, "UP", ".99", 100, False),
+    (301, "UP", ".88", 100, False), (300, "UP", ".88", 100, False),
+    (291, "UP", ".88", 100, False), (181, "UP", ".91", 100, True), (180, "UP", ".88", 100, False),
+])
+def test_late_trend_entry_requires_stable_confidence_inside_the_window(rig, mode, seconds_left, side, offer, offset, expected):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - seconds_left
+
+    async def preview(order, *, manual=True):
+        return "0.00"
+
+    async def workflow():
+        if mode == "live":
+            sdk.preview = preview
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        else:
+            engine.running["late_trend"] = True
+        late_trend_streak(engine, now, side=side, offer=offer, offset=offset)
+        await engine.maintain()
+        orders = engine.state(mode)["orders"]
+        if expected:
+            [entry] = orders.values()
+            assert D(entry["limit"]) == D(offer) and entry["side"] == side
+            signals = engine.signals if mode == "paper" else engine.funded_signals
+            confidence = signals["BTC-15", "late_trend"]["confidence"]
+            assert D(offer) < confidence
+            if offset == 2:
+                assert D(".85") < confidence < D(".95")
+        else:
+            assert not orders and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_late_trend_falling_threshold_cannot_qualify_cached_samples(rig, monkeypatch, mode):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 240
+    monkeypatch.setattr(engine, "late_trend_confidence", lambda *_: D(".775"))
+
+    async def workflow():
+        if mode == "live":
+            await connect_and_arm_manual(engine)
+            sdk.preview_fee = "0.00"
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        else:
+            engine.running["late_trend"] = True
+
+        late_trend_offer(engine, offer=".70")
+        await engine.maintain()
+        now[0] += 1
+        await engine.maintain()
+        assert late_trend_threshold(market["end"] - now[0]) < D(".775")
+
+        for elapsed in range(11):
+            now[0] += 1
+            late_trend_offer(engine, offer=".70")
+            await engine.maintain()
+            assert bool(engine.state(mode)["orders"]) == (elapsed == 10)
+
+        [entry] = engine.state(mode)["orders"].values()
+        assert entry["submitted_at"] == market["end"] - 228
+        assert sdk.sent == ([entry["id"]] if mode == "live" else [])
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("threshold", "current threshold"),
+    ("trend", "fresh aligned trend"),
+    ("book age", "recent exchange book update"),
+    ("observation age", "fresh, open order book"),
+    ("offer", "offer rose above"),
+    ("fees", "must exceed 79.19%"),
+])
+def test_funded_late_trend_rechecks_after_preview(rig, monkeypatch, change, reason):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 241
+    confidence = D(".82")
+    monkeypatch.setattr(engine, "late_trend_confidence", lambda *_: confidence)
+
+    async def preview(order, *, manual=True):
+        nonlocal confidence
+        now[0] += 1
+        late_trend_offer(engine, offer=".79" if change == "offer" else ".78")
+        current_book = engine.books[market["slug"]]
+        if change == "threshold":
+            confidence = D(".775")
+        elif change == "trend":
+            late_trend_index(engine, now[0], direction=-1, offset=-100)
+        elif change == "book age":
+            current_book.update(time=now[0] - 6, observed=now[0])
+        elif change == "observation age":
+            current_book["observed"] = now[0] - 6
+        elif change == "fees":
+            confidence = D(".79")
+        return "0.00"
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        monkeypatch.setattr(sdk, "preview", preview)
+        late_trend_streak(engine, now, offer=".78")
+        await engine.maintain()
+        assert reason in engine.funded_signals["BTC-15", "late_trend"]["status"]
+        assert not engine.state("live")["orders"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("edge_enabled,confidence,change,reason", [
+    (False, ".799", None, None),
+    (True, ".799", None, "After-fee edge"),
+    (True, ".84", None, None),
+    (True, ".84", "depth", "Insufficient depth"),
+    (True, ".84", "spread", "strategy spread limit"),
+    (True, ".803", "preview fee", "After-fee edge"),
+])
+def test_funded_late_trend_uses_session_spread_and_rechecks_optional_edge(rig, monkeypatch, edge_enabled, confidence, change, reason):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 210
+    monkeypatch.setattr(engine, "late_trend_confidence", lambda *_: D(confidence))
+
+    async def preview(order, *, manual):
+        if change == "spread":
+            book(engine, bid=".74", ask=".78")
+        if change == "depth":
+            book(engine, bid=".75", ask=".78", size=".01")
+        return "0.02" if change == "preview fee" else "0.00"
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"}, max_spread=D(".03"),
+                       late_trend_edge_filter=edge_enabled)
+        monkeypatch.setattr(sdk, "preview", preview)
+        late_trend_streak(engine, now, offer=".78", spread=".03")
+        await engine.maintain()
+        if reason:
+            assert reason in engine.funded_signals["BTC-15", "late_trend"]["status"]
+            assert not sdk.sent and not engine.state("live")["orders"]
+        else:
+            [order] = engine.state("live")["orders"].values()
+            assert sdk.sent == [order["id"]]
+            assert ("edge_check" in order["decision"]) is edge_enabled
+        assert not engine.paper_late_trend_filter() and engine.spread == D(".02")
+
+    asyncio.run(workflow())
+
+
+def test_late_trend_rejects_a_missing_down_offer_and_checks_the_outcome_price(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 240
+    data = late_trend_offer(engine, side="DOWN", offer=".99")
+    with pytest.raises(TradeError, match="98¢ or less"):
+        engine.late_trend_quote(market, data, "DOWN", D(".02"), confidence=D(".99"))
+    with pytest.raises(TradeError, match="98¢ or less"):
+        engine.draft_strategy_entry("paper", market["slug"], "late_trend", "DOWN", D(1), D(".99"), {})
+    with pytest.raises(TradeError, match="No offer"):
+        engine.late_trend_quote(market, {**data, "bid": []}, "DOWN", D(".02"), confidence=D(".99"))
+
+
+@pytest.mark.parametrize("side,qualifies,too_low", [("UP", .92, .86), ("DOWN", .08, .14)])
+def test_late_trend_rechecks_until_win_probability_qualifies(rig, monkeypatch, side, qualifies, too_low):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 300
+    engine.running["late_trend"] = True
+    forecast = None
+    monkeypatch.setattr(late_trend, "up_probability", lambda *_: forecast)
+
+    async def check(offer, probability):
+        nonlocal forecast
+        forecast = probability
+        late_trend_offer(engine, side=side, offer=offer)
+        await engine.maintain()
+        now[0] += 1
+
+    async def workflow():
+        await check(".86", None)
+        await check(".86", too_low)
+        await check(".94", qualifies)
+        assert not engine.state("paper")["orders"]
+        assert "must exceed 94.39%" in engine.signals["BTC-15", "late_trend"]["status"]
+        for _ in range(11):
+            await check(".86", qualifies)
+        [entry] = engine.state("paper")["orders"].values()
+        assert entry["side"] == side and D(entry["limit"]) == D(".86")
+
+    asyncio.run(workflow())
+
+
+def test_late_trend_high_estimated_probability_still_needs_aligned_trend(rig, monkeypatch):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    engine.running["late_trend"] = True
+    now[0] = market["end"] - 300
+    monkeypatch.setattr(late_trend, "up_probability", lambda *_: .96)
+
+    async def workflow():
+        late_trend_offer(engine, offer=".88")
+        late_trend_index(engine, now[0], direction=-1, offset=100)
+        await engine.maintain()
+        assert not engine.state("paper")["orders"]
+        assert "trend to align" in engine.late_trend_decision(market)["reason"]
+        now[0] += 11
+        late_trend_streak(engine, now, offer=".88")
+        await engine.maintain()
+        [entry] = engine.state("paper")["orders"].values()
+        assert entry["side"] == "UP"
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("interruption", ["exactly_at_threshold", "missing_quote", "sample_gap", "side_change"])
+def test_late_trend_restarts_the_streak_after_interruption(rig, monkeypatch, interruption):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 249
+    engine.running["late_trend"] = True
+
+    async def workflow():
+        for _ in range(9):
+            late_trend_offer(engine, offer=".74")
+            await engine.maintain()
+            now[0] += 1
+        assert not engine.state("paper")["orders"]
+        assert engine.late_trend_stable_seconds(market, "UP", now[0]) == 8
+
+        if interruption == "exactly_at_threshold":
+            with monkeypatch.context() as patch:
+                patch.setattr(late_trend, "up_probability", lambda *_: .815)
+                late_trend_offer(engine, offer=".74")
+                await engine.maintain()
+                assert engine.late_trend_decision(market)["probability"] == D(".775")
+                assert "at or below the current threshold" in engine.signals["BTC-15", "late_trend"]["status"]
+            now[0] += 1
+        elif interruption == "missing_quote":
+            engine.books.pop(market["slug"])
+            await engine.maintain()
+            now[0] += 1
+        elif interruption == "sample_gap":
+            await engine.maintain()
+            assert engine.late_trend_stable_seconds(market, "UP", now[0]) == 8
+            now[0] += 3
+
+        side = "DOWN" if interruption == "side_change" else "UP"
+        for elapsed in range(11):
+            late_trend_offer(engine, side=side, offer=".74")
+            await engine.maintain()
+            assert bool(engine.state("paper")["orders"]) == (elapsed == 10)
+            now[0] += 1
+        [entry] = engine.state("paper")["orders"].values()
+        assert entry["side"] == side
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_late_trend_updates_confidence_as_the_live_quote_moves(rig, side):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 290
+    first = late_trend_offer(engine, side=side, offer=".54")
+    first_confidence = engine.late_trend_confidence(market, first, side, now[0])
+    now[0] += 1
+    second = late_trend_offer(engine, side=side, offer=".72")
+    second_confidence = engine.late_trend_confidence(market, second, side, now[0])
+    assert first_confidence == D(".7625")
+    assert second_confidence == D(".8525")
+    decision = engine.late_trend_decision(market)
+    assert decision["probability"] == second_confidence
+    assert "10 continuous seconds" in decision["reason"]
+
+
+def test_late_trend_index_forecast_accounts_for_recent_and_earlier_volatility():
+    now = START + 300
+    calm = {stamp: {"close": 500 + stamp - now} for stamp in range(now - 300, now + 1)}
+    earlier_swings = {
+        stamp: {"close": row["close"] + (10 if stamp % 2 else -10)} if stamp < now - 60 else row
+        for stamp, row in calm.items()
+    }
+    recent_swings = {
+        stamp: {"close": row["close"] + (20 if stamp % 2 else -20)} if now - 15 <= stamp < now else row
+        for stamp, row in calm.items()
+    }
+    calm_probability = late_trend.up_probability(calm, 450, now + 300, now)
+    earlier_probability = late_trend.up_probability(earlier_swings, 450, now + 300, now)
+    recent_probability = late_trend.up_probability(recent_swings, 450, now + 300, now)
+    assert .50 < recent_probability < earlier_probability < calm_probability == .99
+
+
+@pytest.mark.parametrize("strategy,cap,bid,ask,allowed", [
+    ("late_trend", ".05", ".85", ".90", True), ("late_trend", ".05", ".84", ".90", False),
+    ("late_trend", ".02", ".85", ".90", False), ("scalp", ".05", ".84", ".89", True),
+])
+def test_paper_spread_setting_reaches_strategy_order_check(rig, tmp_path, strategy, cap, bid, ask, allowed):
+    engine, _, now = rig
+    if strategy == "late_trend":
+        now[0] = late_trend_market(engine)["end"] - 290
+    else:
+        funded_signal(engine, bid=bid, ask=ask)
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            setting = {"name": strategy, "enabled": True, "spread": cap}
+            assert (await client.post("/api/strategy", headers=headers, json=setting)).status_code == 200
+            assert (await client.post("/api/strategy", headers=headers, json=setting | {"spread": ".06"})).status_code == 422
+            assert engine.spread == D(cap)
+            if strategy == "late_trend":
+                late_trend_streak(engine, now, offer=ask, spread=str(D(ask) - D(bid)))
+            await engine.maintain()
+            orders = engine.state("paper")["orders"]
+            assert bool(orders) == allowed
+            if not allowed:
+                assert "spread" in engine.signals["BTC-15", strategy]["status"].lower()
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("minutes,left,direction,offset,expected", [
+    (5, 290, 1, 0, None), (5, 90, 1, 0, None), (5, 11, -1, 0, None),
+    (15, 301, 1, 0, None), (15, 300, 1, 0, "UP"), (15, 181, -1, 0, "DOWN"), (15, 180, 1, 0, None),
+    (15, 240, 1, -40, None), (15, 240, -1, 40, None), (15, 240, 0, 10, None), (15, 240, 1, -31, None),
+])
+def test_late_trend_requires_the_entry_window_and_alignment(rig, minutes, left, direction, offset, expected):
+    engine, _, _ = rig
+    market = {**engine.markets["btc-15-test"], "minutes": minutes, "end": START + 60 * minutes}
+    now = market["end"] - left
+    late_trend_index(engine, now, direction=direction, offset=offset)
+    history = engine.reference["BTC"]
+    assert strategy_signals(market, history, (), now).get("late_trend") == expected
+    assert "late_trend" not in strategy_signals(market, history, (), now + 6)
+    del history[now - 24]
+    assert "late_trend" not in strategy_signals(market, history, (), now)
+
+
+def test_late_trend_start_is_saved_and_controls_each_modes_entry(rig, tmp_path):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    origin = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "settings.sqlite", supplied_engine=engine)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.preview_fee = "0.01"
+        engine.running["late_trend"] = True
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+
+            async def timing(mode):
+                data = (await client.get(f"/api/state?mode={mode}&key=BTC-15")).json()
+                return data["late_trend_stability"]
+
+            assert (await timing("paper"))["opens_after"] == (await timing("live"))["opens_after"] == 600
+            assert (await timing("paper"))["max_opens_after"] == 709
+            for seconds_left, expected in [(360, ".80"), (300, ".80"), (240, ".775"), (180, ".75")]:
+                now[0] = market["end"] - seconds_left
+                for mode in ("paper", "live"):
+                    assert D((await timing(mode))["min_confidence"]) == D(expected)
+            now[0] = market["start"]
+            path = "/api/paper-late-trend-start"
+            for invalid in (-1, 710, True, 495.5):
+                assert (await client.post(path, json={"seconds": invalid}, headers=headers)).status_code == 422
+            for valid in (0, 709, 495):
+                assert (await client.post(path, json={"seconds": valid}, headers=headers)).status_code == 200
+            arm = {
+                "markets": ["BTC-15"], "strategies": ["late_trend"], "budget": "2",
+                "max_orders": 3, "duration_minutes": 60, "confirmation": "ARM FUNDED AUTOMATION",
+            }
+            path = "/api/funded-automation/arm"
+            assert (await client.post(path, json=arm | {"late_trend_start_after": 710}, headers=headers)).status_code == 422
+            response = await client.post(path, json=arm | {"late_trend_start_after": 660}, headers=headers)
+            assert response.status_code == 200 and response.json()["late_trend_start_after"] == 660
+            assert (await timing("paper"))["opens_after"] == 495
+            assert (await timing("live"))["opens_after"] == 660
+            response = await client.post(path, json=arm | {"late_trend_start_after": 600}, headers=headers)
+            assert response.status_code == 409
+
+            for elapsed in range(480, 671):
+                now[0] = market["start"] + elapsed
+                late_trend_offer(engine, offer=".88")
+                await engine.maintain()
+                assert bool(engine.state("paper")["orders"]) == (elapsed >= 505)
+                assert bool(engine.state("live")["orders"]) == (elapsed >= 670)
+            assert len(sdk.sent) == 1
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.late_trend_start_after("paper") == 495
+        assert restored.late_trend_start_after("live") == 660
+    finally:
+        restored.ledger.conn.close()
+
+
+@pytest.mark.parametrize("opening", [300, 660])
+def test_auto_late_trend_honors_learned_start_for_paper_and_funded(rig, tmp_path, monkeypatch, opening):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _: (None, None))
+    origin = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "settings.sqlite", supplied_engine=engine)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.preview_fee = "0.01"
+        engine.running["late_trend"] = True
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+            path = "/api/paper-late-trend-start"
+            assert (await client.post(path, json={}, headers=headers)).status_code == 422
+            assert (await client.post(path, json={"automatic": True}, headers=headers)).status_code == 200
+            response = await client.post("/api/funded-automation/arm", json={
+                "markets": ["BTC-15"], "strategies": ["late_trend"], "budget": "2",
+                "max_orders": 3, "duration_minutes": 60, "confirmation": "ARM FUNDED AUTOMATION",
+                "late_trend_start_auto": True,
+            }, headers=headers)
+            assert response.status_code == 200 and response.json()["late_trend_start_after"] == 390
+
+            for mode in ("paper", "live"):
+                timing = snapshot(engine, mode, "BTC-15")["late_trend_stability"]
+                assert timing["automatic"] and timing["opens_after"] == 390 and timing["manual_opens_after"] == 600
+
+            early = market["start"] + 300
+            # Match the feature vector at the first sample and give one candidate a better
+            # settlement return. Other assets and outcomes learned later must be excluded.
+            late_trend_index(engine, early, offset=100)
+            vector = late_trend_timing.context(market, engine.reference["BTC"], early)
+            returns = [0.1 if start == opening else 0 for start in late_trend_timing.STARTS]
+            opposite = [0.5 if start == 960 - opening else 0 for start in late_trend_timing.STARTS]
+            with engine.ledger.conn:
+                engine.ledger.conn.executemany("""
+                    INSERT INTO late_trend_timing(slug, asset, end, context, opens_after, neighbors, settled_at, returns)
+                    VALUES (?,?,?,?,?,?,?,?)
+                """, [
+                    (f"{prefix}-{i}", asset, market["start"] - i * 900, json.dumps(vector), 390, 30,
+                     settled_at, json.dumps(outcomes))
+                    for prefix, asset, settled_at, outcomes in (
+                        ("past", "BTC", market["start"], returns), ("eth", "ETH", market["start"], opposite),
+                        ("future", "BTC", early + 1, opposite),
+                    )
+                    for i in range(30)
+                ])
+            for elapsed in range(299, opening + 11):
+                now[0] = market["start"] + elapsed
+                late_trend_offer(engine, offer=".88")
+                await engine.maintain()
+                for mode in ("paper", "live"):
+                    assert bool(engine.state(mode)["orders"]) == (elapsed == opening + 10)
+            assert len(sdk.sent) == 1
+            assert next(iter(engine.state("live")["orders"].values()))["decision"]["start_after"] == opening
+            for stamp, point in engine.reference["BTC"].items():
+                close = point["close"]
+                point.update(time=stamp, open=close, high=close, low=close)
+            for mode in ("paper", "live"):
+                timing = snapshot(engine, mode, "BTC-15")["late_trend_stability"]
+                assert timing["opens_after"] == opening and timing["auto_neighbors"] == 30
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.automation is None
+        for mode in ("paper", "live"):
+            assert restored.late_trend_start_after(mode, market) == opening
+    finally:
+        restored.ledger.conn.close()
+
+
+@pytest.mark.parametrize("gapped", [False, True])
+def test_auto_timing_records_shadow_quotes_and_settles_them(rig, monkeypatch, gapped):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _: (None, None))
+    engine.set_paper_late_trend_start(None, automatic=True)
+    model = engine.ledger.late_trend_timing
+    for elapsed in range(299, 721):
+        now[0] = market["start"] + elapsed
+        if gapped and 505 <= elapsed < 530:
+            continue
+        late_trend_offer(engine, offer=".88" if elapsed < 380 else ".91")
+    assert model.selection(market) == (390, 0)
+    model.finish(now[0], 180)
+    assert not model.due(market["end"] - 1)
+    assert model.due(market["end"]) == (set() if gapped else {market["slug"]})
+    now[0] = market["end"]
+    engine.record("settlement", {"slug": market["slug"], "payout": D(1)})
+    quotes, outcomes = engine.ledger.conn.execute(
+        "SELECT quotes, returns FROM late_trend_timing WHERE slug=?", (market["slug"],),
+    ).fetchone()
+    if gapped:
+        assert quotes is None and outcomes is None
+    else:
+        quotes, outcomes = json.loads(quotes), json.loads(outcomes)
+        assert all(side == "UP" for side, _ in quotes)
+        assert outcomes[0] == pytest.approx(1 - quotes[0][1])
+        assert outcomes[0] > outcomes[late_trend_timing.STARTS.index(390)]
+    assert not model.due(now[0])
+    assert not sdk.sent and not engine.state("paper")["orders"]
+
+
+def test_late_trend_paper_sizes_from_cash_and_waits_for_settlement(rig):
+    engine, sdk, now = rig
+    slug = "btc-15-test"
+    market = late_trend_market(engine)
+    engine.running["late_trend"] = True
+    assert engine.paper_late_trend_percent() == 1
+    engine.set_paper_late_trend_percent(D("1.25"))
+    engine.state("paper")["cash"] = "80"
+    now[0] = market["end"] - 290
+
+    async def workflow():
+        late_trend_streak(engine, now)
+        await engine.maintain()
+        [order] = engine.state("paper")["orders"].values()
+        assert order["source"] == "late_trend" and order["kind"] == "immediate" and not order.get("post_only")
+        assert D(order["qty"]) == estimate_size(D(1), D(".97"), D(".01"))
+        assert order["state"] == "filled" and D(order["gross"]) + D(order["fees"]) <= 1
+        position = engine.state("paper")["positions"][slug]
+        assert position["exits"] == {}
+
+        now[0] = market["end"] - 2
+        book(engine, bid=".01", ask=".02")
+        await engine.maintain()
+        assert engine.state("paper")["positions"][slug] == position
+        assert len(engine.state("paper")["orders"]) == 1
+
+        now[0] = market["end"]
+        await engine.maintain()
+        assert slug in engine.state("paper")["positions"]
+        sdk.payout = D(1)
+        now[0] += 20
+        await engine.maintain()
+        [trade] = engine.state("paper")["blotter"]
+        assert trade["reason"] == "Settlement" and D(trade["exit"]) == 1
+        assert slug not in engine.state("paper")["positions"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def test_funded_late_trend_dynamic_sizing_uses_capped_budget(rig):
+    engine, _, _ = rig
+    capped_budget = D(10)
+    assert engine.late_trend_sizing(capped_budget, D(".85"), D(".85"), True)["budget"] == 0
+    assert engine.late_trend_sizing(capped_budget, D(".90"), D(".85"), True)["budget"] == D("7.50")
+    assert engine.late_trend_sizing(capped_budget, D(".95"), D(".85"), True)["budget"] == capped_budget
+    assert engine.late_trend_sizing(capped_budget, D(".90"), D(".85"), False)["budget"] == capped_budget
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_paper_late_trend_dynamic_sizing_waits_when_below_minimum(rig, tmp_path, monkeypatch, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    market["minimum"] = ".97"
+    now[0] = market["end"] - 240
+    win_probability = .925
+    monkeypatch.setattr(late_trend, "up_probability",
+                        lambda *_: win_probability if side == "UP" else round(1 - win_probability, 6))
+    engine.running["late_trend"] = True
+    app = create_app(tmp_path / "sizing.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        nonlocal win_probability
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client):
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            assert not engine.paper_late_trend_dynamic_sizing()
+            response = await client.post("/api/paper-late-trend-dynamic-sizing", headers=headers, json={"enabled": True})
+            assert response.status_code == 200
+            late_trend_streak(engine, now, side=side, offer=".88")
+            await engine.maintain()
+            assert not engine.state("paper")["orders"]
+            sizing = engine.signals["BTC-15", "late_trend"]["late_trend_sizing"]
+            assert sizing["confidence"] == D(".90") and sizing["budget"] == D(".85")
+            assert engine.late_trend_decision(market)["reason"] == "Dynamic paper size is below the market minimum"
+
+            win_probability = .985
+            now[0] += 1
+            late_trend_offer(engine, side=side, offer=".88")
+            await engine.maintain()
+            await engine.maintain()
+            [order] = engine.state("paper")["orders"].values()
+            assert order["state"] == "filled" and order["side"] == side
+            assert D(order["qty"]) == estimate_size(D(".94"), D(".88"), D(".01"))
+            assert order["late_trend_sizing"]["base_budget"] == D(1)
+            assert order["late_trend_sizing"]["budget"] == D(".94")
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk)
+    try:
+        assert restored.paper_late_trend_dynamic_sizing()
+        [order] = restored.state("paper")["orders"].values()
+        assert D(order["late_trend_sizing"]["confidence"]) == D(".93")
+    finally:
+        restored.ledger.conn.close()
+    assert not sdk.sent
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("seconds_left", [900, 301, 180, 179])
+def test_late_trend_quote_and_submission_both_enforce_entry_window(rig, mode, seconds_left):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+
+    async def workflow():
+        if mode == "live":
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        now[0] = market["end"] - 290
+        late_trend_streak(engine, now)
+        order = engine.draft_strategy_entry(mode, slug, "late_trend", "UP", D(1), D(".97"), {})
+
+        now[0] = market["end"] - seconds_left
+        engine.books.clear()
+        fresh_book = late_trend_offer(engine)
+        with pytest.raises(TradeError, match="10:00 elapsed until 3:00 remaining"):
+            engine.late_trend_quote(market, fresh_book, "UP", D(".02"), confidence=D(".99"))
+        with pytest.raises(TradeError, match="10:00 elapsed until 3:00 remaining"):
+            await engine.submit(order, approved=True)
+        assert not engine.state(mode)["orders"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def test_retired_five_minute_round_cannot_enter_in_either_mode(rig):
+    engine, sdk, _ = rig
+    market = engine.markets["btc-15-test"]
+    market.update(minutes=5, end=START + 300)
+    engine.active = {"BTC-5": market["slug"]}
+    engine.running["scalp"] = True
+    funded_signal(engine)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        for markets in ({"BTC-5"}, {"BTC-5", "BTC-15"}):
+            with pytest.raises(TradeError, match="Select funded markets and strategies"):
+                await arm_auto(engine, markets=markets, strategies={"late_trend", "scalp"})
+        with pytest.raises(TradeError, match="retired for new entries"):
+            engine.draft(order_payload(), source="scalp")
+        await engine.maintain()
+        assert not engine.state("paper")["orders"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("preview_change", [None, "window", "trend", "probability", "higher_offer", "better_offer",
+                                           "lower_market_confidence", "interrupted_confidence"])
+def test_funded_late_trend_reads_buying_power_and_rechecks_before_sending(rig, monkeypatch, preview_change):
+    engine, sdk, now = rig
+    slug = "btc-15-test"
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 181
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"}, late_trend_percent=D(2))
+        late_trend_streak(engine, now, side="DOWN")
+
+        async def refreshed_balance():
+            return AccountBalance(D("56.99"))
+
+        async def venue_preview(order, *, manual=True):
+            assert not manual
+            assert D(order["qty"]) == estimate_size(D("1.13"), D(".97"), D(".01"))
+            if preview_change == "window":
+                now[0] += 1
+            elif preview_change == "trend":
+                late_trend_index(engine, now[0], direction=1, offset=-100)
+            elif preview_change == "probability":
+                monkeypatch.setattr(late_trend, "up_probability", lambda *_: .04)
+            elif preview_change == "higher_offer":
+                late_trend_offer(engine, side="DOWN", offer=".98")
+            elif preview_change == "better_offer":
+                late_trend_offer(engine, side="DOWN", offer=".96")
+            elif preview_change == "lower_market_confidence":
+                late_trend_offer(engine, side="DOWN", offer=".94")
+            elif preview_change == "interrupted_confidence":
+                late_trend_offer(engine, side="DOWN", offer=".50")
+                late_trend_offer(engine, side="DOWN")
+            return "0.01"
+
+        sdk.balance = refreshed_balance
+        sdk.preview = venue_preview
+        await engine.maintain()
+        if preview_change not in (None, "better_offer"):
+            assert not engine.state("live")["orders"] and not sdk.sent
+            reason = {
+                "window": "10:00 elapsed until 3:00 remaining", "trend": "fresh aligned trend",
+                "probability": "must exceed 97.20%", "higher_offer": "offer rose above the checked limit",
+                "lower_market_confidence": "must exceed 97.20%", "interrupted_confidence": "10 continuous seconds",
+            }
+            assert reason[preview_change] in engine.funded_signals["BTC-15", "late_trend"]["status"]
+        else:
+            [order] = engine.state("live")["orders"].values()
+            assert sdk.sent == [order["id"]] and order["side"] == "DOWN"
+            assert order["kind"] == "immediate" and order["exits"] == {} and not order.get("post_only")
+            assert order["send_by"] == market["end"] - 180
+            assert D(order["limit"]) == D(".97")
+            fill_price = D(".96") if preview_change == "better_offer" else D(".97")
+            sdk.report = ("filled", D(order["qty"]), fill_price, D(".01"))
+            await engine.maintain()
+            assert engine.state("live")["positions"][slug]["exits"] == {}
+            assert not engine.state("paper")["orders"]
+
+    asyncio.run(workflow())
+
+
+def test_refined_partial_entry_cancels_remainder_before_exit(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        funded_signal(engine)
+        await engine.maintain()
+        [buy] = engine.state("live")["orders"].values()
+        sdk.report = ("partial", D(1), D(".95"), D(0))
+        sdk.remote_net = D(1)
+        await engine.maintain()
+
+        now[0] += 1
+        book(engine, bid=".98", ask=".99")
+        await engine.maintain()
+        assert sdk.canceled == [buy["venue_id"]]
+        assert len(sdk.sent) == 1
+
+        sdk.report = ("canceled", D(1), D(".95"), D(0))
+        now[0] += 5
+        book(engine, bid=".98", ask=".99")
+        await engine.maintain()
+        [sale] = [o for o in engine.state("live")["orders"].values() if o["action"] == "sell"]
+        assert D(sale["qty"]) == D(1) and sale["limit"] == "0.98"
+
+    asyncio.run(workflow())
+
+
+def test_operator_login_protects_terminal_and_revokes_session(rig, tmp_path):
+    from terminal.auth import password_hash
+
+    engine, _, _ = rig
+    password = "test-only passphrase"
+    salt = bytes(16)
+    credentials = {"username": "operator", "salt": salt.hex(), "hash": password_hash(password, salt).hex()}
+    origin = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "operator.sqlite", supplied_engine=engine, credentials=credentials)
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            assert (await client.get("/")).headers["location"] == "/login"
+            for route in ("/api/state", "/api/session", "/api/stream", "/api/blotter.csv"):
+                assert (await client.get(route)).status_code == 401
+            form = {"username": "operator", "password": password}
+            assert (await client.post("/login", data=form)).status_code == 403
+            assert (await client.post("/login", data=form, headers={
+                "Origin": "null", "Sec-Fetch-Site": "cross-site",
+            })).status_code == 403
+            login = await client.post("/login", data=form, headers={
+                "Origin": "null", "Sec-Fetch-Site": "same-origin",
+            })
+            assert login.status_code == 303 and "HttpOnly" in login.headers["set-cookie"]
+            assert (await client.get("/api/state")).status_code == 200
+            assert (await client.post("/logout", headers={"Origin": origin})).status_code == 303
+            assert (await client.get("/api/state")).status_code == 401
+
+    asyncio.run(workflow())
+
+
+def test_lan_https_keeps_login_host_and_origin_checks(rig, tmp_path):
+    from terminal.auth import password_hash
+
+    engine, _, _ = rig
+    password = "test-only passphrase"
+    salt = bytes(16)
+    credentials = {"username": "operator", "salt": salt.hex(), "hash": password_hash(password, salt).hex()}
+    origin = "https://192.168.1.42:8787"
+    app = create_app(tmp_path / "lan.sqlite", supplied_engine=engine, credentials=credentials,
+                     trusted_host="192.168.1.42:8787", trusted_origin=origin)
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            assert (await client.get("/api/session")).status_code == 401
+            assert (await client.get("/", headers={"Host": "evil.example"})).status_code == 403
+            form = {"username": "operator", "password": password}
+            response = await client.post("/login", data=form, headers={"Origin": origin})
+            assert response.status_code == 303 and "Secure" in response.headers["set-cookie"]
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": "https://evil.example", "X-Roundline-Token": token}
+            assert (await client.post("/api/preview", json={}, headers=headers)).status_code == 403
+            assert (await client.get("/")).status_code == 200
+            assert (await client.get("/api/state")).status_code == 200
+
+    asyncio.run(workflow())
+
+
+def test_worker_restart_is_authenticated_and_scheduled_once(rig, tmp_path):
+    from terminal.auth import password_hash
+
+    engine, _, _ = rig
+    password = "test restart passphrase"
+    salt = bytes(16)
+    credentials = {"username": "operator", "salt": salt.hex(), "hash": password_hash(password, salt).hex()}
+    origin = "http://127.0.0.1:8787"
+    requests = []
+
+    class TrackedLock(asyncio.Lock):
+        def __init__(self):
+            super().__init__()
+            self.queued = asyncio.Queue()
+
+        async def acquire(self):
+            if self.locked():
+                self.queued.put_nowait(None)
+            return await super().acquire()
+
+    async def request_restart():
+        requests.append(True)
+
+    app = create_app(tmp_path / "restart.sqlite", supplied_engine=engine, credentials=credentials,
+                     request_worker_restart=request_restart)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        engine.running["late_trend"] = True
+        engine.lock = lock = TrackedLock()
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            path = "/api/worker/restart"
+            assert (await client.post(path, json={}, headers={"Origin": origin})).status_code == 401
+            form = {"username": "operator", "password": password}
+            assert (await client.post("/login", data=form, headers={"Origin": origin})).status_code == 303
+            session = (await client.get("/api/session")).json()
+            assert session["can_restart_worker"] is True
+            assert (await client.post(path, json={}, headers={"Origin": origin})).status_code == 403
+            headers = {"Origin": origin, "X-Roundline-Token": session["token"]}
+            assert (await client.get(path)).status_code == 405
+            assert (await client.post(path, json={}, headers=headers | {"Origin": "http://example.invalid"})).status_code == 403
+            assert not requests and engine.automation is not None
+            async with lock:
+                restart = asyncio.create_task(client.post(path, json={}, headers=headers))
+                await asyncio.wait_for(lock.queued.get(), timeout=2)
+                queued_change = asyncio.create_task(client.post("/api/strategy", json={
+                    "name": "late_trend", "enabled": True, "spread": ".02",
+                }, headers=headers))
+                await asyncio.wait_for(lock.queued.get(), timeout=2)
+
+            for response in (await restart, await client.post(path, json={}, headers=headers)):
+                assert response.status_code == 202 and response.json() == {"restarting": True}
+            assert (await queued_change).status_code == 503
+            assert requests == [True]
+            assert engine.automation is None and not engine.live_armed and not any(engine.running.values())
+            assert (await client.post("/api/gate", json={"mode": "live", "halt": False}, headers=headers)).status_code == 503
+
+    asyncio.run(workflow())
+
+
+def slow_position(engine, market, now, side="UP", qty="10"):
+    position = {"slug": market["slug"], "key": f'{market["asset"]}-15', "side": side,
+                "end": market["end"], "qty": qty, "basis": str(D(qty) * D('.80')),
+                "entry_gross": str(D(qty) * D('.80')), "source": "late_trend", "high": "0",
+                "exits": {}, "opened_at": now - 30, "late_trend_slow_reversal": True}
+    engine.state("paper")["positions"][market["slug"]] = position
+    return position
+
+
+def slow_readings(engine, now, side="UP"):
+    price = 59999 if side == "UP" else 60001
+    engine.reference["BTC"] = {t: {"close": price} for t in range(now - 9, now + 1)}
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("case", ["valid", "missing", "threshold", "stale_book", "stale_reference", "depth", "disabled"])
+def test_slow_reversal_conditions(rig, side, case):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0], side)
+    slow_readings(engine, now[0], side)
+    if case == "missing":
+        del engine.reference["BTC"][now[0] - 5]
+    if case == "threshold":
+        engine.reference["BTC"][now[0] - 5]["close"] = 60000
+    if case == "stale_reference":
+        slow_readings(engine, now[0] - 2, side)
+    if case == "disabled":
+        position.pop("late_trend_slow_reversal")
+    bid, ask = (".50", ".52") if side == "UP" else (".48", ".50")
+    book(engine, bid=bid, ask=ask, size="8" if case == "depth" else "20",
+         stamp=now[0] - 6 if case == "stale_book" else now[0], observed=now[0])
+    asyncio.run(engine.manage_position("paper", position))
+    rows = engine.state("paper")["blotter"]
+    if case == "valid":
+        assert len(rows) == 1 and rows[0]["reason"] == "Slow-reversal exit"
+        assert D(rows[0]["qty"]) == 10 and D(position["slow_trim_target"]) == 10
+        assert D(position["slow_trim_filled"]) == 10
+        [order] = engine.state("paper")["orders"].values()
+        assert D(order["limit"]) >= D('.20')
+    else:
+        assert not rows and "slow_trim_target" not in position
+
+
+def test_slow_reversal_partial_restart(rig, tmp_path):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0])
+    slow_readings(engine, now[0])
+    book(engine, bid=".50", ask=".52")
+    original_match = engine.paper_match
+    def partial(order, **kwargs):
+        engine.books[market["slug"]]["bid"] = [(D('.50'), D(2))]
+        original_match(order, **kwargs)
+    engine.paper_match = partial
+    asyncio.run(engine.manage_position("paper", position))
+    assert D(position["slow_trim_target"]) == 10 and D(position["slow_trim_filled"]) == 2
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        restored.markets[market["slug"]] = market
+        restored.active["BTC-15"] = market["slug"]
+        now[0] += 6
+        slow_readings(restored, now[0])
+        book(restored, bid=".50", ask=".52")
+        position = restored.state("paper")["positions"][market["slug"]]
+        asyncio.run(restored.manage_position("paper", position))
+        assert [D(row["qty"]) for row in restored.state("paper")["blotter"]] == [2, 8]
+        assert not restored.state("paper")["positions"]
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_synthetic_slow_reversal_replay_comparison(tmp_path):
+    from terminal.app import late_trend_metrics, replay_late_trend_arm
+
+    path = tmp_path / "synthetic.ndjson"
+    frames = []
+    def add(stamp, kind, data):
+        frames.append(jsonify({"received": stamp, "kind": kind, "data": data}))
+    for number in range(2):
+        start = OFF_MARKET_START + number * 3600
+        end, slug = start + 900, f"synthetic-{number}"
+        add(start, "market", {"slug": slug, "asset": "BTC", "minutes": 15, "start": start,
+                              "end": end, "target": "60000", "tick": ".01", "step": ".01", "minimum": ".01"})
+        for i in range(200):
+            stamp = end - 360 + i
+            price = 60200 + .2 * min(i, 71) if i < 72 else max(59999, 60214.2 - (i - 71) * 2.2)
+            add(stamp, "reference", {"asset": "BTC", "time": stamp, "close": price})
+            bid, ask = (".50", ".52") if i >= 180 else (".95", ".96")
+            add(stamp, "book", {"slug": slug, "time": stamp, "open": True, "volume": "0",
+                                "bid": [[bid, "20"]], "ask": [[ask, "20"]]})
+        add(end, "settlement", {"slug": slug, "payout": number})
+    path.write_text("\n".join(frames))
+    baseline, payouts = replay_late_trend_arm(path, tmp_path / "base.sqlite", market="BTC-15", rug=True)
+    variant, variant_payouts = replay_late_trend_arm(path, tmp_path / "trim.sqlite", market="BTC-15", rug=True, slow=True)
+    try:
+        def entries(engine):
+            return [(o["slug"], o["side"], o["qty"], o["gross"], o["fees"]) for o in engine.state("paper")["orders"].values() if o["action"] == "buy"]
+        assert entries(baseline) == entries(variant) and len(entries(baseline)) == 2
+        assert payouts == variant_payouts
+        rows = variant.state("paper")["blotter"]
+        trims = [r for r in rows if r["reason"] == "Slow-reversal exit"]
+        assert len(trims) == 2
+        recovered = sum(D(o["gross"]) - D(o["fees"]) for o in variant.state("paper")["orders"].values()
+                        if o["source"] == "Slow-reversal exit" and payouts[o["slug"]] == 0)
+        forgone = sum(D(r["qty"]) for r in trims if payouts[r["slug"]] == 1)
+        base = late_trend_metrics(baseline, set(payouts))
+        changed = late_trend_metrics(variant, set(payouts))
+        print(f"synthetic replay: baseline pnl={base['net_pnl']} drawdown={base['max_realized_drawdown']}; trim pnl={changed['net_pnl']} drawdown={changed['max_realized_drawdown']}; loser proceeds net={recovered}; winner payout forgone={forgone}")
+        assert recovered > 0 and forgone > 0
+    finally:
+        baseline.ledger.conn.close()
+        variant.ledger.conn.close()
+
+
+def test_slow_reversal_rug_wins_when_both_trigger(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0])
+    position["late_trend_rug_test"] = True
+    late_trend_reversal(engine, now[0], "UP", swing=10, initial=-10)
+    book(engine, bid=".32", ask=".34")
+    asyncio.run(engine.manage_position("paper", position))
+    assert engine.state("paper")["blotter"][-1]["reason"] == "Rug cash-out"
+    assert not engine.state("paper")["positions"]
+
+
+@pytest.mark.parametrize("qty,minimum,expected", [("5.35", "1", "5.3"), ("1.9", "1", "1.9"), (".9", "1", None)])
+def test_slow_reversal_rounding_and_minimum(rig, qty, minimum, expected):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    market.update(step=".1", minimum=minimum)
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0], qty=qty)
+    slow_readings(engine, now[0])
+    book(engine, bid=".50", ask=".52")
+    asyncio.run(engine.manage_position("paper", position))
+    rows = engine.state("paper")["blotter"]
+    assert (str(D(rows[0]["qty"])) if rows else None) == expected
+
+
+def test_slow_reversal_eth_and_setting_defaults(rig):
+    engine, _, now = rig
+    assert engine.paper_slow_reversal() is False
+    engine.set_paper_slow_reversal(True)
+    market = late_trend_market(engine)
+    market["asset"] = "ETH"
+    engine.active["ETH-15"] = engine.active.pop("BTC-15")
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0], "DOWN")
+    engine.reference["ETH"] = {t: {"close": 60001} for t in range(now[0] - 9, now[0] + 1)}
+    book(engine, bid=".48", ask=".50")
+    asyncio.run(engine.manage_position("paper", position))
+    assert engine.state("paper")["blotter"][-1]["reason"] == "Slow-reversal exit"
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_funded_slow_trim_partial_reconciliation_and_restart(rig, tmp_path, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    now[0] = market["end"] - 290
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.preview_fee = ".01"
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"},
+                       late_trend_rug_test=False, late_trend_slow_reversal=True)
+        assert engine.funded_automation_status()["late_trend_slow_reversal"]
+        late_trend_streak(engine, now, side=side)
+        await engine.maintain()
+        [entry] = engine.state("live")["orders"].values()
+        quantity = D(entry["qty"])
+        sdk.report = ("filled", quantity, D(entry["limit"]), D('.01'))
+        sdk.remote_net = quantity if side == "UP" else -quantity
+        await engine.maintain()
+        position = engine.state("live")["positions"][slug]
+        assert position["late_trend_slow_reversal"]
+        await engine.halt("live", True)
+        now[0] += 20
+        slow_readings(engine, now[0], side)
+        bid, ask = (".50", ".52") if side == "UP" else (".48", ".50")
+        book(engine, bid=bid, ask=ask)
+        await engine.maintain()
+        [sale] = [o for o in engine.state("live")["orders"].values() if o["action"] == "sell"]
+        target = D(position["slow_trim_target"])
+        assert D(sale["qty"]) == target == quantity and D(sale["limit"]) >= D('.20')
+        partial = (target / 2).quantize(D('.01'), rounding='ROUND_DOWN')
+        sdk.report = ("partial", partial, D('.50'), D('.01'))
+        sdk.remote_net = (quantity - partial) * (1 if side == "UP" else -1)
+        now[0] += 3
+        await engine.maintain()
+        assert D(position["slow_trim_filled"]) == partial
+        now[0] += 6
+        slow_readings(engine, now[0], side)
+        book(engine, bid=bid, ask=ask)
+        await engine.maintain()
+        assert len(sdk.sent) == 2  # A still-active IOC is never duplicated.
+        engine.ledger.save("live")
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            restored.markets[slug] = market
+            restored.active["BTC-15"] = slug
+            sdk.report = ("canceled", partial, D('.50'), D('.01'))
+            slow_readings(restored, now[0], side)
+            book(restored, bid=bid, ask=ask)
+            await restored.maintain()
+            sales = [o for o in restored.state("live")["orders"].values() if o["action"] == "sell"]
+            assert len(sales) == 2 and D(sales[-1]["qty"]) == target - partial
+            sdk.report = ("filled", target - partial, D('.50'), D('.01'))
+            now[0] += 3
+            await restored.maintain()
+            assert slug not in restored.state("live")["positions"]
+            assert sum(D(r["qty"]) for r in restored.state("live")["blotter"]) == target
+            assert all(r["reason"] == "Slow-reversal exit" for r in restored.state("live")["blotter"])
+        finally:
+            restored.ledger.conn.close()
+    asyncio.run(workflow())
+
+
+def test_funded_slow_trim_unknown_order_blocks_retry(rig):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0])
+    engine.state("paper")["positions"].clear()
+    engine.state("live")["positions"][market["slug"]] = position
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.remote_net = D(10)
+        sdk.unknown = True
+        slow_readings(engine, now[0])
+        book(engine, bid=".50", ask=".52")
+        await engine.manage_position("live", position)
+        [order] = engine.state("live")["orders"].values()
+        assert order["state"] == "uncertain"
+        now[0] += 10
+        slow_readings(engine, now[0])
+        book(engine, bid=".50", ask=".52")
+        await engine.manage_position("live", position)
+        assert len(sdk.sent) == 1 and D(position["slow_trim_filled"]) == 0
+    asyncio.run(workflow())
+
+
+def test_funded_slow_trim_rechecks_after_account_verification(rig):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0])
+    engine.state("paper")["positions"].clear()
+    engine.state("live")["positions"][market["slug"]] = position
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.remote_net = D(10)
+        slow_readings(engine, now[0])
+        book(engine, bid=".50", ask=".52")
+        async def shifted_net(slug):
+            now[0] += 7
+            return D(10)
+        sdk.net = shifted_net
+        await engine.manage_position("live", position)
+        assert not sdk.sent
+    asyncio.run(workflow())
+
+
+def test_funded_rug_has_priority_over_slow_trim(rig):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 250
+    position = slow_position(engine, market, now[0])
+    position["late_trend_rug_test"] = True
+    engine.state("paper")["positions"].clear()
+    engine.state("live")["positions"][market["slug"]] = position
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.remote_net = D(10)
+        late_trend_reversal(engine, now[0], "UP", swing=10, initial=-10)
+        book(engine, bid=".32", ask=".34")
+        await engine.manage_position("live", position)
+        [order] = engine.state("live")["orders"].values()
+        assert order["source"] == "Rug cash-out" and D(order["qty"]) == 10
+        assert "slow_trim_target" not in position
+    asyncio.run(workflow())
+
+
+def test_tradevisor_updates_validate_order_and_staleness(rig):
+    from pydantic import ValidationError
+
+    from terminal.webhooks import message_adapter
+
+    engine, _, now = rig
+    update = {"kind": "tradevisor", "id": "tv-btc-5", "asset": "BTC", "minutes": 15,
+              "timestamp": now[0], "symbol": "BINANCE:BTCUSDT", "votes": [1, 1, -1, -1, -1, None],
+              "long_score": 35, "short_score": 45, "relative_volume": .95}
+    parsed = message_adapter.validate_python(update).model_dump()
+    engine.ledger.import_alerts([parsed, {**parsed, "timestamp": now[0] - 300, "long_score": 0}])
+    assert engine.ledger.tradevisor("BTC", 15, now[0]) == {**parsed, "stale": False}
+    assert engine.ledger.tradevisor("ETH", 15, now[0]) is None
+    assert engine.ledger.tradevisor("BTC", 15, now[0] + 1801)["stale"]
+    assert not engine.ledger.alerts()
+    with pytest.raises(ValidationError):
+        message_adapter.validate_python({**update, "votes": [1, 1]})
+
+
+def volatility_points(asset, latest, shock_at, direction):
+    anchor = 60_000 if asset == "BTC" else 2_000
+    for stamp in range(min(shock_at, latest) - 150, latest + 1):
+        noise = .00001 * (stamp % 2)
+        move = direction * (.0013 + .00025 * (stamp - shock_at)) if stamp >= shock_at else 0
+        price = anchor * (1 + noise + move)
+        yield {"time": stamp, "open": price, "high": price, "low": price, "close": price}
+
+
+def set_volatility_market(engine, asset, minutes):
+    market = engine.markets["btc-15-test"]
+    market.update(asset=asset, minutes=minutes, end=START + minutes * 60)
+    engine.active = {f"{asset}-{minutes}": market["slug"]}
+    return market
+
+
+@pytest.mark.parametrize(("asset", "minutes", "side"), [
+    ("BTC", 5, "UP"), ("BTC", 15, "DOWN"), ("ETH", 5, "DOWN"), ("ETH", 15, "UP"),
+])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_volatility_adverse_spike_applies_to_managed_manual_positions(rig, asset, minutes, side, enabled):
+    engine, sdk, now = rig
+    market = set_volatility_market(engine, asset, minutes)
+
+    async def workflow():
+        if minutes == 5:
+            engine.apply_fill({"mode": "paper", "slug": market["slug"], "key": f"{asset}-5", "side": side,
+                               "end": market["end"], "action": "buy", "source": "manual", "exits": {},
+                               "filled": "0", "gross": "0", "fees": "0"},
+                              D(4), D(2), D(".07"))
+        else:
+            await accept(engine, order_payload(side=side))
+        position = engine.state("paper")["positions"][market["slug"]]
+        assert not engine.volatility_settings["paper"].enabled and not engine.volatility_settings["live"].enabled
+        if enabled:
+            engine.set_volatility("paper", volatility.Settings(enabled=True))
+        now[0] += 12
+        engine.update_reference({asset: volatility_points(asset, now[0] - 1, now[0] - 2, -1 if side == "UP" else 1)})
+        book(engine)
+        await engine.maintain()
+        sells = [o for o in engine.state("paper")["orders"].values() if o["action"] == "sell"]
+        assert not sdk.sent
+        if enabled:
+            [sale] = sells
+            assert sale["source"] == volatility.SOURCE and sale["state"] == "filled"
+            reading = sale["volatility"]
+            assert reading["ratio"] > 3 and reading["adverse_bps"] > 8 and reading["count"] == 2
+            assert D(reading["bid"]) == (D(".47") if side == "UP" else D(".50"))
+            assert reading["quantity"] == position["qty"] == sale["filled"]
+            assert engine.state("paper")["blotter"][-1]["reason"] == volatility.SOURCE
+        else:
+            assert not sells and engine.volatility_status("paper", position) is None
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("case", ["favorable", "reference stale", "history short", "missing second", "duplicate", "one bad tick", "current candle"])
+def test_volatility_requires_fresh_complete_distinct_adverse_observations(rig, case):
+    engine, _, now = rig
+
+    async def workflow():
+        await accept(engine, order_payload())
+        position = engine.state("paper")["positions"]["btc-15-test"]
+        engine.set_volatility("paper", volatility.Settings(enabled=True))
+        now[0] += 15
+        latest = now[0] - (8 if case == "reference stale" else 1)
+        shock_at = latest if case == "duplicate" else latest - 1
+        points = list(volatility_points("BTC", latest, shock_at, 1 if case == "favorable" else -1))
+        if case == "history short":
+            points = points[-20:]
+        elif case == "missing second":
+            del points[-3]
+        elif case == "one bad tick":
+            points[-1].update(points[-2], time=latest)
+        elif case == "current candle":
+            points = list(volatility_points("BTC", now[0], latest, -1))
+        for _ in range(4):
+            engine.update_reference({"BTC": points})
+            book(engine)
+            await engine.maintain()
+        status = engine.volatility_status("paper", position)
+        assert status["status"] == "Monitoring" and status["count"] < 2
+        if case in {"duplicate", "current candle"}:
+            assert status["count"] == 1
+        assert not engine.state("paper")["blotter"]
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("competitor", ["rug", "slow", "stop", "working limit", "stale book", "thin book"])
+def test_volatility_arbitration_and_executable_depth(rig, competitor):
+    engine, _, now = rig
+    market = set_volatility_market(engine, "BTC", 15)
+    position = slow_position(engine, market, now[0])
+    engine.set_volatility("paper", volatility.Settings(enabled=True))
+    if competitor == "rug":
+        position.update(late_trend_rug_test=True, rug_cashout_at=now[0])
+    elif competitor == "stop":
+        position["exits"] = {"stop": ".60"}
+    elif competitor not in {"slow", "rug"}:
+        position.pop("late_trend_slow_reversal")
+
+    async def workflow():
+        if competitor == "working limit":
+            working = await accept(engine, order_payload(action="sell", kind="limit", limit=".65"))
+        now[0] += 12
+        points = list(volatility_points("BTC", now[0], now[0] - 3, -1))
+        for point in points:
+            # Start the entire short window on the losing side so the slow trim also qualifies.
+            point.update({field: point[field] - 20 for field in ("open", "high", "low", "close")})
+        engine.update_reference({"BTC": points})
+        if competitor == "thin book":
+            market["minimum"] = "1"
+        book(engine, bid=".50", ask=".52", observed=now[0],
+             stamp=now[0] - 6 if competitor == "stale book" else now[0],
+             size=".50" if competitor == "thin book" else "20")
+        assert engine.volatility_reading("paper", position).count == 2
+        if competitor == "slow":
+            from terminal.engine import late_trend_slow_detected
+            assert late_trend_slow_detected(market, position, engine.reference["BTC"], now[0], D(".50"))
+        await engine.maintain()
+        if competitor in {"rug", "slow", "stop"}:
+            [sale] = engine.state("paper")["orders"].values()
+            assert sale["source"] == {"rug": "Rug cash-out", "slow": volatility.SOURCE, "stop": "Stop loss"}[competitor]
+            assert D(sale["qty"]) == 10 and "slow_trim_target" not in position
+        else:
+            assert not engine.state("paper")["blotter"]
+            status = engine.volatility_status("paper", position)
+            assert status["status"] == "Blocked" and status["count"] == 2
+            if competitor == "working limit":
+                assert working["state"] == "working" and len(engine.state("paper")["orders"]) == 1
+    asyncio.run(workflow())
+
+
+def test_volatility_paper_partial_fill_retries_remaining_on_new_depth(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        entry = await accept(engine, order_payload())
+        engine.set_volatility("paper", volatility.Settings(enabled=True))
+        now[0] += 12
+        shock_at = now[0] - 2
+        engine.update_reference({"BTC": volatility_points("BTC", now[0] - 1, shock_at, -1)})
+        quote = book(engine, bid=".40", ask=".42", size="1")
+        engine.update_book({**quote, "bid": [*quote["bid"], (D(".37"), D(20))]})
+        await engine.maintain()
+        position = engine.state("paper")["positions"]["btc-15-test"]
+        remainder = D(entry["filled"]) - 1
+        assert D(position["qty"]) == remainder
+        await engine.maintain()
+        now[0] += 5
+        engine.update_reference({"BTC": volatility_points("BTC", now[0] - 1, shock_at, -1)})
+        book(engine, bid=".40", ask=".42", size="8", stamp=now[0] - 5, observed=now[0])
+        await engine.maintain()
+        assert len(engine.state("paper")["orders"]) == 2
+        book(engine, bid=".40", ask=".42")
+        await engine.maintain()
+        first, second = [o for o in engine.state("paper")["orders"].values() if o["action"] == "sell"]
+        assert first["state"] == "canceled" and D(first["filled"]) == 1 and D(first["limit"]) == D(".38")
+        assert second["state"] == "filled" and D(second["filled"]) == remainder
+        assert not engine.state("paper")["positions"]
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("case", ["disabled", "paused", "account mismatch", "quote moves", "reference stale", "reject"])
+def test_funded_volatility_respects_account_arming_and_cashout_guards(rig, case):
+    engine, sdk, now = rig
+    market = set_volatility_market(engine, "BTC", 15)
+    position = slow_position(engine, market, now[0])
+    position.pop("late_trend_slow_reversal")
+    engine.state("paper")["positions"].clear()
+    engine.state("live")["positions"][market["slug"]] = position
+    sdk.remote_net = D(10)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        if case != "disabled":
+            engine.set_volatility("live", volatility.Settings(enabled=True))
+        if case == "paused":
+            await engine.halt("live", True)
+        elif case == "account mismatch":
+            sdk.remote_net = D(9)
+        elif case in {"quote moves", "reference stale"}:
+            async def changed_net(slug):
+                if case == "quote moves":
+                    book(engine, bid=".34", ask=".36")
+                else:
+                    now[0] += 5
+                    book(engine, bid=".50", ask=".52")
+                return D(10)
+            sdk.net = changed_net
+        elif case == "reject":
+            async def rejected(order):
+                sdk.sent.append(order["id"])
+                raise VenueError("Order rejected", status=422)
+            sdk.place = rejected
+        now[0] += 12
+        engine.update_reference({"BTC": volatility_points("BTC", now[0] - 1, now[0] - 2, -1)})
+        book(engine, bid=".50", ask=".52")
+        await engine.maintain()
+        if case == "reject":
+            [sale] = engine.state("live")["orders"].values()
+            assert sale["state"] == "rejected" and len(sdk.sent) == 1
+            assert not engine.state("live")["halt"]
+        else:
+            assert not sdk.sent and not engine.state("live")["orders"]
+        status = engine.volatility_status("live", position)
+        assert status is None if case == "disabled" else status["status"] == "Blocked"
+        assert not engine.state("live")["blotter"] and position["qty"] == "10"
+    asyncio.run(workflow())
+
+
+def test_funded_volatility_yields_to_rug_trigger_during_account_check(rig):
+    engine, sdk, now = rig
+    market = set_volatility_market(engine, "BTC", 15)
+    position = slow_position(engine, market, now[0])
+    position["late_trend_rug_test"] = True
+    engine.state("paper")["positions"].clear()
+    engine.state("live")["positions"][market["slug"]] = position
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_volatility("live", volatility.Settings(enabled=True))
+        now[0] += 12
+        shock_at = now[0] - 2
+        engine.update_reference({"BTC": volatility_points("BTC", now[0] - 1, shock_at, -1)})
+        book(engine, bid=".50", ask=".52")
+
+        async def new_reference_during_net_check(slug):
+            engine.update_reference({"BTC": volatility_points("BTC", now[0], shock_at, -1)})
+            return D(10)
+
+        sdk.net = new_reference_during_net_check
+        await engine.maintain()
+        assert not sdk.sent and position["rug_cashout_at"] == now[0]
+        assert engine.volatility_status("live", position)["reason"] == "Rug cash-out has priority"
+        await engine.maintain()
+        [sale] = engine.state("live")["orders"].values()
+        assert sale["source"] == "Rug cash-out" and len(sdk.sent) == 1 and D(sale["qty"]) == 10
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("unknown", [True, False])
+def test_funded_volatility_reconciles_before_selling_the_remainder(rig, tmp_path, unknown):
+    engine, sdk, now = rig
+    market = set_volatility_market(engine, "BTC", 15)
+    position = slow_position(engine, market, now[0])
+    position.pop("late_trend_slow_reversal")
+    engine.state("paper")["positions"].clear()
+    slug = market["slug"]
+    engine.state("live")["positions"][slug] = position
+    enabled = volatility.Settings(enabled=True)
+    sdk.remote_net = D(10)
+    sdk.unknown = unknown
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_volatility("live", enabled)
+        now[0] += 12
+        shock_at = now[0] - 2
+        engine.update_reference({"BTC": volatility_points("BTC", now[0] - 1, shock_at, -1)})
+        book(engine, bid=".50", ask=".52")
+        await engine.maintain()
+        [sale] = engine.state("live")["orders"].values()
+        assert sale["state"] == ("uncertain" if unknown else "submitted")
+        assert D(sale["qty"]) == 10
+        assert engine.volatility_status("live", position)["status"] == "Awaiting reconciliation"
+        if unknown:
+            assert engine.state("live")["halt"] and not sale.get("venue_id")
+            with pytest.raises(TradeError, match="unresolved"):
+                await engine.halt("live", False)
+        else:
+            sdk.report = ("partial", D(4), D(".50"), D(".03"))
+            sdk.remote_net = D(6)
+        now[0] += 6
+        engine.update_reference({"BTC": volatility_points("BTC", now[0] - 1, shock_at, -1)})
+        book(engine, bid=".50", ask=".52")
+        await engine.maintain()
+        assert len(sdk.sent) == 1 and position["qty"] == ("10" if unknown else "6")
+
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            assert not restored.volatility_settings["live"].enabled
+            restored.active["BTC-15"] = slug
+            restored.markets[slug] = market
+            restored_position = restored.state("live")["positions"][slug]
+            sale = restored.state("live")["orders"][sale["id"]]
+            assert restored.volatility_status("live", restored_position)["status"] == "Awaiting reconciliation"
+            sdk.report = ("canceled", D(4), D(".50"), D(".03"))
+            await restored.reconcile(sale, "mock-order")
+            assert sale["state"] == "canceled" and restored_position["qty"] == "6"
+            assert len(restored.state("live")["blotter"]) == 1
+            sdk.remote_net, sdk.unknown = D(6), False
+            sdk.report = ("filled", D(6), D(".50"), D(".04"))
+            await connect_and_arm_manual(restored)
+            restored.set_volatility("live", enabled)
+            now[0] += 2
+            restored.update_reference({"BTC": volatility_points("BTC", now[0] - 1, shock_at, -1)})
+            book(restored, bid=".50", ask=".52")
+            await restored.maintain()
+            assert len(sdk.sent) == 2
+            remainder_sale = restored.state("live")["orders"][sdk.sent[-1]]
+            assert D(remainder_sale["qty"]) == 6
+            await restored.reconcile(remainder_sale)
+            assert not restored.state("live")["positions"]
+            assert sum(D(row["qty"]) for row in restored.state("live")["blotter"]) == 10
+        finally:
+            restored.ledger.conn.close()
+    asyncio.run(workflow())
+
+
+def test_volatility_settings_endpoint_requires_explicit_funded_authorization(rig, tmp_path):
+    engine, _, now = rig
+    origin = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "isolated.sqlite", supplied_engine=engine)
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            session = (await client.get("/api/session")).json()
+            headers = {"Origin": origin, "X-Roundline-Token": session["token"]}
+            path = "/api/volatility-cash-out"
+            settings = volatility.Settings(enabled=True, short_seconds=6, confirmation=3).model_dump()
+            assert (await client.post(path, json={"mode": "paper", "settings": settings})).status_code == 403
+            response = await client.post(path, headers=headers, json={"mode": "paper", "settings": settings})
+            assert response.status_code == 200 and response.json() == settings
+            state = (await client.get("/api/state?mode=paper&key=BTC-15")).json()
+            assert state["volatility_settings"] == settings
+            invalid = {"mode": "paper", "settings": settings | {"confirmation": 1}}
+            assert (await client.post(path, headers=headers, json=invalid)).status_code == 422
+            funded = {"mode": "live", "settings": settings}
+            assert (await client.post(path, headers=headers, json=funded)).status_code == 409
+            funded["authorization"] = "ENABLE FUNDED VOLATILITY CASH-OUT"
+            assert (await client.post(path, headers=headers, json=funded)).status_code == 409
+            await connect_and_arm_manual(engine)
+            assert (await client.post(path, headers=headers, json=funded)).status_code == 200
+            assert engine.volatility_settings["live"].enabled
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), engine.venue, clock=lambda: now[0])
+        try:
+            assert restored.volatility_settings["paper"].model_dump() == settings
+            assert not restored.volatility_settings["live"].enabled
+        finally:
+            restored.ledger.conn.close()
+    asyncio.run(workflow())
+
+
+def test_volatility_paired_synthetic_replay_same_entries_and_costs(tmp_path):
+    entry_at, shock_at, end = START + 30, START + 43, START + 900
+    markets = {asset: {"slug": f"{asset.lower()}-15-replay", "asset": asset, "minutes": 15,
+                       "start": START, "end": end, "target": "60000" if asset == "BTC" else "2000",
+                       "tick": ".01", "step": ".01", "minimum": ".01"}
+               for asset in ("BTC", "ETH")}
+    frames = [{"kind": "book", "received": shock_at + 2, "data": {
+        "slug": markets["BTC"]["slug"], "bid": [[".40", "20"]], "ask": [[".42", "20"]],
+        "open": True, "time": shock_at + 2, "source": "Synthetic",
+    }}]
+    for asset, market in markets.items():
+        frames.append({"kind": "market", "received": entry_at + 1, "data": market})
+        for point in volatility_points(asset, shock_at + 2, shock_at, -1):
+            frames.append({"kind": "reference", "received": max(entry_at + 1, point["time"] + 1),
+                           "data": {"asset": asset, **point}})
+        frames.append({"kind": "settlement", "received": end + 1, "data": {"slug": market["slug"], "payout": 0}})
+    path = tmp_path / "paired-volatility.ndjson"
+    path.write_text("\n".join(jsonify(frame) for frame in sorted(frames, key=lambda frame: frame["received"])))
+
+    async def replay_arm(enabled):
+        now = [entry_at]
+        engine = Engine(Ledger(tmp_path / f"{enabled}.sqlite"), feeds.DemoVenue(), demo=True,
+                        clock=lambda: now[0], late_trend_journal=False)
+        try:
+            engine.set_volatility("paper", volatility.Settings(enabled=enabled))
+            entries = []
+            for asset, market in markets.items():
+                slug = market["slug"]
+                engine.active[f"{asset}-15"], engine.markets[slug] = slug, market
+                book(engine, slug=slug)
+                entry = await accept(engine, order_payload(slug=slug))
+                entries.append(tuple(entry[field] for field in ("slug", "side", "filled", "gross", "fees")))
+            await feeds.replay(path, engine, lambda stamp: now.__setitem__(0, stamp))
+            assert not engine.state("paper")["positions"]
+            return entries, engine.metrics("paper")["realized"], engine.state("paper")
+        finally:
+            engine.ledger.conn.close()
+
+    base_entries, base_pnl, base = asyncio.run(replay_arm(False))
+    variant_entries, variant_pnl, variant = asyncio.run(replay_arm(True))
+    assert variant_entries == base_entries and len(base["blotter"]) == len(variant["blotter"]) == 2
+    assert all(row["reason"] == "Settlement" for row in base["blotter"])
+    [sale] = [order for order in variant["orders"].values() if order["source"] == volatility.SOURCE]
+    assert sale["slug"] == markets["BTC"]["slug"] and sale["state"] == "filled" and sale["volatility"]["bid"] == "0.40"
+    assert any("ETH-15 UP · Volatility cash-out · Blocked · Waiting for a fresh" in event["message"]
+               for event in variant["events"])
+    assert variant_pnl - base_pnl == D(sale["gross"]) - D(sale["fees"])
+    print(f"Synthetic paired replay: 2 confirmed signals, 1 executable, realized P&L {base_pnl} → {variant_pnl}, "
+          f"change {variant_pnl - base_pnl}")
+
+
+def test_retired_hourly_position_keeps_its_exit_after_restart(rig, tmp_path, monkeypatch):
+    engine, venue, now = rig
+    slug = "btc-hourly-test"
+    market = {**engine.markets["btc-15-test"], "slug": slug, "minutes": 60, "end": START + 3600}
+    discovered = []
+    bid, size = [D(".46")], [D(1)]
+
+    async def discover(asset, minutes):
+        discovered.append((asset, minutes))
+        return market
+
+    async def get_book(requested_slug, *, fresh):
+        assert requested_slug == slug and fresh
+        return {"slug": slug, "bid": [(bid[0], size[0])], "ask": [(D(".48"), D(20))],
+                "open": True, "time": now[0], "source": "REST", "volume": "0"}
+
+    monkeypatch.setattr(venue, "discover", discover, raising=False)
+    monkeypatch.setattr(venue, "book", get_book, raising=False)
+
+    engine.apply_fill({"mode": "paper", "slug": slug, "key": "BTC-60", "side": "UP", "end": market["end"],
+                       "action": "buy", "source": HOURLY_LATE_TREND, "exits": {},
+                       "filled": "0", "gross": "0", "fees": "0"}, D(3), D("2.43"), D(".03"))
+    engine.ledger.save("paper")
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), venue, clock=lambda: now[0])
+
+    async def workflow():
+        await feeds.retired_books(restored)
+        state = snapshot(restored, "paper", "BTC-15")
+        assert "BTC-60" not in state["markets"] and state["positions"][0]["exit_bid"] == D(".46")
+        await restored.maintain()
+        assert not restored.state("paper")["orders"]
+
+        bid[0] = D(".45")
+        now[0] += 1
+        await feeds.retired_books(restored)
+        await restored.maintain()
+        [partial] = restored.state("paper")["orders"].values()
+        assert partial["source"] == HOURLY_CASH_OUT and D(partial["filled"]) == 1
+        assert restored.state("paper")["positions"][slug]["qty"] == "2"
+
+        bid[0], size[0] = D(".44"), D(10)
+        now[0] += 1
+        await feeds.retired_books(restored)
+        await restored.maintain()
+        assert not restored.state("paper")["positions"]
+        assert all(order["action"] == "sell" for order in restored.state("paper")["orders"].values())
+        await feeds.retired_books(restored)
+        assert "BTC-60" not in restored.active and discovered == [("BTC", 60)]
+
+    try:
+        asyncio.run(workflow())
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_retired_manual_buy_limits_are_canceled(rig):
+    engine, venue, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        paper = await accept(engine, order_payload(kind="limit", limit=".45"))
+        live = await accept(engine, order_payload(mode="live", kind="limit", limit=".45"))
+        assert paper["state"] == "working" and live["state"] == "submitted"
+        now[0] += 1
+        book(engine, bid=".42", ask=".44")
+        await engine.maintain()
+        assert paper["state"] == "canceled" and D(paper["filled"]) == 0
+        assert venue.canceled == [live["venue_id"]] and live["state"] == "working"
+        assert not engine.state("paper")["positions"] and not engine.state("live")["positions"]
+
+    asyncio.run(workflow())
+
+
+def test_funded_settlement_requires_attributable_account_credit(rig, tmp_path):
+    engine, sdk, now = rig
+    market = engine.markets["btc-15-test"]
+    slug = market["slug"]
+    state = engine.state("live")
+    position = {"slug": slug, "key": "BTC-15", "side": "DOWN", "qty": "2.5", "basis": "2",
+                "entry_gross": "1.96", "source": "manual", "end": market["end"], "exits": {}}
+    state["positions"][slug] = position
+    state["orders"]["buy"] = {"slug": slug, "side": "DOWN", "action": "buy", "filled": "3",
+                              "state": "canceled", "created": START, "source": "manual"}
+    state["orders"]["trim"] = {"slug": slug, "side": "DOWN", "action": "sell", "filled": ".5",
+                               "state": "uncertain", "created": START + 1, "source": "manual"}
+    sdk.payout = D(0)
+    now[0] = market["end"] + 1
+    before = {"netPositionDecimal": "-2.5", "qtyBoughtDecimal": ".5", "qtySoldDecimal": "3",
+              "baseCost": "1.96", "realized": "0"}
+    after = {"netPositionDecimal": "0", "realized": "0"}
+    activities = []
+    pages = []
+    fail = False
+
+    async def request(method, path, *, signed, params):
+        assert signed and method == "GET" and path == "/v1/portfolio/activities"
+        if fail:
+            raise VenueError("Account request failed")
+        pages.append(params.get("cursor"))
+        if not params.get("cursor"):
+            return {"activities": [], "nextCursor": "page2"}
+        return {"activities": activities, "eof": True}
+
+    venue = object.__new__(Venue)
+    venue.request = request
+    sdk.check_resolution = venue.check_resolution
+    app = create_app(tmp_path / "settlement.sqlite", supplied_engine=engine)
+
+    async def workflow():
+        nonlocal fail
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8787") as client):
+            async def settlement_view():
+                response = await client.get("/api/state?mode=live")
+                return response.json()["positions"][0]["settlement"]
+
+            async def assert_pending(check):
+                now[0] += 121
+                await engine.manage_position("live", position)
+                assert await settlement_view() == {"status": "Awaiting account reconciliation", "detail": check.value}
+                assert position["settlement_pending"] and not state["blotter"]
+                assert state["positions"][slug]["basis"] == "2"
+
+            await engine.manage_position("live", position)
+            assert not pages
+            assert (await settlement_view())["status"] == "Awaiting order reconciliation"
+            state["orders"]["trim"]["state"] = "canceled"
+            await assert_pending(ResolutionCheck.MISSING)
+            assert pages == [None, "page2"]
+
+            activities.append({"positionResolution": {"marketSlug": slug,
+                               "beforePosition": before, "afterPosition": after}})
+            await assert_pending(ResolutionCheck.CREDIT_MISMATCH)
+            before["qtyBoughtDecimal"] = "1.5"
+            after["realized"] = ".54"
+            await assert_pending(ResolutionCheck.POSITION_MISMATCH)
+            dashboard = (await client.get("/api/status/live")).json()
+            row = next(row for row in dashboard["rounds"] if row["slug"] == slug)
+            assert row["status"] == "Awaiting account reconciliation"
+            assert row["detail"].endswith(ResolutionCheck.POSITION_MISMATCH.value)
+            restored = Ledger(tmp_path / "engine.sqlite")
+            try:
+                assert restored.data["live"]["positions"][slug]["settlement_issue"] == ResolutionCheck.POSITION_MISMATCH
+            finally:
+                restored.conn.close()
+
+            fail = True
+            await assert_pending(ResolutionCheck.UNAVAILABLE)
+            signer, sdk.signer = sdk.signer, None
+            assert (await settlement_view())["detail"] == "Connect the funded account to verify settlement."
+            sdk.signer = signer
+            before["qtyBoughtDecimal"] = ".5"
+            fail = False
+            now[0] += 121
+            await engine.manage_position("live", position)
+
+    asyncio.run(workflow())
+    assert not state["positions"] and len(state["blotter"]) == 1
+    assert D(state["blotter"][0]["pnl"]) == D(".5")
+
+
+@pytest.mark.parametrize("bid,depth,neighbors,enabled,expected", [
+    (".80", "20", 12, True, True), (".80", "20", 11, True, False),
+    (".80", ".01", 12, True, False), (".48", "20", 12, True, False),
+    (".80", "20", 12, False, False),
+])
+def test_paper_knn_exit(rig, bid, depth, neighbors, enabled, expected):
+    from terminal import knn_exit
+
+    engine, venue, now = rig
+    engine.set_paper_knn(enabled, D(".01"))
+    model = engine.knn
+    order = engine.draft(order_payload())
+    asyncio.run(engine.submit(order))
+    slug = order["slug"]
+    market = engine.markets[slug]
+    now[0] = START + 841
+    boundary = int(now[0]) // 60 * 60
+    history = engine.reference["BTC"]
+    for t, offset in zip(range(boundary - 301, boundary, 60), [6, 5, 4, 3, 2, 1]):
+        history[t] = {"close": 60000 + offset}
+    # Unfinished minute must not alter the feature vector.
+    history[boundary] = {"close": 61000}
+    _, vector = knn_exit.features(history, market, now[0])
+    for i in range(neighbors):
+        prior = dict(market, slug=f"prior-{i}", start=START-300, end=START)
+        model.observe(prior, "UP", START - 60, vector, float(bid), START - 60)
+        model.settle(prior["slug"], 0, START + 1)
+    book(engine, bid=bid, ask=".90", size=depth)
+    position = engine.state("paper")["positions"][slug]
+    asyncio.run(engine.manage_position("paper", position))
+    if not expected:
+        asyncio.run(engine.manage_position("paper", position))
+    sells = [o for o in engine.state("paper")["orders"].values() if o["action"] == "sell"]
+    assert len(sells) == int(expected)
+    if expected:
+        assert sells[0]["source"] == knn_exit.SOURCE and sells[0]["state"] == "filled"
+    assert not venue.sent
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_hypervisor_paper_entry_scale_stop_reentry_and_round_budget(rig, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    state = engine.state("paper")
+    state["hypervisor_enabled"] = True
+    engine.running["late_trend"] = True
+    engine.set_paper_late_trend_percent(D(10))
+    engine.set_paper_late_trend_rug_test(False)
+
+    def quotes(at, start, finish):
+        for i in range(11):
+            now[0] = at - 10 + i
+            offer = D(start) + (D(finish) - D(start)) * i / 10
+            late_trend_offer(engine, side=side, offer=offer, spread=".01")
+
+    def entries():
+        return [o for o in state["orders"].values() if o["action"] == "buy"]
+
+    async def workflow():
+        quotes(START + 621, ".80", ".90")
+        await engine.maintain()
+        [first] = entries()
+        assert first["state"] == "filled" and first["hypervisor"]["stage"] == "entry"
+        assert D(first["hypervisor"]["budget"]) <= 5
+        await engine.maintain()
+        assert len(entries()) == 1
+        quotes(START + 643, ".84", ".94")
+        await engine.maintain()
+        assert [o["hypervisor"]["stage"] for o in entries()] == ["entry", "scale"]
+        assert all(o["state"] == "filled" for o in entries())
+        now[0] += 1
+        late_trend_offer(engine, side=side, offer=".70")
+        await engine.maintain()
+        assert slug not in state["positions"] and state["blotter"][-1]["reason"] == "Hypervisor stop"
+        quotes(START + 660, ".84", ".94")
+        await engine.maintain()
+        assert len(entries()) == 2
+        quotes(START + 695, ".84", ".94")
+        await engine.maintain()
+        assert [o["hypervisor"]["stage"] for o in entries()] == ["entry", "scale", "re-entry"]
+        assert sum(D(o["gross"]) + D(o["fees"]) for o in entries()) <= D(first["hypervisor"]["round_budget"])
+        now[0] += 1
+        late_trend_offer(engine, side=side, offer=".70")
+        await engine.maintain()
+        assert slug not in state["positions"]
+        assert not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("move_after_preview", [False, True])
+@pytest.mark.parametrize("reference", [None, D(12)])
+def test_funded_session_hypervisor_caps_and_rechecks(rig, monkeypatch, move_after_preview, reference):
+    engine, sdk, now = rig
+    late_trend_market(engine)
+    now[0] = START + 621
+    sdk.preview_fee = "0"
+    original = sdk.preview
+
+    async def preview(order, *, manual=True):
+        result = await original(order, manual=manual)
+        if move_after_preview:
+            now[0] += 1
+            # Still inside the Late Trend quote band, but contract velocity now opposes the order.
+            late_trend_offer(engine, offer=".86")
+        return result
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"}, hypervisor_cap=True, late_trend_percent=D(10),
+                       hypervisor_reference_balance=reference)
+        monkeypatch.setattr(sdk, "preview", preview)
+        late_trend_streak(engine, now, offer=".88")
+        late_trend_offer(engine, offer=".90")
+        await engine.maintain()
+        assert len(sdk.previews) == 1
+        if move_after_preview:
+            assert not sdk.sent and not engine.state("live")["orders"]
+            assert "opposes entry" in engine.funded_signals["BTC-15", "late_trend"]["status"]
+        else:
+            [placed] = engine.state("live")["orders"].values()
+            assert sdk.sent == [placed["id"]]
+            plan = placed["hypervisor"]
+            assert plan["reference_balance"] == (str(reference) if reference is not None else None)
+            expected = D("1.12") if reference is None else D(3)
+            assert reserve(D(placed["qty"]), D(placed["limit"])) <= D(plan["budget"]) == expected
+            assert placed["automation_id"] == engine.automation.id
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize(("strategy", "expected"), [("scalp", D(7)), ("late_trend", D(10))])
+def test_paper_hypervisor_reference_is_saved_and_sizes_each_strategy(rig, monkeypatch, strategy, expected):
+    engine, _, _ = rig
+    market = late_trend_market(engine)
+    monkeypatch.setattr(engine, "hypervisor_sample", lambda _: {
+        "issue": None, "seconds_elapsed": 100, "seconds_left": 200, "spread": .01,
+        "distance_bps": 4, "index_bps_s": .15, "contract_cents_s": .2, "quadrant": 2, "session": "Core hours",
+    })
+    original_metrics = engine.metrics("paper")
+    monkeypatch.setattr(engine, "metrics", lambda _: {**original_metrics, "available": D(7)})
+
+    def budget():
+        return D(engine.hypervisor_plan(market, strategy, "UP", D(10), D(".50"))["budget"])
+
+    assert budget() == 5
+    engine.set_paper_hypervisor_reference_balance(D(50))
+    journal = engine.ledger.conn.execute("SELECT journal FROM ledger WHERE mode = 'paper'").fetchone()[0]
+    assert json.loads(journal)["hypervisor_reference_balance"] == "50"
+    assert budget() == expected
+    engine.set_paper_hypervisor_reference_balance(D(8))
+    assert budget() == 4
+    engine.set_paper_hypervisor_reference_balance(None)
+    assert budget() == 5

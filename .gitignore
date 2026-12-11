@@ -1,0 +1,51 @@
+# Local account state, research outputs, and credentials
+[Bb]ackup-*/
+data/
+credentials/
+secrets/
+captures/
+exports/
+reports/
+.env*
+*.env
+.envrc
+.npmrc
+.netrc
+UserData.json*
+login.json*
+settings.json
+.credential-*
+# Temporary file used when atomically saving a login
+tmp????????
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite*
+*.db
+*.db-*
+*.lock
+*.jsonl
+*.ndjson
+*.csv
+*.log
+!/uv.lock
+
+# Funded research notes based on private account activity
+/research/funded-system-audit.md
+/research/funded-late-trend-audit.md
+/research/funded-audit-protocol.md
+
+# Build outputs and tooling
+.venv/
+venv/
+node_modules/
+dist/
+build/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+.coverage*
+htmlcov/
+.DS_Store

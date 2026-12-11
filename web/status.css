@@ -1,0 +1,60 @@
+.status-shell { padding-bottom: 36px; }
+.status-nav { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px 18px; color: var(--muted); font-size: 12px; }
+.status-nav a:hover, .status-nav [aria-current] { color: var(--accent); }
+.status-intro { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin: 26px 0 18px; }
+.status-summary, .status-round-list { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.status-tile { display: grid; align-content: start; padding: 14px 16px; gap: 6px; min-height: 106px; }
+.status-tile h2, .status-funds dt, .status-performance dt { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0; }
+.status-value { font-size: clamp(21px, 2.25vw, 31px); letter-spacing: -.055em; font-weight: 730; line-height: 1.1; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.status-funds { display: flex; gap: 8px 28px; flex-wrap: wrap; margin: 12px 0 15px; }
+.status-funds div { display: flex; align-items: baseline; gap: 8px; }
+.status-funds dd { font-size: 12px; margin: 0; }
+.status-panel-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
+.status-rounds, .status-chart-panel, .status-performance, .status-log-panel, .status-context-panel { padding: 13px 15px; }
+.status-round-list { margin-top: 10px; }
+.status-market { min-width: 0; border-radius: 7px; border: 1px solid var(--edge); padding: 9px 10px; background: var(--surface); }
+.status-market > div:first-child { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.status-market-state { font-weight: 650; margin: 2px 0; }
+.status-market .small { overflow-wrap: anywhere; }
+.status-history { margin-top: 18px; }
+.status-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
+.status-chart-panel { min-width: 0; }
+.status-plot { position: relative; height: 216px; margin: 10px 0 2px; }
+.status-plot canvas { display: block; width: 100%; height: 100%; }
+.status-chart-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
+.status-chart-note { display: flex; flex-wrap: wrap; justify-content: space-between; color: var(--muted); font-size: 11px; gap: 3px 10px; min-height: 17px; }
+.status-legend { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: #765738; }
+.status-performance { margin-top: 10px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 28px; }
+.status-performance p { margin: 3px 0 0; }
+.status-performance dl { display: flex; flex: 1; margin: 0; gap: 8px 22px; flex-wrap: wrap; justify-content: space-between; }
+.status-performance dd { margin: 2px 0 0; font-weight: 650; }
+.status-lower { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 10px; align-items: start; margin-top: 16px; }
+.status-log-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 10px 0; }
+.status-log-controls label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+.status-log-controls select { border: 1px solid var(--edge); border-radius: 5px; background: var(--surface); padding: 4px 6px; color: var(--ink); }
+.status-log-list { max-height: 490px; overflow: auto; scrollbar-gutter: stable; overflow-anchor: none; }
+.status-log-row { border-top: 1px solid var(--edge-subtle); padding-block: 8px; overflow-wrap: anywhere; }
+.status-log-row summary { cursor: pointer; }
+.status-event-message { margin-left: 9px; }
+.status-log-row p { margin: 3px 0 0 14px; }
+.status-context { display: grid; gap: 8px; min-width: 0; }
+.status-context h3 { font-size: 14px; font-weight: 700; margin: 0; }
+.status-context-list > :first-child { margin-top: 7px; }
+.status-context-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--edge-subtle); }
+.status-context-line span:last-child { text-align: right; }
+.status-context-list a:hover, .status-calendar-sources a:hover { color: var(--accent); }
+.status-context-list article { border-top: 1px solid var(--edge-subtle); padding: 6px 0 4px; overflow-wrap: anywhere; }
+.status-context-list article p { margin: 0; }
+.status-calendar-sources { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); margin-top: 6px; }
+@media (max-width: 860px) {
+  .status-lower { grid-template-columns: 1fr; }
+  .status-summary, .status-round-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .status-page .shell { width: min(100% - 24px, 1520px); }
+  .status-page .topbar .shell { gap: 8px; }
+  .status-page .status-nav { gap: 3px 12px; }
+  .status-chart-grid { grid-template-columns: 1fr; }
+  .status-funds { column-gap: 16px; }
+  .status-plot { height: 185px; }
+}

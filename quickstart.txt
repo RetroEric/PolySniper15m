@@ -1,0 +1,234 @@
+PolySniper15m QUICKSTART
+macOS, Ubuntu, and Arch Linux
+
+1. INSTALLATION
+
+Required: uv, Node.js 22.12+ or 24+, npm, CA certificates, and timezone data.
+The launcher uses Python 3.11 through uv. No Apple Keychain or desktop keyring
+is required. Use a normal user account to run the worker.
+
+Ubuntu base packages:
+  sudo apt update
+  sudo apt install ca-certificates tzdata curl python3 python3-venv
+
+Arch base packages:
+  sudo pacman -Syu --needed ca-certificates tzdata curl python nodejs npm
+
+Install compatible Node.js/npm if needed from https://nodejs.org/.
+Install uv using the instructions at https://docs.astral.sh/uv/getting-started/installation/.
+Ensure uv, node, and npm are on PATH, including in a service environment.
+
+Verify:
+  uv --version
+  node --version
+  npm --version
+
+From the project directory (replace this example path):
+  cd /path/to/PolySniper15m
+  uv python install 3.11
+  uv sync --locked --python 3.11
+  npm ci
+  npm run build
+
+When copying to another OS, copy source and both lockfiles. Do not copy .venv,
+node_modules, or Backup-* folders. Recreate dependencies on the target host.
+
+2. FIRST START AND EVERYDAY USE
+
+Start the normal terminal:
+  ./run.sh
+
+Open http://127.0.0.1:8787. On first launch, create a 4-digit PIN for local
+access or a password of 12 to 256 characters. Browser setup needs no username.
+Next, follow the guide to connect Polymarket US, or skip to use Paper. Connecting
+credentials does not arm funded automation. Paper needs no exchange API key.
+
+Synthetic demo, with a separate ledger:
+  ./run.sh --demo
+
+Open http://127.0.0.1:8786. Demo uses the same PolySniper15m login and skips API setup.
+
+Stop the foreground worker with Ctrl-C. Closing the browser does not stop it.
+Keep the machine awake while relying on worker-managed exits. A restart ends
+funded automation and pauses Paper bots; consider open positions before stopping.
+
+Show the CLI help:
+  ./run.sh --help
+
+The launcher changes to the project directory. Use absolute paths for data,
+recordings, replay files, and TLS files to avoid path ambiguity. It builds the
+frontend only if dist/index.html is missing.
+
+3. DATA AND CREDENTIALS
+
+Default data directory:
+  macOS: ~/Library/Application Support/Roundline
+  Linux: $XDG_DATA_HOME/roundline, or ~/.local/share/roundline if unset/relative
+
+Contents include login.json, terminal.sqlite, demo.sqlite, and ledger sidecars.
+Run only one worker against a ledger. To migrate, stop the old worker and copy
+the complete data directory, preserving private permissions.
+Keep this directory, credentials, TLS keys, and account exports outside Git.
+
+Custom directory, used consistently for setup and startup:
+  ./run.sh --data-dir "$HOME/roundline-data"
+
+Credential setup through the browser:
+  In browser setup or Settings, enter the matching Polymarket US Key ID and
+  Secret Key, then select Verify and save key. After a successful balance check,
+  PolySniper15m saves the pair in UserData.json beside login.json, or in
+  ROUNDLINE_CREDENTIAL_DIR if set. This plaintext file has mode 600.
+  Keys saved from browser setup reconnect on startup. If the account is
+  disconnected, open Settings, leave the secret blank and select
+  Connect with saved key.
+
+Default directory for previously saved .key files on both operating systems:
+  $XDG_CONFIG_HOME/roundline/credentials, or ~/.config/roundline/credentials
+  XDG_CONFIG_HOME must be absolute. Override with ROUNDLINE_CREDENTIAL_DIR.
+  Enter the Key ID and connect once to save a legacy pair in UserData.json.
+
+Connect a previously saved key at startup:
+  ./run.sh --key-id YOUR_KEY_ID
+
+Alternatively, supply both ROUNDLINE_KEY_ID and ROUNDLINE_SECRET_KEY through
+the worker environment. Environment credentials take precedence, must match
+the requested account, and cannot be replaced through Settings.
+
+For a trusted, shell-compatible environment file created with a text editor:
+  mkdir -p "$HOME/.config/roundline"
+  chmod 700 "$HOME/.config/roundline"
+  touch "$HOME/.config/roundline/worker.env"
+  chmod 600 "$HOME/.config/roundline/worker.env"
+
+Put these assignments in that file, replacing the placeholders privately:
+  ROUNDLINE_KEY_ID='YOUR_KEY_ID'
+  ROUNDLINE_SECRET_KEY='YOUR_BASE64_SECRET'
+
+Load it into the current shell and start:
+  set -a
+  . "$HOME/.config/roundline/worker.env"
+  set +a
+  ./run.sh
+
+Only source a file you trust: shell sourcing executes its contents. Do not put
+real secrets in command arguments, shell history, source control, or logs.
+.env files are NOT loaded automatically. Restart after changing the environment.
+
+Other environment settings:
+  ROUNDLINE_CREDENTIAL_DIR   Absolute path to override credential storage.
+  ROUNDLINE_TRUSTED_HOST     Public hostname, including port when required.
+  ROUNDLINE_TRUSTED_ORIGIN   Exact HTTPS origin, with no trailing slash.
+  XDG_DATA_HOME              Linux data base directory; absolute path.
+  XDG_CONFIG_HOME            Credential config base directory; absolute path.
+  COINGECKO_DEMO_API_KEY     Optional Status & Account external feed key.
+  COINGECKO_PRO_API_KEY      Alternative CoinGecko Pro key.
+  CRYPTOPANIC_AUTH_TOKEN     Optional news feed token.
+  CRYPTOPANIC_API_PLAN       News plan; default: developer.
+  ROUNDLINE_RELAY_URL        Optional existing TradingView relay URL.
+  ROUNDLINE_RELAY_TOKEN      Matching relay authentication token.
+
+No optional feed or relay settings are needed for basic startup.
+
+4. STARTUP FLAGS
+
+  -h, --help
+      Show help and exit.
+  --set-login
+      Prompt for the operator username/password, save them, and exit.
+      Reuse to replace the login, then restart the worker.
+  --demo
+      Synthetic walkthrough using demo.sqlite; default port 8786.
+  --port PORT
+      Override the default port (normal: 8787; demo: 8786).
+  --host ADDRESS
+      Bind address; default 127.0.0.1. Keep loopback behind an HTTPS proxy.
+      A non-loopback bind requires an HTTPS trusted origin unless using --lan.
+  --data-dir PATH
+      Override the directory holding login, user data, and ledger files.
+  --key-id KEY_ID
+      Choose which saved credentials to connect at startup. Defaults to
+      ROUNDLINE_KEY_ID when set, then the key saved through browser setup.
+      Connecting leaves funded automation off.
+  --lan IP
+      Serve HTTPS on a specific private LAN IPv4 address assigned to the host.
+      Requires --tls-cert and --tls-key. Do not combine with --host or trusted
+      host/origin environment settings.
+  --tls-cert PATH
+      PEM certificate for --lan. Requires --lan.
+  --tls-key PATH
+      PEM private key for --lan. Requires --lan.
+  --record PATH
+      Record normalized market frames as JSONL.
+  --replay PATH
+      Run a recording as an isolated Paper replay, print results, and exit.
+      Does not start the browser server or require operator login setup.
+  --replay-baseline
+      Use prior Paper Scalping rules. Requires --replay.
+  --replay-strategy NAME
+      Replay one strategy: scalp, range_scalp, or late_trend.
+      Requires --replay.
+  --compare-late-trend
+      Compare BTC 15m baseline and after-fee filter. Requires --replay.
+  --compare-late-trend-sizing BTC-15|ETH-15
+      Compare fixed and dynamic Late Trend sizing. Requires --replay.
+      The two comparison flags are mutually exclusive and cannot be combined
+      with --replay-baseline or --replay-strategy.
+  --paper-knn-margin USD
+      Enable Paper KNN take-profit with a minimum advantage per contract.
+      Allowed range: 0 to 1 inclusive. Optional; disabled unless supplied.
+
+Examples:
+  ./run.sh --port 8790
+  ./run.sh --record "$HOME/roundline-recording.jsonl"
+  ./run.sh --replay "$HOME/roundline-recording.jsonl" --replay-strategy late_trend
+  ./run.sh --replay "$HOME/roundline-recording.jsonl" --compare-late-trend-sizing ETH-15
+
+5. REMOTE ACCESS AND SERVICES
+
+For LAN access, first follow README.md's certificate setup. Then, using the
+actual host IP and certificate paths:
+  ./run.sh --lan 192.168.1.42 \
+    --tls-cert "$HOME/.roundline-tls/lan-cert.pem" \
+    --tls-key "$HOME/.roundline-tls/lan-key.pem"
+
+Open the HTTPS URL printed at startup. Allow the chosen port through the host
+firewall. Verify a self-signed certificate before trusting it.
+
+For a configured HTTPS reverse proxy, keep the worker on loopback:
+  ROUNDLINE_TRUSTED_HOST=terminal.example.com \
+  ROUNDLINE_TRUSTED_ORIGIN=https://terminal.example.com ./run.sh
+
+These variables do not create a proxy or obtain a certificate. README.md has
+the Caddy example. Do not expose the plain HTTP worker directly to the internet.
+
+For systemd on Ubuntu/Arch, README.md includes a unit template. Set the service
+user, HOME, PATH, WorkingDirectory, and --data-dir consistently. Configure login
+and build the frontend before starting the service. Supply secrets through a
+mode-600 EnvironmentFile, never through ExecStart or inline unit settings.
+
+After installing the unit:
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now roundline
+  sudo systemctl status roundline
+  journalctl -u roundline -f
+
+6. UPDATES AND COMMON STARTUP ISSUES
+
+After source updates, from the project directory:
+  uv sync --locked --python 3.11
+  npm ci
+  npm run build
+
+Restart the worker when ready. Source updates do not automatically rebuild an
+existing dist directory or reload a running worker.
+
+  uv/node/npm not found: fix PATH for the shell or service account.
+  Login missing: open the local PolySniper15m URL to create your PIN or password.
+  LAN or proxy login: complete local setup with a password first.
+  Port busy: stop the duplicate worker or choose --port with a separate ledger.
+  Ledger already owned: stop the other worker; do not bypass the ledger lock.
+  Credential denied: check file mode 600, directory mode 700, and ownership.
+  Wrong account: verify the key ID matches the secret and environment settings.
+  Missing frontend: run npm ci followed by npm run build.
+
+Full operational, trading, TLS, and deployment details: README.md.

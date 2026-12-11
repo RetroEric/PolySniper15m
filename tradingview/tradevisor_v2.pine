@@ -1,0 +1,231 @@
+//@version=6
+// Independent reproduction based on Tradevisor V2's public chart demonstration.
+// The original closed-source formulas are unknown. All rules below are explicit.
+strategy("Tradevisor V2 Recreation", overlay = true, pyramiding = 0,
+     initial_capital = 10000, default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 10, commission_type = strategy.commission.percent,
+     commission_value = 0.05, slippage = 2, process_orders_on_close = false,
+     calc_on_every_tick = false, max_boxes_count = 100, max_labels_count = 100)
+
+// Signal close is the reference price. Market orders fill on the next available tick.
+// Stops and targets stay fixed from the signal, including across overnight gaps.
+string bandGroup = "Trend and envelope"
+int basisLength = input.int(40, "EMA length", minval = 2, group = bandGroup)
+string widthMode = input.string("Standard deviation", "Band width", options = ["Standard deviation", "ATR"], group = bandGroup)
+int widthLength = input.int(20, "Band width length", minval = 2, group = bandGroup)
+float widthMultiple = input.float(2.0, "Band multiplier", minval = 0.1, step = 0.1, group = bandGroup)
+bool showBands = input.bool(true, "Show bands", group = bandGroup)
+bool colorCandles = input.bool(false, "Color candles by trend", group = bandGroup)
+
+string signalGroup = "Signals"
+string signalMode = input.string("Band reversal", "Entry trigger", options = ["Band reversal", "Trend cross", "Both"], group = signalGroup)
+int rsiLength = input.int(14, "RSI length", minval = 2, group = signalGroup)
+int cooldown = input.int(3, "Minimum bars between signals", minval = 1, group = signalGroup)
+int minimumScore = input.int(40, "Minimum confluence score", minval = 0, maxval = 100, group = signalGroup,
+     tooltip = "A rule-based score. Trend 25, RSI direction 25, relative volume 20, timeframe agreement 30. Unavailable components contribute zero.")
+bool volumeFilter = input.bool(false, "Require relative volume", group = signalGroup)
+float volumeThreshold = input.float(1.0, "Relative volume threshold", minval = 0.1, step = 0.1, group = signalGroup)
+string directionMode = input.string("Both", "Trade direction", options = ["Both", "Long only", "Short only"], group = signalGroup)
+
+string mtfGroup = "Timeframe confirmation"
+bool useMtf = input.bool(false, "Require timeframe agreement", group = mtfGroup,
+     tooltip = "Off by default to retain reversal signals against the prevailing trend. All six timeframes remain visible.")
+int minimumVotes = input.int(4, "Minimum aligned timeframes", minval = 1, maxval = 6, group = mtfGroup)
+
+string riskGroup = "Trade plan"
+int atrLength = input.int(14, "ATR length", minval = 1, group = riskGroup)
+string stopMode = input.string("ATR", "Stop placement", options = ["ATR", "Recent swing"], group = riskGroup)
+float stopMultiple = input.float(1.5, "ATR stop distance", minval = 0.1, step = 0.1, group = riskGroup)
+int stopLookback = input.int(10, "Recent swing lookback", minval = 2, group = riskGroup)
+float rewardRisk = input.float(2.0, "Target in risk multiples", minval = 0.1, step = 0.1, group = riskGroup)
+bool showPlan = input.bool(true, "Show latest trade plan", group = riskGroup)
+bool sendAlerts = input.bool(true, "Enable signal and exit alert() events", group = riskGroup)
+
+string zoneGroup = "Support and resistance zones"
+bool showZones = input.bool(true, "Show confirmed pivot zones", group = zoneGroup)
+int pivotLength = input.int(5, "Pivot confirmation bars", minval = 1, maxval = 50, group = zoneGroup)
+float zoneWidth = input.float(0.35, "Zone thickness in ATR", minval = 0.05, step = 0.05, group = zoneGroup)
+int zoneLimit = input.int(12, "Maximum zones per side", minval = 1, maxval = 40, group = zoneGroup)
+bool showDashboard = input.bool(true, "Show dashboard", group = "Display")
+
+color bull = color.rgb(17, 185, 129)
+color bear = color.rgb(224, 24, 83)
+float basis = ta.ema(close, basisLength)
+float deviation = ta.stdev(close, widthLength)
+float bandAtr = ta.atr(widthLength)
+float bandWidth = widthMultiple * (widthMode == "ATR" ? bandAtr : deviation)
+float upper = basis + bandWidth
+float lower = basis - bandWidth
+float atr = ta.atr(atrLength)
+float rsi = ta.rsi(close, rsiLength)
+float volumeAverage = ta.sma(volume, 20)
+float relativeVolume = not na(volume) and volumeAverage > 0 ? volume / volumeAverage : na
+bool volumePass = not na(relativeVolume) and relativeVolume >= volumeThreshold
+color trendColor = basis >= basis[1] ? bull : bear
+
+centerPlot = plot(basis, "Trend EMA", color = trendColor, linewidth = 2)
+upperPlot = plot(showBands ? upper : na, "Upper band", color = color.new(bull, 25))
+lowerPlot = plot(showBands ? lower : na, "Lower band", color = color.new(bear, 25))
+fill(upperPlot, centerPlot, upper, basis, color.new(bull, 58), color.new(bull, 100), title = "Upper cloud")
+fill(centerPlot, lowerPlot, basis, lower, color.new(bear, 100), color.new(bear, 58), title = "Lower cloud")
+barcolor(colorCandles ? trendColor : na)
+
+// Each vote combines price location, EMA slope and RSI in its own timeframe.
+// Missing history is na. A neutral vote is zero and cannot count as alignment.
+trendVote() =>
+    float average = ta.ema(close, basisLength)
+    float momentum = ta.rsi(close, rsiLength)
+    int result = na(average[1]) or na(momentum) ? na : close > average and average > average[1] and momentum >= 50 ? 1 : close < average and average < average[1] and momentum <= 50 ? -1 : 0
+    result
+
+// HTF uses the preceding completed bar. LTF uses the last intrabar at chart close.
+// Empty LTF arrays stay unavailable instead of carrying an old directional vote.
+confirmedVote(string resolution) =>
+    int result = na
+    if timeframe.in_seconds(resolution) > timeframe.in_seconds()
+        result := request.security(syminfo.tickerid, resolution, trendVote()[1], lookahead = barmerge.lookahead_on)
+    else if timeframe.in_seconds(resolution) < timeframe.in_seconds()
+        array<int> intrabars = request.security_lower_tf(syminfo.tickerid, resolution, trendVote())
+        result := array.size(intrabars) > 0 ? array.last(intrabars) : na
+    else
+        result := trendVote()
+    result
+
+int vote1 = confirmedVote("1")
+int vote5 = confirmedVote("5")
+int vote15 = confirmedVote("15")
+int vote60 = confirmedVote("60")
+int vote240 = confirmedVote("240")
+int voteDay = confirmedVote("1D")
+array<int> votes = array.from(vote1, vote5, vote15, vote60, vote240, voteDay)
+int longVotes = 0
+int shortVotes = 0
+int availableVotes = 0
+for vote in votes
+    availableVotes += na(vote) ? 0 : 1
+    longVotes += vote == 1 ? 1 : 0
+    shortVotes += vote == -1 ? 1 : 0
+
+float longScore = (basis > basis[1] ? 25 : 0) + (rsi > rsi[1] ? 25 : 0) + (volumePass ? 20 : 0) + longVotes * 5
+float shortScore = (basis < basis[1] ? 25 : 0) + (rsi < rsi[1] ? 25 : 0) + (volumePass ? 20 : 0) + shortVotes * 5
+
+// Send the completed chart bar's indicator state to the optional PolySniper15m relay.
+bool sendRoundline = input.bool(false, "Send confirmed indicator updates", group = "PolySniper15m")
+voteJson(int vote) => na(vote) ? "null" : str.tostring(vote)
+int roundlineMinutes = timeframe.isminutes ? timeframe.multiplier : 0
+bool roundlineSupported = chart.is_standard and (syminfo.basecurrency == "BTC" or syminfo.basecurrency == "ETH") and (roundlineMinutes == 5 or roundlineMinutes == 15)
+if sendRoundline and roundlineSupported and barstate.isconfirmed
+    string stamp = str.tostring(int(time_close / 1000))
+    string symbol = syminfo.prefix + ":" + syminfo.ticker
+    string volumeJson = na(relativeVolume) ? "null" : str.tostring(relativeVolume, "0.000000")
+    string payload = '{"kind":"tradevisor","id":"tradevisor-' + syminfo.basecurrency + '-' + str.tostring(roundlineMinutes) + '-' + stamp + '","asset":"' + syminfo.basecurrency + '","minutes":' + str.tostring(roundlineMinutes) + ',"timestamp":' + stamp + ',"symbol":"' + symbol + '","votes":[' + voteJson(vote1) + ',' + voteJson(vote5) + ',' + voteJson(vote15) + ',' + voteJson(vote60) + ',' + voteJson(vote240) + ',' + voteJson(voteDay) + '],"long_score":' + str.tostring(longScore) + ',"short_score":' + str.tostring(shortScore) + ',"relative_volume":' + volumeJson + '}'
+    alert(payload, alert.freq_once_per_bar_close)
+bool crossUp = ta.crossover(close, basis)
+bool crossDown = ta.crossunder(close, basis)
+bool returnFromLow = ta.crossover(close, lower) and rsi > rsi[1]
+bool returnFromHigh = ta.crossunder(close, upper) and rsi < rsi[1]
+bool longTrigger = signalMode == "Band reversal" ? returnFromLow : signalMode == "Trend cross" ? crossUp : returnFromLow or crossUp
+bool shortTrigger = signalMode == "Band reversal" ? returnFromHigh : signalMode == "Trend cross" ? crossDown : returnFromHigh or crossDown
+
+// Zones appear on the confirmation bar. They are never drawn back onto the pivot bar.
+float pivotHigh = ta.pivothigh(high, pivotLength, pivotLength)
+float pivotLow = ta.pivotlow(low, pivotLength, pivotLength)
+var array<box> supply = array.new<box>()
+var array<box> demand = array.new<box>()
+updateZones(array<box> zones, bool isSupply) =>
+    if array.size(zones) > 0
+        for index = array.size(zones) - 1 to 0
+            box zone = array.get(zones, index)
+            bool broken = isSupply ? close > box.get_top(zone) : close < box.get_bottom(zone)
+            if broken
+                box.delete(array.remove(zones, index))
+    if array.size(zones) > zoneLimit
+        box.delete(array.shift(zones))
+
+if barstate.isconfirmed and showZones
+    float thickness = math.max(nz(atr[pivotLength], atr) * zoneWidth, syminfo.mintick)
+    if not na(pivotHigh) and close <= pivotHigh
+        array.push(supply, box.new(bar_index, pivotHigh, bar_index + 1, pivotHigh - thickness,
+             border_color = color.new(bear, 45), bgcolor = color.new(bear, 88), extend = extend.right))
+    if not na(pivotLow) and close >= pivotLow
+        array.push(demand, box.new(bar_index, pivotLow + thickness, bar_index + 1, pivotLow,
+             border_color = color.new(bull, 45), bgcolor = color.new(bull, 88), extend = extend.right))
+    updateZones(supply, true)
+    updateZones(demand, false)
+
+float recentLow = ta.lowest(low, stopLookback)
+float recentHigh = ta.highest(high, stopLookback)
+float longStop = math.round_to_mintick(stopMode == "ATR" ? close - atr * stopMultiple : recentLow - syminfo.mintick)
+float shortStop = math.round_to_mintick(stopMode == "ATR" ? close + atr * stopMultiple : recentHigh + syminfo.mintick)
+var int lastSignalBar = na
+var float planEntry = na
+var float planStop = na
+var float planTarget = na
+var int planDirection = 0
+var float planScore = na
+var label planLabel = na
+bool justExited = strategy.closedtrades > nz(strategy.closedtrades[1])
+bool canEnter = barstate.isconfirmed and strategy.position_size == 0 and not justExited and not na(atr) and (na(lastSignalBar) or bar_index - lastSignalBar >= cooldown)
+bool buy = canEnter and longTrigger and not shortTrigger and directionMode != "Short only" and longScore >= minimumScore and (not useMtf or longVotes >= minimumVotes) and (not volumeFilter or volumePass) and longStop < close
+bool sell = canEnter and shortTrigger and not longTrigger and directionMode != "Long only" and shortScore >= minimumScore and (not useMtf or shortVotes >= minimumVotes) and (not volumeFilter or volumePass) and shortStop > close
+
+if justExited
+    planDirection := 0
+    if sendAlerts
+        alert("EXIT | " + syminfo.tickerid + " | " + timeframe.period + " | simulated fill=" + str.tostring(strategy.closedtrades.exit_price(strategy.closedtrades - 1), format.mintick), alert.freq_once_per_bar_close)
+
+if buy or sell
+    planDirection := buy ? 1 : -1
+    planEntry := close
+    planStop := buy ? longStop : shortStop
+    float risk = math.abs(planEntry - planStop)
+    planTarget := math.round_to_mintick(planEntry + planDirection * math.max(risk * rewardRisk, syminfo.mintick))
+    planScore := buy ? longScore : shortScore
+    lastSignalBar := bar_index
+    if buy
+        strategy.entry("Long", strategy.long, alert_message = "Long entry filled")
+        strategy.exit("Long exit", "Long", stop = planStop, limit = planTarget, alert_message = "Long bracket filled")
+    else
+        strategy.entry("Short", strategy.short, alert_message = "Short entry filled")
+        strategy.exit("Short exit", "Short", stop = planStop, limit = planTarget, alert_message = "Short bracket filled")
+    label.delete(planLabel)
+    if showPlan
+        string planText = (buy ? "LONG" : "SHORT") + " | score " + str.tostring(planScore, "#") + "/100\nReference " + str.tostring(planEntry, format.mintick) + "\nStop " + str.tostring(planStop, format.mintick) + "\nTarget " + str.tostring(planTarget, format.mintick)
+        planLabel := label.new(bar_index, planEntry, planText, style = label.style_label_left, color = color.new(color.black, 15), textcolor = color.white, size = size.small)
+    if sendAlerts
+        string message = (buy ? "BUY" : "SELL") + " | " + syminfo.tickerid + " | " + timeframe.period + " | signal_close=" + str.tostring(time_close) + " | reference=" + str.tostring(planEntry, format.mintick) + " | stop=" + str.tostring(planStop, format.mintick) + " | target=" + str.tostring(planTarget, format.mintick) + " | score=" + str.tostring(planScore, "#") + " | aligned=" + str.tostring(buy ? longVotes : shortVotes) + "/6"
+        alert(message, alert.freq_once_per_bar_close)
+
+plotshape(buy, "BUY signal", shape.labelup, location.belowbar, bull, text = "BUY", textcolor = color.white, size = size.small)
+plotshape(sell, "SELL signal", shape.labeldown, location.abovebar, bear, text = "SELL", textcolor = color.white, size = size.small)
+// Break the lines between successive trade plans instead of joining unrelated levels.
+bool planVisible = showPlan and (planDirection != 0 or justExited) and not (buy or sell)
+plot(planVisible ? planEntry : na, "Reference entry", color.new(color.white, 15), 1, plot.style_linebr)
+plot(planVisible ? planStop : na, "Stop loss", bear, 1, plot.style_linebr)
+plot(planVisible ? planTarget : na, "Take profit", bull, 1, plot.style_linebr)
+plot(longScore, "Long confluence", display = display.data_window)
+plot(shortScore, "Short confluence", display = display.data_window)
+plot(longVotes, "Bullish timeframes", display = display.data_window)
+plot(shortVotes, "Bearish timeframes", display = display.data_window)
+
+var table dashboard = table.new(position.top_right, 2, 12, bgcolor = color.new(color.black, 15), border_width = 1, border_color = color.new(color.gray, 65))
+if barstate.islast and showDashboard
+    table.cell(dashboard, 0, 0, "V2 RECREATION", text_color = color.white, text_size = size.small)
+    table.cell(dashboard, 1, 0, "Confirmed bars", text_color = color.silver, text_size = size.small)
+    array<string> names = array.from("1m", "5m", "15m", "1h", "4h", "1D")
+    for index = 0 to 5
+        int vote = array.get(votes, index)
+        string status = na(vote) ? "Unavailable" : vote == 1 ? "Bullish" : vote == -1 ? "Bearish" : "Neutral"
+        table.cell(dashboard, 0, index + 1, array.get(names, index), text_color = color.silver, text_size = size.small)
+        table.cell(dashboard, 1, index + 1, status, text_color = vote == 1 ? bull : vote == -1 ? bear : color.silver, text_size = size.small)
+    table.cell(dashboard, 0, 7, "Agreement", text_color = color.silver, text_size = size.small)
+    table.cell(dashboard, 1, 7, str.tostring(longVotes) + " up / " + str.tostring(shortVotes) + " down", text_color = color.white, text_size = size.small)
+    table.cell(dashboard, 0, 8, "Score L / S", text_color = color.silver, text_size = size.small)
+    table.cell(dashboard, 1, 8, str.tostring(longScore, "#") + " / " + str.tostring(shortScore, "#"), text_color = color.white, text_size = size.small)
+    table.cell(dashboard, 0, 9, "Relative volume", text_color = color.silver, text_size = size.small)
+    table.cell(dashboard, 1, 9, na(relativeVolume) ? "Unavailable" : str.tostring(relativeVolume, "#.##") + "x", text_color = color.white, text_size = size.small)
+    table.cell(dashboard, 0, 10, "Trade", text_color = color.silver, text_size = size.small)
+    string positionText = strategy.position_size > 0 ? "Long" : strategy.position_size < 0 ? "Short" : buy or sell ? "Pending fill" : "Flat"
+    table.cell(dashboard, 1, 10, positionText, text_color = color.white, text_size = size.small)
+    table.cell(dashboard, 0, 11, "MTF filter", text_color = color.silver, text_size = size.small)
+    table.cell(dashboard, 1, 11, useMtf ? str.tostring(minimumVotes) + "/6 required" : "Off", text_color = color.white, text_size = size.small)

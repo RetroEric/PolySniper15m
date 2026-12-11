@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d1116">
+  <title>PolySniper15m · Polymarket US Terminal</title>
+</head>
+<body>
+  <a class="skip-link" href="#terminal">Skip to trading terminal</a>
+  <header class="topbar">
+    <div class="shell flex items-center justify-between gap-4">
+      <a class="brand" href="/"><span class="logo" aria-hidden="true">◭</span><span>PolySniper15m <small>BTC &amp; ETH 15M · POLYMARKET US</small></span></a>
+      <div class="top-controls flex items-center gap-3">
+        <button id="funded-running" class="pill funded" hidden>FUNDED AUTO ON</button>
+        <span id="feed-status" class="status warn"><i aria-hidden="true"></i><span id="feed-label">Connecting</span></span>
+        <div class="segmented" role="group" aria-label="Account mode"><button data-mode="paper">Paper</button><button data-mode="live" class="on">Funded</button></div>
+        <button id="settings" class="icon-btn" aria-label="Settings" title="Settings">⚙</button>
+        <form id="sign-out" action="/logout" method="post" hidden><button class="secondary" type="submit">Sign out</button></form>
+      </div>
+    </div>
+  </header>
+  <main id="terminal" class="shell pb-6" tabindex="-1">
+    <div class="intro flex flex-wrap justify-between items-end gap-4">
+      <h1>Trading terminal</h1>
+      <div class="intro-right flex items-center gap-4"><span id="clock" class="mono muted"></span><button id="gate" class="danger-btn" disabled><span id="gate-label">Pause entries</span> <kbd aria-hidden="true">K</kbd></button></div>
+    </div>
+
+    <nav id="markets" class="market-grid" aria-label="Markets">
+      <button class="market-card selected" data-market="BTC-15"><span class="asset bitcoin">₿</span><span><b>BTC</b><small>15 MIN</small></span><strong>––:––</strong></button>
+      <button class="market-card" data-market="ETH-15"><span class="asset ether">◆</span><span><b>ETH</b><small>15 MIN</small></span><strong>––:––</strong></button>
+    </nav>
+
+    <nav class="workspace-links" aria-label="Terminal sections">
+      <a href="/status">Status &amp; Account</a><a href="#market-depth">Order book</a><a href="#trade-journal">Trade journal</a>
+    </nav>
+
+    <div class="workspace">
+      <section class="panel chart-panel" aria-labelledby="chart-heading">
+        <div class="panel-head chart-head">
+          <div><h2 id="chart-heading">Bitcoin <span>·</span> 15 minute</h2></div>
+          <div id="round-window" class="mono muted text-right">Waiting for round</div>
+          <button id="chart-toggle" class="secondary" type="button" aria-controls="chart-body" aria-expanded="true">Minimize chart</button>
+        </div>
+        <div class="quote-strip">
+          <div><span>REFERENCE PRICE</span><strong id="ref-price">––</strong></div>
+          <div><span>PRICE TO BEAT</span><strong id="threshold">––</strong></div>
+          <div><span>VS. THRESHOLD</span><strong id="delta">––</strong></div>
+          <div><span>ROUND CLOSES IN</span><strong class="accent" id="countdown">––:––</strong></div>
+        </div>
+        <div id="chart-body">
+          <div class="chart-controls">
+            <div id="chart-modes" class="segmented" role="group" aria-label="Chart type"><button class="on" data-chart="candles">Candles</button><button data-chart="line">Line</button></div>
+            <span id="index-source" class="mono muted ml-auto"></span>
+            <div id="chart-ranges" class="segmented" role="group" aria-label="Chart time range"><button data-range="60">1m</button><button data-range="300">5m</button><button data-range="round" class="on">Round</button></div>
+          </div>
+          <div class="chart-frame">
+            <div id="chart" class="chart" role="group" aria-label="Reference price chart" aria-describedby="reference-note"></div>
+            <p id="chart-empty" class="chart-empty">Waiting for chart data…</p>
+          </div>
+          <div class="chart-foot"><span><i class="dot accent-dot"></i> Price to beat</span><span id="reference-note">Waiting for index data</span><a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts ↗</a></div>
+        </div>
+        <div class="trend-strip">
+          <div><span>30S INDEX REGIME</span><strong id="index-regime">Waiting for index data</strong></div>
+          <div><span>TRADINGVIEW MREA</span><strong id="mrea-trend">Waiting for trend updates</strong><small id="mrea-detail"></small></div>
+          <div><span>TRADEVISOR V2 RECREATION</span><strong id="tradevisor-trend">Waiting for indicator updates</strong><small id="tradevisor-detail"></small></div>
+        </div>
+      </section>
+
+      <aside class="trade-workspace" aria-label="Trading tools">
+        <section class="panel positions-panel">
+          <div class="panel-head compact"><h2>Positions &amp; exits</h2><span id="position-count" class="pill">0 OPEN</span></div>
+          <div id="positions"></div>
+          <details id="volatility-control" hidden>
+            <summary><span id="volatility-heading">Volatility cash-out</span><span class="accent">+</span></summary>
+            <form id="volatility-form">
+              <label class="shortcut-setting"><input id="volatility-enabled" type="checkbox"><span id="volatility-enable-label">Enable paper volatility cash-out</span></label>
+              <p id="volatility-help" class="muted small"></p>
+              <div class="exit-grid">
+                <label>Short window (s)<input id="volatility-short_seconds" type="number" min="3" max="60" required></label>
+                <label>Baseline window (s)<input id="volatility-baseline_seconds" type="number" min="30" max="900" required></label>
+                <label>Spike multiplier<input id="volatility-spike_multiplier" type="number" min="1.01" max="20" step="any" required></label>
+                <label>Adverse move (bp)<input id="volatility-adverse_bps" type="number" min=".01" max="500" step="any" required></label>
+                <label>Confirmations<input id="volatility-confirmation" type="number" min="2" max="5" required></label>
+              </div>
+              <button id="save-volatility" type="submit" class="secondary">Save volatility settings</button>
+            </form>
+          </details>
+          <details id="paper-knn-control" hidden>
+            <summary><span id="paper-knn-heading">KNN take profit</span><span class="accent">+</span></summary>
+            <form id="paper-knn-form">
+              <label class="shortcut-setting"><input id="paper-knn-enabled" type="checkbox"> Enable experimental Paper exit</label>
+              <p class="muted small">Uses comparable settled rounds to estimate whether selling a BTC or ETH paper position beats holding to settlement.</p>
+              <div class="exit-grid">
+                <label>Minimum expected advantage (¢ per contract)<input id="paper-knn-margin" type="number" min="0" max="100" step=".01" required></label>
+              </div>
+              <button id="save-paper-knn" type="submit" class="secondary">Save KNN settings</button>
+            </form>
+          </details>
+          <details id="exit-details" hidden>
+            <summary><span>Exit rules for this position</span><span class="accent">+</span></summary>
+            <p id="auto-cash-out-note" class="muted small" hidden></p>
+            <p class="muted small">Optional exit rules watch the bid while PolySniper15m is running. An exit can fill partially or expire unfilled.</p>
+            <div class="exit-grid">
+              <label><span>Stop loss (¢)</span><input id="stop" type="number" min=".01" max="99.99" step=".01" placeholder="Off"></label>
+              <label><span>Take profit (¢)</span><input id="take" type="number" min=".01" max="99.99" step=".01" placeholder="Off"></label>
+              <label><span>Trailing gap (¢)</span><input id="trail" type="number" min=".01" max="99.99" step=".01" placeholder="Off"></label>
+              <label><span>Exit before close (s)</span><input id="timed" type="number" min="3" max="120" step="1" placeholder="Off"></label>
+            </div>
+            <button id="save-exits" class="secondary">Save position exits</button>
+          </details>
+        </section>
+
+        <section class="panel signals-panel">
+          <div class="panel-head compact"><h2>Strategy signals</h2><span id="strategy-mode" class="pill">PAPER BOTS</span></div>
+          <label class="shortcut-setting"><input id="market-chaos-pause" type="checkbox" checked disabled aria-describedby="market-chaos-help"> Pause during market chaos</label>
+          <p id="market-chaos-help" class="small muted">Pauses automated entries for 45 minutes after a scheduled global stock-exchange open or close, and longer if sharp price swings continue.</p>
+          <p id="market-chaos-status" class="small muted" role="status" hidden></p>
+          <section id="hypervisor-panel" class="edge-card" hidden>
+            <h3>Trade hypervisor</h3>
+            <p id="hypervisor-reading" class="small"></p>
+            <p id="hypervisor-prices" class="small muted"></p>
+            <p id="hypervisor-entry" class="small"></p>
+            <button id="hypervisor-toggle" class="secondary" type="button" hidden></button>
+            <p id="hypervisor-mode" class="small muted"></p>
+            <form id="paper-hypervisor-reference-form" hidden>
+              <label for="paper-hypervisor-reference">Leveraged Account reference balance ($)</label>
+              <div class="late-trend-size">
+                <div class="field"><input id="paper-hypervisor-reference" type="number" min="0.01" max="999999999999.99" step="0.01" placeholder="Default" aria-describedby="paper-hypervisor-reference-help"></div>
+                <button id="save-paper-hypervisor-reference" type="submit" class="secondary">Save</button>
+              </div>
+              <p id="paper-hypervisor-reference-help" class="small muted">Optional sizing balance for backup capital. Clear the field to restore default sizing.</p>
+            </form>
+            <a class="small" href="/api/hypervisor-prices.ndjson" download>Download price history ↗</a>
+          </section>
+          </form>
+          <div id="paper-strategy-control" class="signal-settings"><label for="spread-limit">Maximum spread</label><div class="field"><input id="spread-limit" type="number" min="1" max="5" step="1" value="2" required><i>¢</i></div></div>
+          <form id="paper-late-trend-control" class="signal-settings">
+            <label for="paper-late-trend-percent">Late Trend size</label>
+            <div class="late-trend-size"><div class="field"><input id="paper-late-trend-percent" type="number" min=".01" max="100" step=".01" value="1" required><i>%</i></div><button id="save-late-trend-percent" type="submit" class="secondary" disabled>Save</button></div>
+          </form>
+          <form id="paper-late-trend-start-control" class="signal-settings" hidden>
+            <label for="paper-late-trend-start">Late Trend start (mm:ss elapsed)</label>
+            <label><input id="paper-late-trend-start-auto" type="checkbox"> Auto-adjust start</label>
+            <div class="late-trend-size"><div id="paper-late-trend-manual-start" class="field"><input id="paper-late-trend-start" type="text" pattern="[0-9]{1,2}:[0-5][0-9]" maxlength="5" value="10:00" autocomplete="off" required></div><button id="save-paper-late-trend-start" type="submit" class="secondary" aria-label="Save Late Trend start time" disabled>Save</button></div>
+            <p id="paper-late-trend-start-status" class="small muted" aria-live="polite" hidden></p>
+          </form>
+          <div id="paper-late-trend-sizing-control" class="signal-settings" hidden><label for="paper-late-trend-dynamic-sizing">Late Trend dynamic sizing</label><input id="paper-late-trend-dynamic-sizing" type="checkbox" aria-describedby="paper-late-trend-sizing-help"></div>
+          <p id="paper-late-trend-sizing-help" class="signal-settings" hidden>Paper only. Eligible orders use about half the budget just above the current win-chance threshold, increasing to full size at 95%.</p>
+          <div id="paper-late-trend-test-control" class="signal-settings" hidden><label for="paper-late-trend-test">Late Trend early-entry test</label><input id="paper-late-trend-test" type="checkbox" aria-describedby="paper-late-trend-test-help"></div>
+          <p id="paper-late-trend-test-help" class="signal-settings" hidden>Strong trends can enter from 7:00 remaining. Buys must be below 98¢.</p>
+          <div id="paper-late-trend-rug-control" class="signal-settings" hidden><label for="paper-late-trend-rug-test">Late Trend rug cash-out test</label><input id="paper-late-trend-rug-test" type="checkbox" aria-describedby="paper-late-trend-rug-help"></div>
+          <div id="paper-slow-reversal-control" class="signal-settings" hidden><label for="paper-slow-reversal">Late Trend slow-reversal exit</label><input id="paper-slow-reversal" type="checkbox" aria-describedby="paper-slow-reversal-help"></div>
+          <p id="paper-slow-reversal-help" class="signal-settings" hidden>New Paper positions may close in full after 10 consecutive losing-side reference readings, subject to price and depth.</p>
+          <div id="paper-late-trend-momentum-control" class="signal-settings" hidden><label for="paper-late-trend-momentum">Late Trend momentum test</label><input id="paper-late-trend-momentum" type="checkbox" aria-describedby="paper-late-trend-momentum-help"></div>
+          <p id="paper-late-trend-momentum-help" class="signal-settings" hidden>Require the last 10 seconds of index movement to agree with the entry direction. The BTC forecast also gives the order-book midpoint 75% weight.</p>
+          <div id="paper-late-trend-hedge-control" class="signal-settings" hidden><label for="paper-late-trend-hedge">Late Trend partial hedge</label><input id="paper-late-trend-hedge" type="checkbox" aria-describedby="paper-late-trend-hedge-help"></div>
+          <p id="paper-late-trend-hedge-help" class="signal-settings" hidden>New Paper positions may sell up to half once when the index crosses against the trade, both prices are moving against it, and the bid has fallen at least 10¢ from entry.</p>
+          <p id="paper-late-trend-rug-help" class="signal-settings" hidden>New positions can cash out after a sharp move through the price to beat and a 10¢ bid drop.</p>
+          <section id="late-trend-decision" class="edge-card" aria-labelledby="late-trend-decision-heading" hidden>
+            <div class="edge-title">
+              <h3 id="late-trend-decision-heading">BTC 15m entry check</h3>
+              <span id="late-trend-decision-status" class="pill">WAIT</span>
+            </div>
+            <dl class="edge-values">
+              <div><dt>Side</dt><dd id="edge-side">––</dd></div>
+              <div><dt>Est. win chance</dt><dd id="edge-probability">––</dd></div>
+              <div><dt>Current offer</dt><dd id="edge-price">––</dd></div>
+              <div><dt>Break-even chance</dt><dd id="edge-break-even">––</dd></div>
+              <div><dt>Fillable / requested</dt><dd id="edge-depth">––</dd></div>
+              <div><dt>After-fee edge</dt><dd id="edge-net">––</dd></div>
+            </dl>
+            <p id="late-trend-decision-reason" class="small muted"></p>
+            <label for="paper-late-trend-filter" class="edge-toggle">
+              <input id="paper-late-trend-filter" type="checkbox" aria-describedby="edge-help"> Require at least 1¢ of estimated edge
+            </label>
+            <p id="edge-help" class="small muted">Experimental forecast. Applies to BTC 15m paper Late Trend entries.</p>
+          </section>
+          <div id="funded-strategy-control" class="automation-control" hidden>
+            <p id="automation-status" class="small muted"></p>
+            <button id="automation-setup" class="secondary">Set up funded automation</button>
+            <button id="automation-stop" class="danger-btn" hidden>Stop funded automation</button>
+          </div>
+          <div id="signals" role="group" aria-label="Strategy controls" tabindex="-1"></div>
+        </section>
+      </aside>
+
+      <div class="micro-grid" id="market-depth" tabindex="-1" role="group" aria-label="Order book and trade tape">
+        <section class="panel" aria-labelledby="depth-heading">
+          <div class="panel-head compact"><div><h2 id="depth-heading">Order book</h2></div><span id="spread" class="pill">–– spread</span></div>
+          <div id="depth" class="depth-grid" role="group" aria-label="Order book quotes" tabindex="-1"></div>
+        </section>
+        <section class="panel" aria-labelledby="tape-heading">
+          <div class="panel-head compact"><div><h2 id="tape-heading">Trade tape</h2></div><span id="tape-source" class="pill">Waiting</span></div>
+          <div id="tape" class="tape-scroll" role="region" aria-labelledby="tape-heading" tabindex="0"></div>
+        </section>
+      </div>
+    </div>
+
+    <section id="trade-journal" class="panel journal-panel" aria-labelledby="journal-heading" tabindex="-1">
+      <div class="panel-head compact"><h2 id="journal-heading">Trade journal</h2></div>
+      <div class="journal-top"><div id="journal-tabs" class="tabstrip" role="group" aria-label="Journal view"><button data-tab="blotter" class="on">Blotter</button><button data-tab="orders">Orders</button><button id="late-trend-journal-tab" data-tab="decisions" hidden>Decisions</button><button data-tab="alerts">Alerts</button><button data-tab="activity">Activity</button></div><div class="journal-actions"><button id="edit-paper-equity" type="button" class="secondary" hidden>Edit paper equity</button><a id="export" href="/api/blotter.csv?mode=paper" class="secondary">↓ Export CSV</a><a id="export-decisions" href="/api/late-trend-decisions.ndjson" class="secondary" hidden>↓ Export decision log</a></div></div>
+      <div id="journal" role="group" aria-label="Journal results" tabindex="-1"></div>
+      <form id="mrea-import" class="dialog-body" hidden>
+        <label for="mrea-alert-message">TradingView MREA alert message</label>
+        <textarea id="mrea-alert-message" class="field" rows="3" maxlength="4096" required></textarea>
+        <button class="secondary" type="submit">Import MREA signal</button>
+        <p id="mrea-import-status" class="small muted" role="status"></p>
+        <div id="mrea-observations"></div>
+      </form>
+    </section>
+    <footer class="page-footer"><span>PolySniper15m / LOCAL TERMINAL</span><div id="shortcut-guide">Keyboard shortcuts <kbd>S</kbd> Cash-out <kbd>H</kbd> Sell half <kbd>K</kbd> Pause</div></footer>
+  </main>
+
+  <dialog id="approval" aria-labelledby="approval-title">
+    <div class="dialog-head"><div><p class="section-tag">ORDER REVIEW</p><h2 id="approval-title">Review order</h2></div><button class="icon-btn" data-close="approval" aria-label="Close review">×</button></div>
+    <div id="approval-body"></div>
+    <p id="approval-clock" class="dialog-status"></p>
+    <p id="approval-status" class="dialog-status" role="status"></p>
+    <div class="dialog-actions"><button class="secondary" data-close="approval" autofocus>Back</button><button id="confirm" class="primary">Confirm order <span>↗</span></button></div>
+  </dialog>
+  <dialog id="paper-equity-dialog" aria-labelledby="paper-equity-title">
+    <div class="dialog-head"><h2 id="paper-equity-title">Edit paper equity</h2><button class="icon-btn" type="button" data-close="paper-equity-dialog" aria-label="Close paper equity editor">×</button></div>
+    <form id="paper-equity-form">
+      <div class="dialog-body">
+        <label for="paper-equity-amount">Paper account equity</label>
+        <div class="field"><i>$</i><input id="paper-equity-amount" type="number" min="0" step=".01" required aria-describedby="paper-equity-help" autofocus></div>
+        <p id="paper-equity-help" class="small muted">Paper cash is adjusted to reach this total, including the current value of open paper positions.</p>
+      </div>
+      <p id="paper-equity-status" class="dialog-status" role="status" hidden></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-close="paper-equity-dialog">Cancel</button><button id="save-paper-equity" type="submit" class="primary">Save equity</button></div>
+    </form>
+  </dialog>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <div class="dialog-head"><div><p class="section-tag">TERMINAL SETTINGS</p><h2 id="settings-title">Connections &amp; limits</h2></div><button class="icon-btn" data-close="settings-dialog" aria-label="Close settings">×</button></div>
+    <div class="settings-body">
+      <div id="settings-status"></div>
+      <button id="refresh-funded-balance" type="button" class="secondary" hidden>Refresh funded balance</button>
+      <form id="account-form" autocomplete="off">
+        <label for="key-id">Polymarket US Key ID</label>
+        <div class="field"><input id="key-id" type="text" required maxlength="150" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="Key ID"></div>
+        <label for="secret-key">Secret Key</label>
+        <div class="field"><input id="secret-key" type="password" maxlength="256" autocomplete="off" spellcheck="false" aria-describedby="secret-help"></div>
+        <p id="secret-help" class="small muted">PolySniper15m saves verified keys on this host across sign-out and restart. Leave the secret blank to reconnect with a saved key. Change environment-managed keys on the host.</p>
+        <button id="connect-account" type="submit" class="secondary" disabled>Connect with saved key</button>
+      </form>
+      <div class="limit-list"><span>Maximum per buy <b id="per-buy-cap">$10</b></span><span>Open exposure <b id="open-exposure-cap">$15</b></span></div>
+      <form id="trade-limits-form" hidden>
+        <div class="form-grid">
+          <label for="per-buy-limit"><span>Maximum per buy</span><div class="field"><i>$</i><input id="per-buy-limit" type="number" min=".01" max="15" step=".01" required></div></label>
+          <label for="funded-allocation" id="funded-allocation-field"><span>PolySniper15m funded allocation</span><div class="field"><i>$</i><input id="funded-allocation" type="number" min="0" step=".01" required></div></label>
+        </div>
+        <button id="save-trade-limits" type="submit" class="secondary">Save trading limits</button>
+        <p id="trade-limits-message" class="small muted" role="status"></p>
+      </form>
+      <form id="daily-loss-form">
+        <label id="daily-loss-label" for="daily-loss-limit">Paper daily loss limit</label>
+        <div class="daily-loss-controls">
+          <div class="field"><i>$</i><input id="daily-loss-limit" type="number" min=".01" step=".01" required aria-describedby="daily-loss-help"></div>
+          <button id="save-daily-loss" type="submit" class="secondary" disabled>Save limit</button>
+        </div>
+        <p id="daily-loss-help" class="small muted">New buys pause when realized P&amp;L and open losses reach the limit. The trading day resets at midnight ET.</p>
+        <p id="daily-loss-message" role="status"></p>
+      </form>
+      <p class="small muted">Display controls apply to the selected Paper or Funded mode. Clearing pending positions hides expired positions only. Their records and risk checks remain active.</p>
+      <button id="clear-pending-positions" type="button" class="secondary">Clear pending positions</button>
+      <button id="reset-win-rate" type="button" class="secondary">Reset win rate</button>
+      <p id="clear-display-message" class="small muted" role="status"></p>
+      <p class="small muted">TradingView sends reviewable alerts through the optional HTTPS relay. <span id="relay-status"></span></p>
+      <label class="shortcut-setting"><input id="keyboard-shortcuts" type="checkbox" checked> Enable single-key trading shortcuts</label>
+      <button id="restart-worker" type="button" class="secondary" hidden>Restart worker</button>
+      <p id="settings-message" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="restart-worker-dialog" aria-labelledby="restart-worker-title" aria-describedby="restart-worker-help">
+    <div class="dialog-head"><h2 id="restart-worker-title">Restart worker</h2></div>
+    <div class="dialog-body">
+      <p id="restart-worker-help">Restarting signs you out and stops Paper bots and funded automation. Position monitoring pauses until the worker comes back.</p>
+      <p id="restart-worker-status" class="small muted" role="status"></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="cancel-worker-restart" type="button" class="secondary" data-close="restart-worker-dialog" autofocus>Cancel</button>
+      <button id="confirm-worker-restart" type="button" class="primary">Restart worker</button>
+    </div>
+  </dialog>
+  <dialog id="automation-dialog" aria-labelledby="automation-title">
+    <div class="dialog-head"><div><p class="section-tag">FUNDED STRATEGIES</p><h2 id="automation-title">Unattended entries</h2></div><button class="icon-btn" data-close="automation-dialog" aria-label="Close funded automation">×</button></div>
+    <form id="automation-form">
+      <div class="dialog-body automation-form">
+        <fieldset><legend>Markets</legend><div class="automation-options">
+          <label><input id="automation-btc-15" type="checkbox" name="market" value="BTC-15"> BTC 15m</label>
+          <label><input id="automation-eth-15" type="checkbox" name="market" value="ETH-15"> ETH 15m</label>
+        </div></fieldset>
+        <fieldset><legend>Strategies</legend><div class="automation-options">
+          <label><input id="automation-scalp" type="checkbox" name="strategy" value="scalp"> Scalping</label>
+          <label><input id="automation-range-scalp" type="checkbox" name="strategy" value="range_scalp"> Range Scalping</label>
+          <label><input id="automation-late-trend" type="checkbox" name="strategy" value="late_trend"> Late Trend</label>
+        </div></fieldset>
+        <div class="automation-limits">
+          <label><span>Max per buy</span><div class="field"><i>$</i><input id="automation-budget" type="number" min=".01" max="10" step=".01" value="10" required></div></label>
+          <label><span>Order attempts</span><div class="field"><input id="automation-max-orders" type="number" min="1" max="500" step="1" value="6" required></div></label>
+          <label><span>Session minutes</span><div class="field"><input id="automation-minutes" type="number" min="1" max="1440" step="1" value="60" required></div></label>
+          <label><span>Maximum spread</span><div class="field"><input id="automation-max-spread" type="number" min="1" max="5" step="1" value="2" required><i>¢</i></div></label>
+        </div>
+        <label id="automation-hypervisor-control" class="automation-consent" hidden><input id="automation-hypervisor" type="checkbox"> Apply the hypervisor entry cap to this funded session</label>
+        <div id="automation-hypervisor-reference-control" hidden>
+          <label for="automation-hypervisor-reference">Leveraged Account reference balance ($)</label>
+          <div class="field"><input id="automation-hypervisor-reference" type="number" min="0.01" max="999999999999.99" step="0.01" placeholder="Default" aria-describedby="automation-hypervisor-reference-help" disabled></div>
+          <p id="automation-hypervisor-reference-help" class="small muted">Optional sizing balance for backup capital. Orders still use verified exchange buying power and the session and risk limits.</p>
+        </div>
+        <div id="automation-late-trend-size" hidden>
+          <label for="automation-late-trend-percent" class="small muted">Late Trend size (% of buying power)</label>
+          <div class="field"><input id="automation-late-trend-percent" type="number" min=".01" max="100" step=".01" value="1" required disabled><i>%</i></div>
+          <div id="automation-late-trend-start-control" hidden>
+            <label for="automation-late-trend-start" class="small muted">Late Trend start (mm:ss elapsed)</label>
+            <label id="automation-late-trend-start-auto-control" class="automation-consent"><input id="automation-late-trend-start-auto" type="checkbox" disabled> Auto-adjust start</label>
+            <div id="automation-late-trend-manual-start" class="field"><input id="automation-late-trend-start" type="text" pattern="[0-9]{1,2}:[0-5][0-9]" maxlength="5" value="10:00" autocomplete="off" required disabled></div>
+          </div>
+          <p id="automation-late-trend-help" class="small muted"></p>
+          <label id="automation-late-trend-test-control" class="automation-consent" hidden><input id="automation-late-trend-test" type="checkbox" disabled> Test entry from 7:00 remaining on strong trends</label>
+          <label id="automation-late-trend-slow-control" class="automation-consent" hidden><input id="automation-late-trend-slow" type="checkbox" disabled> Slow-reversal exit on new funded Late Trend positions</label>
+          <label id="automation-late-trend-sizing-control" class="automation-consent" hidden><input id="automation-late-trend-sizing" type="checkbox" disabled> Use confidence-based Late Trend sizing</label>
+          <label id="automation-late-trend-edge-control" class="automation-consent" hidden><input id="automation-late-trend-edge" type="checkbox" disabled> Require at least 1¢ of estimated after-fee edge on BTC 15m (experimental)</label>
+          <label id="automation-late-trend-rug-control" class="automation-consent" hidden><input id="automation-late-trend-rug-test" type="checkbox" checked disabled> Automatic rug cash-out on new Late Trend positions</label>
+        </div>
+        <p class="small muted">Maker-only buys at 25–45¢ for Range Scalping and 85–97¢ for Scalping. The <span id="automation-exposure-cap"></span> exposure cap and <span id="automation-daily-loss"></span> daily loss limit apply. Change the per-buy ceiling in Settings.</p>
+        <label class="automation-consent"><input id="automation-consent" type="checkbox" required> I authorize real-money entries without reviewing each order during this session.</label>
+        <p id="automation-error" class="small down-text" role="status"></p>
+      </div>
+      <div class="dialog-actions"><button type="button" class="secondary" data-close="automation-dialog">Back</button><button id="arm-automation" type="submit" class="primary">Start funded automation</button></div>
+    </form>
+  </dialog>
+  <dialog id="limit-exit" aria-labelledby="limit-exit-title">
+    <div class="dialog-head"><div><p class="section-tag">POSITION EXIT</p><h2 id="limit-exit-title">Resting sell limit</h2></div><button class="icon-btn" data-close="limit-exit" aria-label="Close sell limit">×</button></div>
+    <form id="limit-exit-form">
+      <div class="dialog-body">
+        <div class="form-grid">
+          <label><span>MINIMUM SELL PRICE</span><div class="field"><input id="exit-limit-price" type="number" min=".01" max="99.99" step=".01" required><i>¢</i></div></label>
+          <label><span>POSITION SIZE</span><select id="exit-fraction" class="field"><option value="1">Full position</option><option value="0.5">Half position</option></select></label>
+        </div>
+        <p class="small muted">The order expires before the round closes. Enabled stop rules can cancel a working sell limit before submitting their exit.</p>
+      </div>
+      <div class="dialog-actions"><button type="button" class="secondary" data-close="limit-exit">Back</button><button class="primary" type="submit">Review sell limit <span>↗</span></button></div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" aria-hidden="true" hidden></div>
+  <div id="toast-announcement" class="sr-only" role="status"></div>
+  <script type="module" src="/main.ts"></script>
+</body>
+</html>

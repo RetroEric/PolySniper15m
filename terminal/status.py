@@ -1,0 +1,236 @@
+"""Read-only projections and dashboard history for the funded account."""
+
+import asyncio
+from collections import defaultdict
+from decimal import Decimal
+
+from .engine import FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, reserve
+from .venue import VenueError, num
+
+SAMPLE_SECONDS = 300
+RANGES = (1, 4, 12, 24, 72, 168)
+ZERO = Decimal(0)
+
+
+class StatusHistory:
+    def __init__(self, conn):
+        self.conn = conn
+        self.failed = False
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS status_balances (
+                    account TEXT NOT NULL, bucket INTEGER NOT NULL, time REAL NOT NULL,
+                    balance TEXT, buying_power TEXT NOT NULL, worker_ok INTEGER,
+                    PRIMARY KEY (account, bucket)
+                )
+            """)
+
+    def save(self, account, now, balance, heartbeat):
+        with self.conn:
+            self.conn.execute("""
+                INSERT INTO status_balances VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+            """, (account, int(now // SAMPLE_SECONDS), now,
+                  str(balance.current_balance) if balance.current_balance is not None else None,
+                  str(balance.buying_power), None if heartbeat is None else int(now - heartbeat <= 15)))
+            self.conn.execute("DELETE FROM status_balances WHERE bucket < ?", (int(now // SAMPLE_SECONDS) - 30 * 288,))
+
+    def latest(self, account):
+        row = self.conn.execute("""
+            SELECT time, balance, buying_power FROM status_balances
+            WHERE account = ? ORDER BY bucket DESC LIMIT 1
+        """, (account,)).fetchone()
+        return dict(zip(("time", "balance", "buying_power"), row)) if row else None
+
+    def points(self, account, start, end):
+        rows = self.conn.execute("""
+            SELECT bucket, time, balance, worker_ok FROM status_balances
+            WHERE account = ? AND bucket BETWEEN ? AND ? AND time BETWEEN ? AND ? ORDER BY bucket
+        """, (account, int(start // SAMPLE_SECONDS), int(end // SAMPLE_SECONDS), start, end))
+        return [dict(zip(("bucket", "time", "value", "worker_ok"), row)) for row in rows]
+
+    async def sample(self, engine, reader):
+        signer = engine.venue.signer
+        if signer is None:
+            return
+        try:
+            balance = await reader.balance(signer=signer)
+            self.save(signer.fingerprint, engine.clock(), balance, engine.maintenance_seen)
+            self.failed = False
+        except (VenueError, ValueError, KeyError, ArithmeticError, TypeError):
+            self.failed = True
+
+    async def run(self, engine, reader):
+        while True:
+            # Account connection can occur after startup, including from the settings page.
+            if engine.venue.signer is None:
+                await asyncio.sleep(5)
+                continue
+            await self.sample(engine, reader)
+            await asyncio.sleep(SAMPLE_SECONDS - engine.clock() % SAMPLE_SECONDS)
+
+
+def history(engine, store, hours):
+    now = engine.clock()
+    start = now - hours * 3600
+    journal = engine.state("live")
+    account = journal.get("account")
+    coverage = journal["started"] if account else None
+    rows = sorted((row for row in journal["blotter"] if row["time"] <= now), key=lambda row: row["time"])
+    if rows:
+        coverage = min(coverage or rows[0]["time"], rows[0]["time"])
+    profit_start = max(start, coverage) if coverage is not None else None
+    profit = [{"time": profit_start, "value": ZERO}] if profit_start is not None and profit_start <= now else []
+    total = ZERO
+    for row in rows:
+        if profit_start is not None and row["time"] >= profit_start:
+            total += num(row["pnl"])
+            profit.append({"time": row["time"], "value": total})
+    if profit:
+        profit.append({"time": now, "value": total})
+
+    week_start = max(now - 168 * 3600, coverage) if coverage is not None else None
+    week = [num(row["pnl"]) for row in rows if week_start is not None and row["time"] >= week_start]
+    cumulative = peak = drawdown = ZERO
+    for value in week:
+        cumulative += value
+        peak = max(peak, cumulative)
+        drawdown = max(drawdown, peak - cumulative)
+    rating = "Insufficient data"
+    if week:
+        rating = "Profitable" if cumulative > 0 else "Losing" if cumulative < 0 else "Flat"
+    day_start = now - 86400
+    return {
+        "start": start, "end": now,
+        "balances": store.points(account, start, now),
+        "profit": profit, "profit_start": profit_start,
+        "day": sum((num(row["pnl"]) for row in rows if row["time"] >= day_start), ZERO)
+        if coverage is not None and coverage <= day_start else None,
+        "performance": {"start": week_start, "end": now, "rating": rating, "count": len(week),
+                        "pnl": cumulative if week else None, "drawdown": drawdown if week else None},
+    }
+
+
+def round_activity(engine, session, journal, orders, now):
+    positions = journal["positions"]
+    blotter = defaultdict(list)
+    for row in journal["blotter"]:
+        blotter[row["slug"]].append(row)
+    pending = defaultdict(list)
+    for order in orders:
+        pending[order["slug"]].append(order)
+    skips = {}
+    for event in journal["events"]:
+        if event.get("decision") == "skipped":
+            skips[event["slug"]] = event
+
+    keys = set(session.markets if session else FUNDED_MARKET_KEYS)
+    rounds = {engine.active[key]: key for key in FUNDED_MARKET_KEYS if key in keys and key in engine.active}
+    rounds.update((order["slug"], order["key"]) for order in orders)
+    rounds.update((slug, position["key"]) for slug, position in positions.items())
+    for slug, event in skips.items():
+        if (session and event.get("session") == session.id
+                and event["key"] in keys and event["end"] <= now < event["end"] + 300
+                and slug not in blotter):
+            rounds.setdefault(slug, event["key"])
+
+    activity = []
+    for slug, key in sorted(rounds.items(), key=lambda item: item[1]):
+        current = engine.active.get(key) == slug
+        market = engine.markets.get(slug, {})
+        position = positions.get(slug)
+        skip = skips.get(slug)
+        end = market.get("end") or (position or {}).get("end") or (skip or {}).get("end")
+        details = None
+        order = next((row for row in pending[slug] if unresolved(row)), None)
+        if order:
+            end = end or order.get("end")
+            cutoff_start = end if end is not None else order.get("created")
+            if cutoff_start is not None and now >= cutoff_start + 600:
+                continue
+            label, details = "Awaiting reconciliation", order["state"]
+        elif pending[slug]:
+            label, details = "Order pending", pending[slug][0]["state"]
+        elif position:
+            settlement = engine.position_settlement("live", position, now=now, has_active_order=False)
+            label = settlement["status"] if settlement else "Position open"
+            if label == "Awaiting account reconciliation" and now >= position["end"] + 600:
+                continue
+            details = f"{position['side']} · {position['qty']} contracts"
+            if settlement:
+                details += f" · {settlement['detail']}"
+        elif blotter[slug]:
+            label, details = "Position closed", blotter[slug][-1]["reason"]
+        elif (session and skip and skip.get("session") == session.id and end is not None
+              and (now >= end or session.strategies == {LATE_TREND} and now >= end - LATE_TREND_CLOSE_BUFFER)):
+            label, details = "Entry missed", skip["message"]
+        elif not current or end is not None and end <= now:
+            label = "Round ended"
+        elif session and key in session.markets and engine.live_armed and not journal["halt"]:
+            label = "Waiting for entry"
+            signal = max((s for s in engine.funded_signals.values() if s["slug"] == slug),
+                         default=None, key=lambda s: s["time"])
+            details = signal["status"] if signal else None
+        else:
+            label = "Monitoring"
+        activity.append({"key": key, "slug": slug, "start": market.get("start"), "end": end,
+                         "current": current and (end is None or now < end), "status": label,
+                         "has_position": position is not None, "detail": details})
+    for key in sorted(keys - {row["key"] for row in activity if row["current"]}):
+        if key not in engine.active or not any(row["key"] == key for row in activity):
+            activity.append({"key": key, "slug": None, "start": None, "end": None, "current": False,
+                             "status": "Waiting for market", "has_position": False, "detail": None})
+    return sorted(activity, key=lambda row: (row["key"], not row["current"]))
+
+
+def unresolved(order):
+    return order["state"] in {"uncertain", "submitting"} or bool(order.get("lookup_missing"))
+
+
+def activity_log(journal, orders):
+    result = []
+    for event in journal["events"]:
+        message = event["message"]
+        key = event.get("key") or next((key for key in FUNDED_MARKET_KEYS if message.startswith(key + " ")), None)
+        lowered = message.lower()
+        severity = "Warning" if any(word in lowered for word in ("waiting", "skipped", "unavailable", "stopped")) else "Info"
+        if any(word in lowered for word in ("failed", "error", "uncertain", "http 404", "rejected")):
+            severity = "Error"
+        result.append({"time": event["time"], "key": key, "severity": severity, "message": message,
+                       "slug": event.get("slug")})
+    for row in journal["blotter"][-100:]:
+        result.append({"time": row["time"], "key": row["key"], "severity": "Info",
+                       "message": f"{row['side']} · {row['reason']}", "slug": row["slug"],
+                       "detail": f"{row['qty']} contracts · Net P&L ${num(row['pnl']):.2f} · Fees ${num(row['fees']):.2f}"})
+    for row in orders:
+        result.append({"time": row["created"], "key": row["key"], "severity": "Warning" if unresolved(row) else "Info",
+                       "message": f"{row['action'].title()} · {row['state']}", "slug": row["slug"],
+                       "detail": f"{row['side']} · {row['filled']}/{row['qty']} filled"})
+    return sorted(result, key=lambda event: event["time"], reverse=True)[:250]
+
+
+def live(engine, store, restarting):
+    now = engine.clock()
+    seen = engine.maintenance_seen
+    journal = engine.state("live")
+    session = engine.automation
+    active = session if session and session.expires > now else None
+    orders = engine.active_orders("live")
+    basis = sum((num(p["basis"]) for p in journal["positions"].values()), ZERO)
+    reserved = sum((reserve(num(row["qty"]) - num(row["filled"]), num(row["limit"]))
+                    for row in orders if row["action"] == "buy"), ZERO)
+    account = store.latest(journal.get("account"))
+    if engine.account is not None and (account is None or engine.account_seen > account["time"]):
+        # The regular worker can obtain a newer balance while reconciling or placing orders.
+        account = {"time": engine.account_seen, "balance": engine.account_balance, "buying_power": engine.account}
+    return {
+        "now": now, "demo": engine.demo, "heartbeat": seen,
+        "worker": "Restarting" if restarting else "Starting" if seen is None else "Online" if now - seen <= 15 else "Stale",
+        "gate": "Halted" if journal["halt"] else "Armed" if engine.live_armed else "Disarmed",
+        "session": {"started": active.started, "expires": active.expires} if active else None,
+        "session_reason": "Session expired" if session and active is None else engine.automation_reason,
+        "positions": len(journal["positions"]), "unresolved": sum(unresolved(row) for row in orders),
+        "basis": basis, "reserved": reserved, "account": account,
+        "account_connected": engine.venue.signer is not None, "balance_failed": store.failed,
+        "rounds": round_activity(engine, active, journal, orders, now),
+        "logs": activity_log(journal, orders),
+    }
