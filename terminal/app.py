@@ -90,7 +90,7 @@ from .venue import (
 ROOT = Path(__file__).resolve().parents[1]
 Mode = Literal["paper", "live"]
 Key = Literal["BTC-15", "ETH-15"]
-StrategyName = Literal["scalp", "range_scalp", "late_trend"]
+StrategyName = Literal["scalp", "range_scalp", "late_trend", "snipe"]
 BalancePercent = Annotated[Decimal, Field(ge=Decimal(".01"), le=Decimal(100), decimal_places=2)]
 LateTrendStartTime = Annotated[int, Field(strict=True, ge=0, le=MAX_LATE_TREND_START)]
 Probability = Annotated[Decimal, Field(gt=0, lt=1, max_digits=6, decimal_places=4)]
@@ -952,7 +952,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with mutate(engine):
             if body.spread is not None:
                 engine.set_paper_strategy_spread(body.spread)
-            engine.running[body.name] = body.enabled
+            engine.set_paper_strategy(body.name, body.enabled)
             engine.event("paper", f"{body.name.replace('_', ' ').title()} {'enabled' if body.enabled else 'paused'} in paper")
             engine.ledger.save("paper")
         return {"ok": True}

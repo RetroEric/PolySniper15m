@@ -1309,6 +1309,164 @@ async def connect_and_arm_manual(engine):
     await engine.halt("live", False)
 
 
+def snipe_book(engine, side="UP", *, bid=".64", ask=".66", **kwargs):
+    if side == "DOWN":
+        bid, ask = 1 - D(ask), 1 - D(bid)
+    return book(engine, bid=bid, ask=ask, **kwargs)
+
+
+@pytest.mark.parametrize("asset,side", [("BTC", "UP"), ("ETH", "DOWN")])
+def test_paper_snipe_waits_from_enable_and_sells_remaining_at_target_or_better(rig, asset, side):
+    engine, sdk, now = rig
+    slug = f"{asset.lower()}-15-test"
+    key = f"{asset}-15"
+    if asset == "ETH":
+        engine.markets[slug] = {**engine.markets["btc-15-test"], "slug": slug, "asset": asset}
+        engine.active[key] = slug
+    state = engine.state("paper")
+
+    async def workflow():
+        for _ in range(12):
+            now[0] += 1
+            snipe_book(engine, side, slug=slug)
+            await engine.maintain()
+        assert state["orders"] == {}
+
+        engine.set_paper_strategy("snipe", True)
+        for _ in range(9):
+            now[0] += 1
+            snipe_book(engine, side, slug=slug)
+            await engine.maintain()
+        assert state["orders"] == {}
+
+        now[0] += 1
+        snipe_book(engine, side, slug=slug)
+        await engine.maintain()
+        [entry] = state["orders"].values()
+        assert (entry["source"], entry["kind"], entry["side"], entry["state"]) == ("snipe", "immediate", side, "filled")
+        assert D(entry["limit"]) == D(".66") and D(entry["exits"]["take"]) == D(".75")
+        engine.set_paper_strategy("snipe", False)
+
+        now[0] += 1
+        snipe_book(engine, side, bid=".74", ask=".76", slug=slug)
+        await engine.maintain()
+        assert len(state["orders"]) == 1
+
+        now[0] += 1
+        snipe_book(engine, side, bid=".75", ask=".77", slug=slug, size="1")
+        await engine.maintain()
+        sale = list(state["orders"].values())[-1]
+        assert D(sale["limit"]) == D(".75") and D(sale["filled"]) == 1
+        assert D(state["positions"][slug]["qty"]) == D(entry["filled"]) - 1
+
+        now[0] += 5
+        snipe_book(engine, side, bid=".87", ask=".89", slug=slug)
+        await engine.maintain()
+        assert D(state["blotter"][-1]["exit"]) == D(".87")
+        assert not state["positions"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("interruption", ["dip", "side change", "cached book"])
+def test_snipe_restarts_ten_second_hold_after_interrupted_quotes(rig, interruption):
+    engine, _, now = rig
+    state = engine.state("paper")
+    engine.set_paper_strategy("snipe", True)
+
+    async def workflow():
+        for _ in range(8):
+            snipe_book(engine)
+            await engine.maintain()
+            now[0] += 1
+        if interruption == "cached book":
+            stamp = now[0] - 1
+            for _ in range(10):
+                snipe_book(engine, stamp=stamp, observed=now[0])
+                await engine.maintain()
+                now[0] += 1
+        else:
+            if interruption == "dip":
+                snipe_book(engine, bid=".63", ask=".65")
+            else:
+                snipe_book(engine, "DOWN")
+            now[0] += 1
+        for _ in range(10):
+            snipe_book(engine)
+            await engine.maintain()
+            now[0] += 1
+        assert not state["orders"]
+
+        snipe_book(engine)
+        await engine.maintain()
+        assert len(state["orders"]) == 1
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("change", [None, "chance", "offer"])
+def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
+    engine, sdk, now = rig
+    state = engine.state("live")
+
+    async def preview(order, *, manual):
+        assert not manual
+        sdk.previews.append(order["id"])
+        now[0] += 1
+        if change == "chance":
+            snipe_book(engine, bid=".63", ask=".65")
+        elif change == "offer":
+            snipe_book(engine, bid=".65", ask=".67")
+        return "0.01"
+
+    async def place(order):
+        sdk.sent.append(order["id"])
+        quantity = D(order["qty"])
+        sdk.remote_net += quantity if order["action"] == "buy" else -quantity
+        return OrderPlacement(f"snipe-{len(sdk.sent)}", ("filled", quantity, D(order["limit"]), D(".01")))
+
+    async def workflow():
+        sdk.preview = preview
+        sdk.place = place
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"snipe"})
+        for _ in range(11):
+            now[0] += 1
+            snipe_book(engine)
+            await engine.maintain()
+        assert not engine.state("paper")["orders"]
+        assert len(sdk.previews) == 1, engine.funded_signals["BTC-15", "snipe"]["status"]
+        if change:
+            assert not state["orders"] and not sdk.sent
+            return
+        [entry] = state["orders"].values()
+        assert entry["state"] == "filled" and entry["kind"] == "immediate"
+        assert entry["automation_id"] == engine.automation.id
+
+        await engine.halt("live", True)
+        get_net = sdk.net
+
+        async def falling_bid(slug):
+            now[0] += 1
+            snipe_book(engine, bid=".74", ask=".76")
+            return await get_net(slug)
+
+        sdk.net = falling_bid
+        snipe_book(engine, bid=".78", ask=".80")
+        await engine.maintain()
+        assert sdk.sent == [entry["id"]]
+
+        sdk.net = get_net
+        now[0] += 5
+        snipe_book(engine, bid=".78", ask=".80")
+        await engine.maintain()
+        [_, sale] = state["orders"].values()
+        assert sale["state"] == "filled" and sale["source"] == "Snipe take profit"
+        assert D(sale["limit"]) == D(".75") and not state["positions"]
+
+    asyncio.run(workflow())
+
+
 def test_order_lookup_404_blocks_its_round_but_allows_other_markets(rig):
     engine, sdk, _ = rig
     eth = "eth-15-test"
@@ -1668,7 +1826,7 @@ def test_funded_automation_http_boundary_and_independent_paper_state(rig, tmp_pa
         async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
             token = (await client.get("/api/session")).json()["token"]
             headers = {"Origin": base, "X-Roundline-Token": token}
-            payload = {"markets": ["BTC-15"], "strategies": ["scalp"], "budget": "10",
+            payload = {"markets": ["BTC-15"], "strategies": ["scalp", "snipe"], "budget": "10",
                        "max_orders": 2, "duration_minutes": 60}
             path = "/api/funded-automation/arm"
             assert (await client.post(path, json=payload)).status_code == 403
@@ -1685,6 +1843,9 @@ def test_funded_automation_http_boundary_and_independent_paper_state(rig, tmp_pa
             assert not sdk.sent
             live = (await client.get("/api/state?mode=live")).json()
             assert live["funded_automation"]["markets"] == ["BTC-15"]
+            assert live["funded_automation"]["strategies"] == ["scalp", "snipe"]
+            paper_snipe = await client.post("/api/strategy", headers=headers, json={"name": "snipe", "enabled": True})
+            assert paper_snipe.status_code == 200 and engine.running["snipe"]
             funded_signal(engine)
             await engine.maintain()
             assert len(sdk.sent) == 1

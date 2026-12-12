@@ -9,7 +9,7 @@ import {
 type Mode = 'paper' | 'live';
 type Side = 'UP' | 'DOWN';
 type Kind = 'immediate' | 'limit';
-const strategyLabels = { scalp: 'Scalping', range_scalp: 'Range Scalping', late_trend: 'Late Trend' } as const;
+const strategyLabels = { scalp: 'Scalping', range_scalp: 'Range Scalping', late_trend: 'Late Trend', snipe: 'Snipe' } as const;
 type Strategy = keyof typeof strategyLabels;
 type Cash = string | number | null;
 type Exits = { stop?: Cash; take?: Cash; trail?: Cash; timed?: number };
@@ -737,7 +737,9 @@ function renderSignals() {
     state?.signals?.map(({ time: _stamp, ...signal }) => signal)]);
   if (fingerprint !== signalFingerprint) {
     signalFingerprint = fingerprint;
-    replaceLiveControls('signals', (Object.keys(strategyLabels) as Strategy[]).map(name => {
+    const strategies = (Object.keys(strategyLabels) as Strategy[])
+      .filter(name => name !== 'snipe' || state?.strategies.snipe != null);
+    replaceLiveControls('signals', strategies.map(name => {
       const running = mode === 'paper' ? state?.strategies[name] ?? false
         : automation?.active && automation.strategies.includes(name) || false;
       const signal = state?.signals.find(value => value.name === name);
@@ -757,10 +759,12 @@ function renderSignals() {
           ? `9:00 to 3:00 left · ${percent(lateTrendMinimum)}+ estimated win chance · Up to ${cents(lateTrendCeiling ?? null)}`
           : legacyLateTrend ? `${earlyTest ? 'Test opens at 7:00' : 'Opens at 5:00'} · Closes at 3:00 left · Below 98¢`
             : `9:00 to 3:00 left · 99% estimate · ${dip}`;
-      const timing = name === 'late_trend' ? `<small>${window}</small>` : '';
+      const timing = name === 'late_trend' ? `<small>${window}</small>`
+        : name === 'snipe' ? '<small>65% for 10s to enter · Take profit from 75¢</small>' : '';
       const sizing = signal?.late_trend_sizing;
       const signalText = signal
-        ? [signal.side, signal.confidence == null ? '' : `${percent(signal.confidence)} estimated win chance`, signal.status,
+        ? [signal.side, signal.confidence == null ? ''
+          : `${percent(signal.confidence)} ${name === 'snipe' ? 'market-implied chance' : 'estimated win chance'}`, signal.status,
           name === 'late_trend' && threshold != null && signal.status.startsWith('Skipped') ? `Current threshold ${percent(threshold)}` : '',
           sizing ? `${money(sizing.budget)} of ${money(sizing.base_budget)} budget` : '',
           signal.maker_bid == null ? '' : `Maker quote ${cents(signal.maker_bid)}`].filter(Boolean).join(' · ')
@@ -1128,6 +1132,9 @@ $('gate').addEventListener('click', () => {
 });
 $('funded-running').addEventListener('click', () => changeMode('live'));
 function renderFundedStrategyOptions() {
+  const canSnipe = state?.strategies.snipe != null;
+  input('automation-snipe').disabled = !canSnipe;
+  $('automation-snipe-control').hidden = !canSnipe;
   const enabled = input('automation-late-trend').checked;
   const canFilterEdge = enabled && input('automation-btc-15').checked;
   $('automation-late-trend-edge-control').hidden = !canFilterEdge;

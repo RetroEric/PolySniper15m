@@ -1,6 +1,6 @@
 # PolySniper15m
 
-PolySniper15m is a Unix-compatible browser-based trading terminal (macOS, Ubuntu, and Arch Linux) for the Polymarket US BTC and ETH 15-minute Up/Down rounds. It includes a $100 paper account, Scalping, Range Scalping, Late Trend, funded automation, and a TradingView alert inbox.
+PolySniper15m is a Unix-compatible browser-based trading terminal (macOS, Ubuntu, and Arch Linux) for the Polymarket US BTC and ETH 15-minute Up/Down rounds. It includes a $100 paper account, Scalping, Range Scalping, Late Trend, Snipe, funded automation, and a TradingView alert inbox.
 
 PolySniper15m was formerly called Roundline. Existing installations use the same data directories, login, saved settings, environment variables, and relay configuration.
 
@@ -185,6 +185,14 @@ The paper bot switches start paused. Scalping and Range Scalping use up to $3 pe
 Set **Maximum spread** in **Paper → Strategy signals** to allow a bid–ask spread of 1¢ to 5¢ per contract. The default is 2¢. Changes save independently of the strategy switches and persist across restarts.
 
 Paper Scalping requires the estimated net gain at the target to cover a loss at one tick below the hard stop, including estimated sell fees on both outcomes. Losses can exceed that estimate. A working Scalping bid is canceled if five-second index momentum turns against the trade. The simulator waits for a fresh five-second reading before filling the bid.
+
+### Snipe
+
+Enable **Snipe** in **Paper → Strategy signals**, or select it in **Funded → Set up funded automation** when starting a funded session. Snipe starts paused and supports BTC and ETH 15-minute rounds.
+
+- The same side's market-implied chance, measured at its bid–ask midpoint, must stay at **65% or higher for 10 seconds**. A lower reading, a side change, or a gap of more than three seconds between book updates restarts the count. The timer starts when the strategy is enabled.
+- Snipe buys with an immediate-or-cancel order capped at the current offer, below the take-profit price. The Paper order uses up to $3 and the Funded order uses the session budget. The configured spread and risk limits apply.
+- Snipe starts taking profit when the held side has an executable bid of **75¢ or higher**, rounded up to the market tick. The sell can fill in the **75–85¢** range or higher if the bid jumps past it. After a partial fill, the remaining position stays eligible on qualifying bids. The usual settlement rules apply if the position remains open at expiry.
 
 ### Late Trend
 
