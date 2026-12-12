@@ -1,6 +1,7 @@
 import './styles.css';
 import { readCheckbox, rememberCheckbox, saveCheckbox } from './checkbox-cookies';
 import { parseMreaObservation, type MreaObservation } from './mrea-observations';
+import { setupUpdates } from './updates';
 import {
   AreaSeries, CandlestickSeries, ColorType, CrosshairMode, LineStyle, createChart,
   type IPriceLine, type UTCTimestamp,
@@ -9,7 +10,7 @@ import {
 type Mode = 'paper' | 'live';
 type Side = 'UP' | 'DOWN';
 type Kind = 'immediate' | 'limit';
-const strategyLabels = { scalp: 'Scalping', range_scalp: 'Range Scalping', late_trend: 'Late Trend', snipe: 'Snipe' } as const;
+const strategyLabels = { snipe: 'Snipe', scalp: 'Scalping (experimental)', range_scalp: 'Range Scalping (experimental)', late_trend: 'Late Trend (experimental)' } as const;
 type Strategy = keyof typeof strategyLabels;
 type Cash = string | number | null;
 type Exits = { stop?: Cash; take?: Cash; trail?: Cash; timed?: number };
@@ -41,7 +42,7 @@ type LateTrendCheckpoint = LateTrendDecision & {
 };
 type FundedAutomation = { active: false; reason: string } | {
   active: true; reason: string; markets: string[]; strategies: Strategy[];
-  budget: Cash; max_orders: number; attempts: number; expires: number;
+  budget: Cash; max_orders: number | null; attempts: number; expires: number | null;
   max_spread?: Cash; late_trend_edge_filter?: boolean;
   late_trend_percent: Cash;
   late_trend_early_test?: boolean;
@@ -712,7 +713,7 @@ function renderSignals() {
   text('automation-daily-loss', money(state?.stats.daily_loss_limit ?? null));
   $('automation-stop').hidden = !automation?.active;
   const automationText = automation?.active
-    ? `${automation.attempts}/${automation.max_orders} attempts · ${money(automation.budget)} max per buy · ends ${shortTime.format(automation.expires * 1000)} ET`
+    ? `${automation.attempts}/${automation.max_orders ?? 'Unlimited'} attempts · ${money(automation.budget)} max per buy · ${automation.expires === null ? 'Unlimited time' : `ends ${shortTime.format(automation.expires * 1000)} ET`}`
       + (automation.max_spread == null ? '' : ` · ${cents(automation.max_spread)} max spread`)
       + (automation.late_trend_edge_filter ? ' · BTC 15m edge check' : '')
       + (automation.strategies.includes('late_trend') ? ` · Late Trend ${qty(automation.late_trend_percent)}% of buying power` : '')
@@ -760,7 +761,7 @@ function renderSignals() {
           : legacyLateTrend ? `${earlyTest ? 'Test opens at 7:00' : 'Opens at 5:00'} · Closes at 3:00 left · Below 98¢`
             : `9:00 to 3:00 left · 99% estimate · ${dip}`;
       const timing = name === 'late_trend' ? `<small>${window}</small>`
-        : name === 'snipe' ? '<small>65% for 10s to enter · Take profit from 75¢</small>' : '';
+        : name === 'snipe' ? '<small>Entry after 3 min and 65% for 10s · 85¢ target · 35¢ reversal floor · 50¢ fast reversal floor</small>' : '';
       const sizing = signal?.late_trend_sizing;
       const signalText = signal
         ? [signal.side, signal.confidence == null ? ''
@@ -1188,8 +1189,23 @@ for (const control of document.querySelectorAll<HTMLInputElement>(
 )) {
   rememberCheckbox(control);
 }
+function sessionLimit(id: string) {
+  const slider = input(id);
+  return slider.value === slider.max ? null : slider.valueAsNumber;
+}
+function resetSessionLimit(id: string) {
+  const slider = input(id);
+  slider.value = slider.max;
+  const update = () => {
+    const value = String(sessionLimit(id) ?? 'Unlimited');
+    text(id + '-value', value);
+    slider.setAttribute('aria-valuetext', value);
+  };
+  slider.oninput = update;
+  update();
+}
 let fundedStartSaved = false;
-for (const id of ['automation-budget', 'automation-max-orders', 'automation-minutes', 'automation-max-spread', 'automation-late-trend-percent', 'automation-late-trend-start']) {
+for (const id of ['automation-budget', 'automation-max-spread', 'automation-late-trend-percent', 'automation-late-trend-start']) {
   const control = input(id);
   const key = `roundline.funded-form.${id}`;
   try {
@@ -1211,6 +1227,12 @@ for (const control of document.querySelectorAll<HTMLInputElement>('#automation-f
 input('automation-late-trend-start').addEventListener('input', renderFundedStrategyOptions);
 input('automation-late-trend-start-auto').addEventListener('change', renderFundedStrategyOptions);
 $('automation-setup').addEventListener('click', () => {
+  for (const option of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
+    option.checked = option.value === 'snipe' && state?.strategies.snipe != null;
+  }
+  input('automation-consent').checked = false;
+  resetSessionLimit('automation-max-orders');
+  resetSessionLimit('automation-minutes');
   input('automation-hypervisor').checked = false;
   input('automation-late-trend-edge').checked = false;
   input('automation-hypervisor-reference').value = '';
@@ -1253,7 +1275,7 @@ $('automation-form').addEventListener('submit', event => {
     markets, strategies, budget: input('automation-budget').value,
     max_spread: (input('automation-max-spread').valueAsNumber / 100).toFixed(2),
     late_trend_edge_filter: !input('automation-late-trend-edge').disabled && input('automation-late-trend-edge').checked,
-    max_orders: Number(input('automation-max-orders').value), duration_minutes: Number(input('automation-minutes').value),
+    max_orders: sessionLimit('automation-max-orders'), duration_minutes: sessionLimit('automation-minutes'),
     ...(strategies.includes('late_trend') ? { late_trend_percent: input('automation-late-trend-percent').value } : {}),
     ...(startsAfter == null ? {} : { late_trend_start_after: startsAfter }),
     ...(!auto.disabled ? { late_trend_start_auto: auto.checked } : {}),
@@ -1359,10 +1381,25 @@ function openSettings() {
   tradeLimitsDirty = false;
   text('trade-limits-message', '');
   text('daily-loss-message', '');
+  text('clear-display-message', '');
   renderSettings();
   $<HTMLDialogElement>('settings-dialog').showModal();
 }
 $('settings').addEventListener('click', openSettings);
+const retryExpiredButton = $<HTMLButtonElement>('retry-expired-positions');
+retryExpiredButton.addEventListener('click', () => {
+  const selectedMode = mode;
+  retryExpiredButton.disabled = true;
+  void api<{ queued: number }>(`/api/settlements/${selectedMode}/retry`, {})
+    .then(({ queued }) => {
+      const label = selectedMode === 'live' ? 'Funded' : 'Paper';
+      const detail = queued ? `Queued ${queued} expired ${label} ${queued === 1 ? 'position' : 'positions'} for a settlement check.`
+        : `No expired ${label} positions to check.`;
+      text('clear-display-message', detail);
+    })
+    .catch(error => text('clear-display-message', message(error)))
+    .finally(() => { retryExpiredButton.disabled = false; });
+});
 for (const [id, endpoint, prompt, done] of [
   ['clear-pending-positions', 'clear-pending-positions', 'Hide expired pending positions from Positions & exits? Their records and risk checks will remain.', 'Pending positions hidden.'],
   ['reset-win-rate', 'reset-win-rate', 'Reset the win rate for the selected mode? Trade history and risk checks will remain.', 'Win rate reset.'],
@@ -1395,36 +1432,44 @@ confirmRestart.addEventListener('click', () => {
 });
 
 async function restartRoundline() {
-  const previousToken = csrf;
   let accepted = false;
   restartButton.disabled = confirmRestart.disabled = cancelRestart.disabled = true;
   text('restart-worker-status', 'Requesting restart…');
   try {
     await api('/api/worker/restart', {});
     accepted = true;
-    feed?.close();
     text('restart-worker-status', 'Waiting for PolySniper15m to come back…');
-    const deadline = Date.now() + 45_000;
-    while (Date.now() < deadline) {
-      await new Promise(resolve => window.setTimeout(resolve, 500));
-      const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 2_000);
-      const ready = await fetch('/api/session', { cache: 'no-store', signal: controller.signal })
-        .then(async response => response.status === 401 || (response.ok && (await response.json()).token !== previousToken))
-        .catch(() => false)
-        .finally(() => window.clearTimeout(timeout));
-      if (ready) {
-        window.location.reload();
-        return;
-      }
+    if (!await waitForWorker()) {
+      text('restart-worker-status', 'PolySniper15m is taking longer to respond. Refresh the page to check again.');
     }
-    text('restart-worker-status', 'PolySniper15m is taking longer to respond. Refresh the page to check again.');
   } catch (error) {
     text('restart-worker-status', message(error));
   } finally {
     restartButton.disabled = confirmRestart.disabled = accepted;
     cancelRestart.disabled = false;
   }
+}
+
+async function workerChanged() {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 2_000);
+  return fetch('/api/session', { cache: 'no-store', signal: controller.signal })
+    .then(async response => response.status === 401 || (response.ok && (await response.json()).token !== csrf))
+    .catch(() => false)
+    .finally(() => window.clearTimeout(timeout));
+}
+
+async function waitForWorker() {
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => window.setTimeout(resolve, 500));
+    if (await workerChanged()) {
+      feed?.close();
+      window.location.reload();
+      return true;
+    }
+  }
+  return false;
 }
 
 $('refresh-funded-balance').addEventListener('click', () => {
@@ -1607,13 +1652,14 @@ document.addEventListener('keydown', event => {
   if (shortcut === 'k' && !$<HTMLButtonElement>('gate').disabled) $('gate').click();
 });
 
-void api<{ token: string; login_required?: boolean; can_restart_worker?: boolean; saved_key_id?: string | null }>('/api/session').then(session => {
+void api<{ token: string; login_required?: boolean; can_restart_worker?: boolean; can_check_updates?: boolean; saved_key_id?: string | null }>('/api/session').then(session => {
   csrf = session.token;
   if (session.saved_key_id && !input('key-id').value) input('key-id').value = session.saved_key_id;
   $('sign-out').hidden = !session.login_required;
   restartButton.hidden = !session.can_restart_worker;
   renderSettings();
   connect();
+  if (session.can_check_updates) setupUpdates(api, waitForWorker, workerChanged);
 })
   .catch(error => {
     sessionUnavailable = true;

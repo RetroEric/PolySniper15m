@@ -40,6 +40,7 @@ from . import (
     stats_log,
     status,
     stock_sessions,
+    updates,
     volatility,
 )
 from .engine import (
@@ -60,6 +61,7 @@ from .engine import (
     MAX_LATE_TREND_START,
     MAX_STRATEGY_SPREAD,
     RETIRED_MARKET_KEYS,
+    SNIPE,
     STRATEGIES,
     STRATEGY_PROFILES,
     D,
@@ -216,8 +218,8 @@ class FundedAutomationArm(Strict):
     markets: set[Key] = Field(min_length=1, max_length=len(MARKET_KEYS))
     strategies: set[StrategyName] = Field(min_length=1, max_length=len(STRATEGIES))
     budget: Decimal = Field(default=Decimal(10), gt=0, le=MAX_FUNDED_PER_BUY, decimal_places=2)
-    max_orders: int = Field(ge=1, le=500)
-    duration_minutes: int = Field(ge=1, le=1440)
+    max_orders: int | None = Field(ge=1, le=500)
+    duration_minutes: int | None = Field(ge=1, le=1440)
     max_spread: StrategySpread = DEFAULT_STRATEGY_SPREAD
     late_trend_edge_filter: bool = Field(default=False, strict=True)
     late_trend_percent: BalancePercent = DEFAULT_LATE_TREND_PERCENT
@@ -295,7 +297,7 @@ def snapshot(engine, mode, key):
         group["count"] += 1
         group["pnl"] += num(row["pnl"])
     active_order_slugs = {order["slug"] for order in engine.active_orders(mode)}
-    positions = [{**p, "mark": engine.mark(p), "pending": now >= p["end"],
+    positions = [{**p, "exits": engine.position_exits(p), "mark": engine.mark(p), "pending": now >= p["end"],
                   "settlement": engine.position_settlement(mode, p, now=now, has_active_order=p["slug"] in active_order_slugs),
                   "volatility": engine.volatility_status(mode, p),
                   "exit_bid": engine.position_exit_bid(p) if p["key"] in RETIRED_MARKET_KEYS else None} for p in state["positions"].values()
@@ -400,8 +402,17 @@ def profile_open(market, now):
     return bool(market and market["start"] <= now < market["end"])
 
 
+class UpgradeRevision(BaseModel):
+    revision: str = Field(pattern=r"^[a-f0-9]{40}$")
+
+
+class UpgradeNotice(UpgradeRevision):
+    choice: Literal["skip", "later"]
+
+
 def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, supplied_engine=None, credentials=None,
-               request_worker_restart=None, trusted_host=None, trusted_origin=None, knn_margin=None):
+               request_worker_restart=None, trusted_host=None, trusted_origin=None, knn_margin=None,
+               update_service=None, activate_release=None):
     trusted_host = trusted_host or os.environ.get("ROUNDLINE_TRUSTED_HOST", f"127.0.0.1:{port}")
     origin = trusted_origin or os.environ.get("ROUNDLINE_TRUSTED_ORIGIN", f"http://127.0.0.1:{port}")
     csrf = secrets.token_urlsafe(32)
@@ -542,8 +553,14 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
                     engine, lambda: feeds.record_settlements(engine, research_venue=research_venue),
                     "Settlement recording", 8)))
             try:
+                if activate_release is not None:
+                    tasks.append(asyncio.create_task(activate_release()))
+                if update_service is not None:
+                    tasks.append(asyncio.create_task(update_service.monitor()))
                 yield
             finally:
+                if update_service is not None and update_service.job is not None:
+                    tasks.append(update_service.job)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -700,8 +717,9 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
 
     @app.exception_handler(TradeError)
     @app.exception_handler(VenueError)
+    @app.exception_handler(updates.UpdateError)
     async def rejected(_request, exc):
-        return json_response({"error": str(exc)}, 409 if isinstance(exc, TradeError) else 502)
+        return json_response({"error": str(exc)}, 502 if isinstance(exc, VenueError) else 409)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
@@ -782,21 +800,64 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     async def session(engine: E):
         return {"token": csrf, "login_required": login_required,
                 "can_restart_worker": request_worker_restart is not None,
+                "can_check_updates": update_service is not None,
                 "saved_key_id": None if engine.demo else await saved_key_id()}
+
+    def stop_for_restart(engine, reason):
+        nonlocal restart_pending
+        engine.stop_funded_automation(reason)
+        engine.live_armed = False
+        engine.running = dict.fromkeys(STRATEGIES, False)
+        restart_pending = True
 
     @app.post("/api/worker/restart", status_code=202)
     async def restart_worker(engine: E, background: BackgroundTasks):
-        nonlocal restart_pending
         if request_worker_restart is None:
             raise HTTPException(503, "Worker restart is unavailable for this launch.")
         async with engine.lock:
+            if engine.upgrade_pending:
+                raise updates.UpdateError("An upgrade is already managing the worker restart.")
             if not restart_pending:
-                engine.stop_funded_automation("Worker restart requested")
-                engine.live_armed = False
-                engine.running = dict.fromkeys(STRATEGIES, False)
-                restart_pending = True
+                stop_for_restart(engine, "Worker restart requested")
                 background.add_task(request_worker_restart)
         return {"restarting": True}
+
+    if update_service is not None:
+        async def restart_for_upgrade(engine, release):
+            stop_for_restart(engine, "Worker upgrade requested")
+            await request_worker_restart(release)
+
+        @app.get("/api/updates")
+        async def update_status(engine: E):
+            return update_service.status(engine)
+
+        @app.post("/api/updates/check")
+        async def check_updates(engine: E):
+            await update_service.check(manual=True)
+            return update_service.status(engine)
+
+        @app.post("/api/updates/notice")
+        async def update_notice(body: UpgradeNotice, engine: E):
+            async with mutate(engine):
+                try:
+                    update_service.dismiss(body.revision, body.choice)
+                except OSError as exc:
+                    raise updates.UpdateError("Could not save your update reminder on this server.") from exc
+            return update_service.status(engine)
+
+        @app.post("/api/updates/start", status_code=202)
+        async def start_upgrade(body: UpgradeRevision, engine: E):
+            async with mutate(engine):
+                if request_worker_restart is None:
+                    raise updates.UpdateError("Worker restart is unavailable for this launch.")
+                update_service.start(engine, body.revision, restart_for_upgrade)
+            return update_service.status(engine)
+
+        @app.post("/api/updates/cancel")
+        async def cancel_upgrade(engine: E):
+            async with mutate(engine):
+                update_service.cancel(engine)
+            return update_service.status(engine)
 
     @app.get("/api/state")
     async def state(engine: E, mode: Mode = "paper", key: Key = "BTC-15"):
@@ -893,6 +954,12 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             engine.ledger.save(mode)
         return {"ok": True}
 
+    @app.post("/api/settlements/{mode}/retry")
+    async def retry_settlements(mode: Mode, engine: E):
+        async with mutate(engine):
+            queued = engine.retry_expired_positions(mode)
+        return {"queued": queued}
+
     @app.post("/api/display/{mode}/reset-win-rate")
     async def reset_win_rate(mode: Mode, engine: E):
         async with mutate(engine):
@@ -942,6 +1009,8 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             if not position or position["end"] <= engine.clock():
                 raise TradeError("No open position for these exit rules")
             position["exits"] = body.exits.model_dump(exclude_none=True)
+            if position["source"] == SNIPE:
+                position["snipe_custom_exits"] = True
             position["high"] = "0"
             engine.event(body.mode, f"Exit rules updated for {position['key']}")
             engine.ledger.save(body.mode)
@@ -1155,6 +1224,7 @@ async def connect_account(engine, key_id, secret=None, *, user_data=None, rememb
     engine.event("live", "Polymarket US signed balance check succeeded")
     engine.ledger.save("live")
     engine.venue.signer = signer
+    engine.retry_expired_positions("live")
     engine.update_account_balance(balance)
     return saved
 
@@ -1233,16 +1303,43 @@ def command_line():
         parser.error("--tls-cert and --tls-key require --lan.")
     if not args.lan and args.host not in {"127.0.0.1", "::1"} and urlsplit(os.getenv("ROUNDLINE_TRUSTED_ORIGIN", "")).scheme != "https":
         parser.error("Use a loopback bind or configure an HTTPS trusted origin.")
-    restart = False
+    db = args.data_dir / (name + ".sqlite")
+    deployment = updates.UpdateSource(Path(os.getenv(updates.SOURCE_ENV, str(ROOT))), db)
+    release_name = os.getenv(updates.RELEASE_ENV, "")
+    managed = updates.RELEASE.fullmatch(release_name)
+    if managed is None or ROOT != deployment.home / release_name:
+        deployment = updates.UpdateSource(ROOT, db)
+        managed = None
+        try:
+            active = deployment.active_release()
+            if active is not None:
+                deployment.exec_release(active, sys.argv[1:])
+        except (updates.UpdateError, OSError):
+            print("Could not launch the saved upgrade. Starting from the Git checkout.", file=sys.stderr, flush=True)
 
-    async def request_worker_restart():
-        nonlocal restart
+    restart = False
+    upgrade_release = None
+
+    async def request_worker_restart(release=None):
+        nonlocal restart, upgrade_release
         restart = True
+        upgrade_release = release
         server.should_exit = True
 
-    app = create_app(args.data_dir / (name + ".sqlite"), port=port, demo=args.demo, recording=args.record,
+    async def activate_release():
+        while not server.started:
+            await asyncio.sleep(0.05)
+        try:
+            if deployment.active_release() != ROOT:
+                deployment.activate(ROOT)
+        except (updates.UpdateError, OSError):
+            print("Could not save the active release for future launches.", file=sys.stderr, flush=True)
+
+    app = create_app(db, port=port, demo=args.demo, recording=args.record,
                      key_id=args.key_id, request_worker_restart=request_worker_restart,
-                     trusted_host=lan_host, trusted_origin=lan_origin, knn_margin=args.paper_knn_margin)
+                     trusted_host=lan_host, trusted_origin=lan_origin, knn_margin=args.paper_knn_margin,
+                     update_service=updates.Updates(deployment, installed=managed[1] if managed else None),
+                     activate_release=activate_release if managed else None)
     server = uvicorn.Server(uvicorn.Config(
         app, host=args.host, port=port, access_log=False, server_header=False, timeout_graceful_shutdown=3,
         ssl_certfile=str(args.tls_cert) if args.lan else None, ssl_keyfile=str(args.tls_key) if args.lan else None,
@@ -1251,11 +1348,16 @@ def command_line():
         print(f"LAN access: {lan_origin} (HTTPS; use this exact URL)", flush=True)
     server.run()
     if restart:
-        restart_args = [sys.executable, *sys.orig_argv[1:]]
+        args_to_add = []
         signer = app.state.engine.venue.signer
         if signer is not None and signer.key_id != args.key_id:
-            restart_args.extend(["--key-id", signer.key_id])
-        os.execv(sys.executable, restart_args)
+            args_to_add = ["--key-id", signer.key_id]
+        if upgrade_release is not None:
+            try:
+                deployment.exec_release(upgrade_release, [*sys.argv[1:], *args_to_add])
+            except OSError:
+                print("Could not launch the upgrade. Restarting the previous release.", file=sys.stderr, flush=True)
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:], *args_to_add])
 
 
 def run_replay(path, *, baseline=False, strategy=None, knn_margin=None):

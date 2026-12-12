@@ -8,7 +8,7 @@ type Round = { key: string; slug: string | null; start: number | null; end: numb
 type Log = { time: number; key: string | null; severity: string; message: string; slug: string | null; detail?: string };
 type Live = {
   now: number; demo: boolean; heartbeat: number | null; worker: string; gate: string; session_reason: string;
-  session: { started: number; expires: number } | null; positions: number; unresolved: number;
+  session: { started: number; expires: number | null } | null; positions: number; unresolved: number;
   basis: Amount; reserved: Amount; account: { time: number; balance: Amount; buying_power: Amount } | null;
   account_connected: boolean; balance_failed: boolean; rounds: Round[]; logs: Log[];
 };
@@ -142,7 +142,7 @@ function renderClock() {
   }
   text('automation', session ? 'Active' : live.demo ? 'Offline demo' : 'Off');
   text('automation-meta', session
-    ? `Entries ${live.gate.toLowerCase()} · Running ${duration(now - session.started, true)} · Ends ${tickFormat.format(session.expires * 1000)} ET`
+    ? `Entries ${live.gate.toLowerCase()} · Running ${duration(now - session.started, true)} · ${session.expires === null ? 'Unlimited time' : `Ends ${tickFormat.format(session.expires * 1000)} ET`}`
     : `Entries ${live.gate.toLowerCase()}${live.session_reason === 'Off' ? '' : ` · ${live.session_reason}`}`);
   for (const timer of document.querySelectorAll<HTMLElement>('[data-ends]')) {
     timer.textContent = duration(Number(timer.dataset.ends) - now);

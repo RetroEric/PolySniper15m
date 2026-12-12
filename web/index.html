@@ -15,6 +15,7 @@
         <button id="funded-running" class="pill funded" hidden>FUNDED AUTO ON</button>
         <span id="feed-status" class="status warn"><i aria-hidden="true"></i><span id="feed-label">Connecting</span></span>
         <div class="segmented" role="group" aria-label="Account mode"><button data-mode="paper">Paper</button><button data-mode="live" class="on">Funded</button></div>
+        <button id="check-updates" class="secondary" type="button" hidden>Check for Updates</button>
         <button id="settings" class="icon-btn" aria-label="Settings" title="Settings">⚙</button>
         <form id="sign-out" action="/logout" method="post" hidden><button class="secondary" type="submit">Sign out</button></form>
       </div>
@@ -263,6 +264,7 @@
         <p id="daily-loss-message" role="status"></p>
       </form>
       <p class="small muted">Display controls apply to the selected Paper or Funded mode. Clearing pending positions hides expired positions only. Their records and risk checks remain active.</p>
+      <button id="retry-expired-positions" type="button" class="secondary">Retry expired positions</button>
       <button id="clear-pending-positions" type="button" class="secondary">Clear pending positions</button>
       <button id="reset-win-rate" type="button" class="secondary">Reset win rate</button>
       <p id="clear-display-message" class="small muted" role="status"></p>
@@ -270,6 +272,21 @@
       <label class="shortcut-setting"><input id="keyboard-shortcuts" type="checkbox" checked> Enable single-key trading shortcuts</label>
       <button id="restart-worker" type="button" class="secondary" hidden>Restart worker</button>
       <p id="settings-message" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="updates-dialog" aria-labelledby="updates-title">
+    <div class="dialog-head"><h2 id="updates-title">Software updates</h2><button id="close-updates" class="icon-btn" type="button" aria-label="Close updates">×</button></div>
+    <div class="dialog-body">
+      <p id="updates-status" role="status"></p>
+      <p id="updates-detail" class="small muted"></p>
+      <p id="updates-error" class="small" role="alert" hidden></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="skip-update" class="secondary" type="button" hidden>Skip this update</button>
+      <button id="remind-update" class="secondary" type="button" hidden>Remind me later</button>
+      <button id="cancel-upgrade" class="secondary" type="button" hidden>Cancel upgrade</button>
+      <button id="return-to-trades" class="secondary" type="button" hidden>Back to trades</button>
+      <button id="start-upgrade" class="primary" type="button" hidden>Start Upgrade</button>
     </div>
   </dialog>
   <dialog id="restart-worker-dialog" aria-labelledby="restart-worker-title" aria-describedby="restart-worker-help">
@@ -291,17 +308,23 @@
           <label><input id="automation-btc-15" type="checkbox" name="market" value="BTC-15"> BTC 15m</label>
           <label><input id="automation-eth-15" type="checkbox" name="market" value="ETH-15"> ETH 15m</label>
         </div></fieldset>
-        <fieldset><legend>Strategies</legend><div class="automation-options">
-          <label><input id="automation-scalp" type="checkbox" name="strategy" value="scalp"> Scalping</label>
-          <label><input id="automation-range-scalp" type="checkbox" name="strategy" value="range_scalp"> Range Scalping</label>
-          <label><input id="automation-late-trend" type="checkbox" name="strategy" value="late_trend"> Late Trend</label>
-          <label id="automation-snipe-control" hidden><input id="automation-snipe" type="checkbox" name="strategy" value="snipe" disabled> Snipe</label>
+        <fieldset><legend>Strategies</legend><div class="automation-options strategy-options">
+          <label id="automation-snipe-control" hidden><input id="automation-snipe" type="checkbox" name="strategy" value="snipe" disabled checked><span>Snipe<small>Starts entering three minutes into the round and requires 65% market odds sustained for 10 seconds.</small></span></label>
+          <label><input id="automation-scalp" type="checkbox" name="strategy" value="scalp"><span>Scalping (experimental)<small>Posts maker bids at 85–97¢ on the favored side for a small gain.</small></span></label>
+          <label><input id="automation-range-scalp" type="checkbox" name="strategy" value="range_scalp"><span>Range Scalping (experimental)<small>Posts maker bids at 25–45¢ near the round threshold to catch a rebound.</small></span></label>
+          <label><input id="automation-late-trend" type="checkbox" name="strategy" value="late_trend"><span>Late Trend (experimental)<small>Waits for a sustained directional signal later in the round before buying.</small></span></label>
         </div></fieldset>
         <div class="automation-limits">
           <label><span>Max per buy</span><div class="field"><i>$</i><input id="automation-budget" type="number" min=".01" max="10" step=".01" value="10" required></div></label>
-          <label><span>Order attempts</span><div class="field"><input id="automation-max-orders" type="number" min="1" max="500" step="1" value="6" required></div></label>
-          <label><span>Session minutes</span><div class="field"><input id="automation-minutes" type="number" min="1" max="1440" step="1" value="60" required></div></label>
           <label><span>Maximum spread</span><div class="field"><input id="automation-max-spread" type="number" min="1" max="5" step="1" value="2" required><i>¢</i></div></label>
+          <div class="session-limit">
+            <label for="automation-max-orders">Order attempts</label><output id="automation-max-orders-value" for="automation-max-orders">Unlimited</output>
+            <input id="automation-max-orders" type="range" min="1" max="501" step="1" value="501">
+          </div>
+          <div class="session-limit">
+            <label for="automation-minutes">Session minutes</label><output id="automation-minutes-value" for="automation-minutes">Unlimited</output>
+            <input id="automation-minutes" type="range" min="1" max="1441" step="1" value="1441">
+          </div>
         </div>
         <label id="automation-hypervisor-control" class="automation-consent" hidden><input id="automation-hypervisor" type="checkbox"> Apply the hypervisor entry cap to this funded session</label>
         <div id="automation-hypervisor-reference-control" hidden>
@@ -324,7 +347,7 @@
           <label id="automation-late-trend-edge-control" class="automation-consent" hidden><input id="automation-late-trend-edge" type="checkbox" disabled> Require at least 1¢ of estimated after-fee edge on BTC 15m (experimental)</label>
           <label id="automation-late-trend-rug-control" class="automation-consent" hidden><input id="automation-late-trend-rug-test" type="checkbox" checked disabled> Automatic rug cash-out on new Late Trend positions</label>
         </div>
-        <p class="small muted">Maker-only buys at 25–45¢ for Range Scalping and 85–97¢ for Scalping. The <span id="automation-exposure-cap"></span> exposure cap and <span id="automation-daily-loss"></span> daily loss limit apply. Change the per-buy ceiling in Settings.</p>
+        <p class="small muted">The <span id="automation-exposure-cap"></span> exposure cap and <span id="automation-daily-loss"></span> daily loss limit apply. Change the per-buy ceiling in Settings.</p>
         <label class="automation-consent"><input id="automation-consent" type="checkbox" required> I authorize real-money entries without reviewing each order during this session.</label>
         <p id="automation-error" class="small down-text" role="status"></p>
       </div>

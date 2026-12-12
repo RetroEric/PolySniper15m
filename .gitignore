@@ -16,6 +16,7 @@ login.json*
 settings.json
 report.json
 .credential-*
+.polysniper-updates-*/
 # Temporary file used when atomically saving a login
 tmp????????
 *.key

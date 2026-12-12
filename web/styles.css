@@ -144,7 +144,7 @@ details[open] > summary .accent { rotate: 45deg; }
 .signal-row, .signal-settings { border-bottom: 1px solid var(--edge-subtle); padding: 8px 13px; min-height: 40px; }
 .signal-row:last-child { border-bottom: 0; }
 .signal-row b { display: block; font-size: 12px; }
-.signal-row small { color: var(--muted); font-size: 10px; }
+.signal-row small { display: block; color: var(--muted); font-size: 10px; }
 .signal-settings { min-height: 32px; padding-block: 5px; color: var(--muted); font-size: 11px; }
 .signal-settings .field { max-width: 62px; padding-block: 3px; }
 .signal-settings input[type="checkbox"] { width: auto; accent-color: var(--accent); }
@@ -168,6 +168,11 @@ details[open] > summary .accent { rotate: 45deg; }
 .automation-form { display: grid; gap: 13px; }
 .automation-form legend { margin-bottom: 5px; color: var(--muted); font-size: 12px; }
 .automation-options { display: flex; gap: 9px 13px; flex-wrap: wrap; }
+.strategy-options { flex-direction: column; }
+.strategy-options small { display: block; color: var(--muted); font-size: 11px; }
+.session-limit { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr auto; font-size: 12px; }
+.session-limit output { color: var(--accent); font-variant-numeric: tabular-nums; }
+.session-limit input { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); cursor: pointer; }
 .automation-options label, .automation-consent { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; }
 .automation-form input[type="checkbox"] { width: auto; margin-top: 3px; accent-color: var(--accent); }
 .automation-limits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }

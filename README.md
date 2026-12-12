@@ -20,6 +20,18 @@ Open the project's `index.html` or visit [PolySniper15m](http://127.0.0.1:8787).
 
 For the offline walkthrough, run `./run.sh --demo` and open [Demo](http://127.0.0.1:8786). Demo quotes and fills are synthetic and use their own database. The live-data paper account uses public Polymarket US data and starts at $100. State defaults to `~/Library/Application Support/Roundline` on macOS and `${XDG_DATA_HOME:-~/.local/share}/roundline` on Linux (XDG paths must be absolute). Use `--data-dir /absolute/path` consistently for login setup and startup to override it.
 
+### Web upgrades
+
+Run PolySniper15m from a Git clone with `origin` set to the PolySniper15m GitHub repository. The server account needs write access to the clone's Git directory and the instance data directory, read access to GitHub through a Git credential helper or SSH agent, and `git`, `uv`, and `npm` on its PATH. For a source-archive installation, launch a clone with the same `--data-dir` and credential settings to enable web upgrades.
+
+The worker checks GitHub's `main` branch at startup and every 24 hours. Use **Check for Updates** in the upper right to check immediately. The update dialog lets you skip that revision or ask for a reminder in 24 hours. Either choice still allows a manual check.
+
+**Start Upgrade** pauses new entries in Paper and Funded. The worker keeps processing exits, orders, and settlements. Upgrade starts automatically after both modes have no remaining positions, unsettled positions, working orders, or unresolved submissions in the instance's journal. Use **Back to trades** to close a position or cancel a working order, or **Cancel upgrade** to remove the temporary entry pause.
+
+The updater builds and tests the selected revision in a private directory under the instance's data directory. It takes a SQLite backup as `before-upgrade.sqlite` in that release directory and starts the new version with the same data directory, credential settings, and server arguments. The original checkout, login, credentials, settings, and trade ledger stay in place. The browser returns to sign-in after restart. Paper bots and funded automation start paused. Future launches through the same clone and data directory use the installed release.
+
+If the build or backup fails, the current worker keeps running and reports the error in **Check for Updates**. If a new worker fails to start, check the worker log and relaunch with the original command. The active release is recorded once the worker is listening. Keep the original Git clone and your instance data directory available to the worker.
+
 ### Linux installation and migration
 
 Use Python 3.11 or newer, uv, Node.js 22.12+ or 24+, npm, CA certificates, and the system time-zone database. `run.sh` uses POSIX sh and uv's locked Python 3.11 environment. On Ubuntu, install the base tools with `sudo apt install ca-certificates tzdata curl python3 python3-venv`; on Arch, use `sudo pacman -S --needed ca-certificates tzdata curl python nodejs npm`. Install a compatible Node.js/npm and uv if not already available. Check `node --version`, `npm --version`, and `uv --version` before continuing.
@@ -67,7 +79,7 @@ Save as `/etc/systemd/system/roundline.service`, then use `sudo systemctl daemon
 
 Open **Status & Account** from the terminal to monitor the funded worker, PolySniper15m-managed exposure, exchange balance, and realized trade P&L. Balance snapshots start accumulating when this version runs with a connected account. PolySniper15m calculates realized P&L from recorded exits and settlements.
 
-Expired positions show why settlement is pending in **Positions & exits** and **Status & Account**. A round can be waiting on a final order state, a published payout, or funded account verification. In Funded mode, the account activity must match the journal's position and trade totals and verify the settlement amount before PolySniper15m closes the journal position.
+Expired positions show why settlement is pending in **Positions & exits** and **Status & Account**. Paper and Funded both retry automatically. Use **Settings → Retry expired positions** to queue another settlement check in the selected mode, including for hidden positions. A round can be waiting on a final order state, a published payout, or funded account verification. In Funded mode, the account activity must match the journal's position and trade totals and verify the settlement amount before PolySniper15m closes the journal position.
 
 Set `COINGECKO_DEMO_API_KEY` or `COINGECKO_PRO_API_KEY` in the PolySniper15m worker environment to enable Fear & Greed. Set `CRYPTOPANIC_AUTH_TOKEN` and, when needed, `CRYPTOPANIC_API_PLAN` (`developer` by default, `growth`, or `enterprise`) to enable headlines. Headlines refresh every five minutes when the configured plan allows it. The published NYSE core calendar in this build covers 2026–2028. The Federal Reserve Bank holiday calendar covers 2026–2030.
 
@@ -190,9 +202,10 @@ Paper Scalping requires the estimated net gain at the target to cover a loss at 
 
 Enable **Snipe** in **Paper → Strategy signals**, or select it in **Funded → Set up funded automation** when starting a funded session. Snipe starts paused and supports BTC and ETH 15-minute rounds.
 
-- The same side's market-implied chance, measured at its bid–ask midpoint, must stay at **65% or higher for 10 seconds**. A lower reading, a side change, or a gap of more than three seconds between book updates restarts the count. The timer starts when the strategy is enabled.
-- Snipe buys with an immediate-or-cancel order capped at the current offer, below the take-profit price. The Paper order uses up to $3 and the Funded order uses the session budget. The configured spread and risk limits apply.
-- Snipe starts taking profit when the held side has an executable bid of **75¢ or higher**, rounded up to the market tick. The sell can fill in the **75–85¢** range or higher if the bid jumps past it. After a partial fill, the remaining position stays eligible on qualifying bids. The usual settlement rules apply if the position remains open at expiry.
+- Snipe can enter starting **three minutes after the round opens**. The same side's market-implied chance, measured at its bid–ask midpoint, must also stay at **65% or higher for 10 seconds**. A lower reading, a side change, or a gap of more than three seconds between book updates restarts the count. The timer starts when the strategy is enabled.
+- Snipe buys with an immediate-or-cancel order capped at the current offer and targets **85¢**. A qualifying offer must leave at least **5¢ of estimated profit per contract after fees** at that target. An entry near 65¢ has about 20¢ of upside before fees. Paper uses up to $3 and Funded uses the session budget. Both modes can try one more entry on a fresh signal in the same open round after a canceled or expired order with zero fills. Funded attempts count toward the armed session limit.
+- A brief dip leaves the strategy holding. Snipe uses a **35¢ minimum** for a confirmed reversal after 10 consecutive one-second index readings on the losing side of the price to beat and a held-side midpoint below 50¢. A fast reversal uses a **50¢ minimum** after three losing readings, a 10¢ drop in the held bid from average entry, and a 10-second adverse index move of at least 5 basis points and five times the prior median one-second move.
+- Sell limits round up to the market tick. The bot can retry a partial fill when the remaining size, signal, and bid depth still qualify. Any position still open at the end of its round goes through settlement. Independently enabled risk controls and position exit rules can also close a Snipe position.
 
 ### Late Trend
 

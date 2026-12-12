@@ -213,7 +213,7 @@ def live(engine, store, restarting):
     seen = engine.maintenance_seen
     journal = engine.state("live")
     session = engine.automation
-    active = session if session and session.expires > now else None
+    active = session if session and (session.expires is None or session.expires > now) else None
     orders = engine.active_orders("live")
     basis = sum((num(p["basis"]) for p in journal["positions"].values()), ZERO)
     reserved = sum((reserve(num(row["qty"]) - num(row["filled"]), num(row["limit"]))
