@@ -5056,3 +5056,49 @@ def test_paper_hypervisor_reference_is_saved_and_sizes_each_strategy(rig, monkey
     assert budget() == 4
     engine.set_paper_hypervisor_reference_balance(None)
     assert budget() == 5
+
+
+def test_fear_greed_filter_and_paper_observation(rig, tmp_path):
+    engine, _, _ = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            setting = {"mode": "paper", "enabled": True, "threshold": 15}
+            assert (await client.post("/api/fear-greed-filter", headers=headers, json=setting | {"threshold": 101})).status_code == 422
+            assert (await client.post("/api/fear-greed-filter", headers=headers, json=setting)).status_code == 200
+            assert engine.state("live").get("fgi_filter") is None
+            order = engine.draft(order_payload())
+            order["source"] = "scalp"
+            with pytest.raises(TradeError, match="unavailable or stale"):
+                engine.validate(order)
+            engine.sentiment_feed = lambda: {"status": "Cached", "data": {"value": 15}}
+            with pytest.raises(TradeError, match="at or below"):
+                engine.validate(order)
+            down = engine.draft(order_payload(side="DOWN"))
+            down["source"] = "scalp"
+            engine.validate(down)
+            engine.sentiment_feed = lambda: {"status": "Current", "data": {"value": 16}}
+            engine.validate(order)
+            engine.sentiment_feed = lambda: {"status": "Stale", "data": {"value": 16}}
+            with pytest.raises(TradeError, match="unavailable or stale"):
+                await engine.submit(order)
+            assert not engine.state("paper")["orders"]
+            setting.update(enabled=False, observe=True)
+            assert (await client.post("/api/fear-greed-filter", headers=headers, json=setting)).status_code == 200
+            assert (await client.post("/api/fear-greed-filter", headers=headers, json=setting | {"mode": "live"})).status_code == 409
+            engine.sentiment_feed = lambda: {"status": "Current", "data": {"value": 15}}
+            await engine.submit(order)
+            assert order["fgi_observation"]["would_block"] is True
+            position = engine.state("paper")["positions"][order["slug"]]
+            engine.dispose("paper", order["slug"], D(position["qty"]), D("3"), D("0"), "test")
+            group, = engine.fgi_observations()
+            assert group["would_block"] is True and group["market"] == "BTC-15" and group["exits"] == 1
+            reopened = Ledger(tmp_path / "engine.sqlite")
+            assert reopened.data["paper"]["fgi_filter"] == {"enabled": False, "threshold": 15, "observe": True}
+            reopened.conn.close()
+
+    asyncio.run(workflow())

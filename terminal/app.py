@@ -75,7 +75,7 @@ from .engine import (
     reference_window,
     usable_book,
 )
-from .status_context import StatusContext
+from .status_context import SENTIMENT_INTERVAL, SENTIMENT_MAX_AGE, StatusContext
 from .venue import (
     CredentialError,
     Signer,
@@ -195,6 +195,13 @@ class LateTrendStart(Strict):
         if not self.automatic and self.seconds is None:
             raise ValueError("Enter a manual Late Trend start or select Auto")
         return self
+
+
+class FearGreedSettings(Strict):
+    mode: Mode
+    enabled: bool = Field(strict=True)
+    threshold: int = Field(ge=0, le=100, strict=True)
+    observe: bool = Field(default=False, strict=True)
 
 
 class LateTrendTest(Strict):
@@ -343,6 +350,9 @@ def snapshot(engine, mode, key):
         "signals": [signals[key, name] for name in STRATEGIES
                     if (key, name) in signals and signals[key, name]["slug"] == slug],
         "strategies": engine.running, "spread": engine.spread,
+        "fgi_filter": state.get("fgi_filter", {"enabled": False, "threshold": 15}),
+        "fgi_feed": engine.sentiment_feed() if engine.sentiment_feed else None,
+        "fgi_observations": engine.fgi_observations() if mode == "paper" else [],
         "paper_knn": engine.paper_knn_status() if mode == "paper" else None,
         "per_order_limit": engine.per_buy_limit(mode), "funded_allocation": engine.funded_allocation(),
         "max_per_buy_setting": MAX_FUNDED_PER_BUY if mode == "live" else EXPOSURE,
@@ -497,6 +507,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             app.state.status_history = status.StatusHistory(engine.ledger.conn)
             app.state.stats_log = stats_log.StatsLog(engine.ledger.conn)
             app.state.status_context = StatusContext(engine.ledger.conn, engine.clock, demo=engine.demo)
+            engine.sentiment_feed = lambda: app.state.status_context.cached("sentiment", SENTIMENT_MAX_AGE)
             if not demo and (credentials is not None or not login_required):
                 try:
                     startup_id = key_id
@@ -548,7 +559,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
                     context_client = httpx.AsyncClient(timeout=7)
                     tasks.append(asyncio.create_task(app.state.status_history.run(engine, status_venue)))
                     tasks.extend(asyncio.create_task(app.state.status_context.run(context_client, provider, interval))
-                                 for provider, interval in (("news", 300), ("sentiment", 3600), ("jewish", 86400)))
+                                 for provider, interval in (("news", 300), ("sentiment", SENTIMENT_INTERVAL), ("jewish", 86400)))
                 tasks.append(asyncio.create_task(feeds.cycle(
                     engine, lambda: feeds.record_settlements(engine, research_venue=research_venue),
                     "Settlement recording", 8)))
@@ -1024,6 +1035,16 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             engine.set_paper_strategy(body.name, body.enabled)
             engine.event("paper", f"{body.name.replace('_', ' ').title()} {'enabled' if body.enabled else 'paused'} in paper")
             engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/fear-greed-filter")
+    async def fear_greed_filter(body: FearGreedSettings, engine: E):
+        async with mutate(engine):
+            if body.observe and (body.mode != "paper" or body.enabled):
+                raise TradeError("Observation is available only in Paper and cannot be combined with blocking")
+            engine.state(body.mode)["fgi_filter"] = {"enabled": body.enabled, "threshold": body.threshold, "observe": body.observe}
+            engine.event(body.mode, f"Fear & Greed UP filter {'enabled' if body.enabled else 'disabled'} (cutoff {body.threshold})")
+            engine.ledger.save(body.mode)
         return {"ok": True}
 
     @app.post("/api/paper-strategy-spread")

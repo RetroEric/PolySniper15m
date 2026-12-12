@@ -68,6 +68,9 @@ type State = {
   volatility_settings?: VolatilitySettings;
   paper_knn?: { enabled: boolean; margin: Cash } | null;
   stats: Stats; signals: Signal[]; strategies: Record<Strategy, boolean>; spread: Cash; halt: boolean; alerts: Alert[]; relay: string; note: string;
+  fgi_filter?: { enabled: boolean; threshold: number; observe?: boolean };
+  fgi_observations?: { market: string; strategy: string; side: Side; would_block: boolean | null; weak_trend: boolean | null; exits: number; wins: number; pnl: Cash; fees: Cash; drawdown: Cash }[];
+  fgi_feed?: { status: string; data: { value: number } | null } | null;
   funded_automation?: FundedAutomation;
   per_order_limit?: Cash;
   max_per_buy_setting?: Cash;
@@ -636,6 +639,17 @@ input('automation-hypervisor').addEventListener('change', renderFundedHypervisor
 
 function renderSignals() {
   renderMarketChaos();
+  if (!$('fgi-filter-form').contains(document.activeElement)) {
+    $<HTMLSelectElement>('fgi-filter-mode').value = state?.fgi_filter?.enabled ? 'block' : state?.fgi_filter?.observe && mode === 'paper' ? 'observe' : 'off';
+    input('fgi-filter-threshold').value = String(state?.fgi_filter?.threshold ?? 15);
+  }
+  const fgiMode = $<HTMLSelectElement>('fgi-filter-mode');
+  fgiMode.options[1].disabled = mode !== 'paper';
+  const rows = state?.fgi_observations ?? [];
+  $('fgi-observations').innerHTML = mode === 'paper' && rows.length
+    ? `<p>Observed Paper exits, after entry and exit fees. Partial exits count separately; drawdown follows closed exits within each group. Results are actual, not a replay of skipped trades. Weak trend means the 15-second reference change was flat or negative.</p>${table(['MARKET', 'STRATEGY', 'SIDE', 'WOULD BLOCK', 'WEAK TREND', 'EXITS', 'WIN %', 'NET P&L', 'FEES', 'DRAWDOWN'], rows.map(row => [clean(row.market), clean(row.strategy), clean(row.side), row.would_block == null ? 'Unknown' : row.would_block ? 'Yes' : 'No', row.weak_trend == null ? 'Unknown' : row.weak_trend ? 'Yes' : 'No', String(row.exits), `${Math.round(100 * row.wins / row.exits)}%`, money(row.pnl), money(row.fees), money(row.drawdown)]))}` : '';
+  const fgi = state?.fgi_feed;
+  text('fgi-filter-status', `CoinGecko: ${fgi?.status ?? 'Unavailable'}${fgi?.data ? ` · ${fgi.data.value}/100` : ''} · ${mode === 'paper' ? 'Paper' : 'Funded'} setting`);
   renderHypervisor();
   $('automation-hypervisor-control').hidden = !state?.funded_hypervisor_supported;
   renderFundedHypervisorReference();
@@ -1334,6 +1348,12 @@ input('paper-late-trend-test').addEventListener('change', () => {
   renderSignals();
   run(command('/api/paper-late-trend-test', { enabled }, enabled ? 'Early-entry test enabled' : 'Early-entry test disabled')
     .finally(() => { savingPaperLateTrendTest = false; renderSignals(); }));
+});
+$('fgi-filter-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const threshold = input('fgi-filter-threshold');
+  if (!threshold.reportValidity()) return;
+  run(command('/api/fear-greed-filter', { mode, enabled: $<HTMLSelectElement>('fgi-filter-mode').value === 'block', observe: $<HTMLSelectElement>('fgi-filter-mode').value === 'observe', threshold: threshold.valueAsNumber }, 'Fear & Greed setting saved'));
 });
 input('market-chaos-pause').addEventListener('change', () => {
   const enabled = input('market-chaos-pause').checked;

@@ -117,6 +117,15 @@
           <label class="shortcut-setting"><input id="market-chaos-pause" type="checkbox" checked disabled aria-describedby="market-chaos-help"> Pause during market chaos</label>
           <p id="market-chaos-help" class="small muted">Pauses automated entries for 45 minutes after a scheduled global stock-exchange open or close, and longer if sharp price swings continue.</p>
           <p id="market-chaos-status" class="small muted" role="status" hidden></p>
+          <form id="fgi-filter-form" class="signal-settings">
+            <label for="fgi-filter-mode">Fear &amp; Greed UP filter</label>
+            <select id="fgi-filter-mode"><option value="off">Off</option><option value="observe">Observe in Paper</option><option value="block">Block automated UP entries</option></select>
+            <label for="fgi-filter-threshold">Block at or below</label>
+            <div class="late-trend-size"><div class="field"><input id="fgi-filter-threshold" type="number" min="0" max="100" step="1" value="15" required></div><button type="submit" class="secondary">Save</button></div>
+            <p id="fgi-filter-status" class="small muted" role="status"></p>
+            <div id="fgi-observations" class="small muted"></div>
+            <p class="small muted">In Paper, Observe records actual trades without blocking. Block applies to automated UP buys and pauses them if the feed is unavailable or over 24 hours old. Existing orders are not cancelled. Requires a CoinGecko API key for updates.</p>
+          </form>
           <section id="hypervisor-panel" class="edge-card" hidden>
             <h3>Trade hypervisor</h3>
             <p id="hypervisor-reading" class="small"></p>

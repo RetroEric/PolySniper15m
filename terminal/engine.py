@@ -314,6 +314,7 @@ class Engine:
         self.recording = recording
         self.recording_failed = False
         self.clock = clock
+        self.sentiment_feed = None
         self.paper_scalp_guard = paper_scalp_guard
         self.late_trend_journal = late_trend_journal
         self.late_trend_comparison_market = late_trend_comparison_market
@@ -956,6 +957,33 @@ class Engine:
             if reason:
                 raise TradeError(reason)
 
+    def fgi_reading(self):
+        feed = self.sentiment_feed() if self.sentiment_feed else None
+        value = (feed.get("data") or {}).get("value") if feed else None
+        if (not feed or feed.get("status") not in {"Current", "Cached"}
+            or type(value) is not int or not 0 <= value <= 100):
+            return None
+        return value
+
+    def fgi_observations(self):
+        groups = {}
+        for row in self.state("paper")["blotter"]:
+            observation = row.get("fgi_observation")
+            if not observation:
+                continue
+            ident = (row["key"], row["source"], row["side"], observation["would_block"], observation["weak_trend"])
+            group = groups.setdefault(ident, {"market": ident[0], "strategy": ident[1], "side": ident[2],
+                                              "would_block": ident[3], "weak_trend": ident[4],
+                                              "exits": 0, "wins": 0, "pnl": D(0), "fees": D(0),
+                                              "peak": D(0), "drawdown": D(0)})
+            group["exits"] += 1
+            group["pnl"] += num(row["pnl"])
+            group["wins"] += num(row["pnl"]) > 0
+            group["peak"] = max(group["peak"], group["pnl"])
+            group["drawdown"] = max(group["drawdown"], group["peak"] - group["pnl"])
+            group["fees"] += num(row["fees"])
+        return list(groups.values())
+
     def validate(self, order):
         mode, slug = order["mode"], order["slug"]
         if order["action"] == "buy" and self.upgrade_pending:
@@ -963,6 +991,14 @@ class Engine:
         market, book = self.market_orderable(slug)
         now = self.clock()
         self.require_stable_strategy_entry(order, market, now)
+        settings = self.state(mode).get("fgi_filter", {})
+        if (order["action"] == "buy" and order["source"] in STRATEGIES and order["side"] == "UP"
+            and settings.get("enabled", False)):
+            value = self.fgi_reading()
+            if value is None:
+                raise TradeError("Fear & Greed unavailable or stale: UP entries paused")
+            if value <= settings.get("threshold", 15):
+                raise TradeError(f"Fear & Greed {value} is at or below the UP entry cutoff")
         if order["action"] == "buy" and (market_key(market) not in MARKET_KEYS
                                            or order["source"] in {"reversal", HOURLY_LATE_TREND}):
             raise TradeError("This market or strategy is retired for new entries")
@@ -1215,6 +1251,17 @@ class Engine:
         elif mode == "live" and order["action"] == "buy" and not approved:
             raise TradeError("Funded buys require an unexpired user approval")
         self.validate(order)
+        settings = self.state(mode).get("fgi_filter", {})
+        if mode == "paper" and order["action"] == "buy" and order["source"] in STRATEGIES and settings.get("observe"):
+            value = self.fgi_reading()
+            market = self.markets[order["slug"]]
+            history = self.reference[market["asset"]]
+            now = int(self.clock())
+            recent, past = history.get(now), history.get(now - 15)
+            weak = None if not recent or not past else num(recent["close"]) <= num(past["close"])
+            order["fgi_observation"] = {"value": value, "threshold": settings.get("threshold", 15),
+                                        "would_block": None if value is None else order["side"] == "UP" and value <= settings.get("threshold", 15),
+                                        "weak_trend": weak}
         self.state(mode)["orders"][order["id"]] = order
         order["state"] = "working" if mode == "paper" else "submitting"
         order["submitted_at"] = self.clock()
@@ -1403,6 +1450,8 @@ class Engine:
                     "qty": "0", "basis": "0", "entry_gross": "0", "source": order["source"], "high": "0",
                     "exits": order["exits"], "opened_at": self.clock(),
                 }
+                if order.get("fgi_observation") is not None:
+                    position["fgi_observation"] = order["fgi_observation"]
                 if mode == "paper" and order.get("hypervisor"):
                     position["hypervisor"] = True
                 if order.get("scalp_profile"):
@@ -1413,6 +1462,9 @@ class Engine:
                     position["late_trend_slow_reversal"] = True
                 if mode == "paper" and order.get("late_trend_hedge"):
                     position["late_trend_hedge"] = True
+            if position.get("fgi_observation") and order.get("fgi_observation") != position["fgi_observation"]:
+                # A scaled-in position can contain fills from different regimes.
+                position["fgi_observation"] = {"value": None, "threshold": None, "would_block": None, "weak_trend": None}
             position["qty"] = str(num(position["qty"]) + quantity)
             position["basis"] = str(num(position["basis"]) + gross + fees)
             position["entry_gross"] = str(num(position["entry_gross"]) + gross)
@@ -1445,6 +1497,7 @@ class Engine:
             "qty": str(quantity), "entry": str(entry), "exit": str(gross / quantity),
             "fees": str(basis - entry * quantity + fees), "pnl": str(gross - fees - basis),
             "source": position["source"], "reason": reason,
+            **({"fgi_observation": position["fgi_observation"]} if "fgi_observation" in position else {}),
             "held_seconds": round(max(0, closed_at - opened_at), 2) if opened_at is not None else None,
         })
         state["cash"] = str(num(state["cash"]) + gross - fees)

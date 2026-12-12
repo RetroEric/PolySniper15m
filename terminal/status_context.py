@@ -137,6 +137,10 @@ def news_items(payload):
     return unique
 
 
+SENTIMENT_INTERVAL = 12 * 60 * 60
+SENTIMENT_MAX_AGE = 24 * 60 * 60
+
+
 class StatusContext:
     def __init__(self, conn, clock, demo=False):
         self.conn = conn
@@ -164,6 +168,16 @@ class StatusContext:
     def cached(self, name, freshness):
         row = self.conn.execute("SELECT fetched, payload FROM status_feeds WHERE name = ?", (name,)).fetchone()
         fetched, data = (row[0], json.loads(row[1])) if row else (None, None)
+        if name == "sentiment":
+            age = self.clock() - fetched if fetched is not None else None
+            usable = row and -5 <= age <= SENTIMENT_MAX_AGE and not self.demo
+            if usable:
+                status = "Cached" if name in self.failures or not self.configured(name) else "Current"
+            else:
+                status = ("Offline" if self.demo else "Stale" if row else
+                          "Setup required" if not self.configured(name) else
+                          "Unavailable" if name in self.failures else "Loading")
+            return {"status": status, "fetched": fetched, "data": data}
         status = "Offline" if self.demo else "Setup required" if not self.configured(name) else "Loading"
         if status == "Loading":
             if row:
@@ -209,8 +223,18 @@ class StatusContext:
             now = self.clock()
             name = f"jewish:{datetime.fromtimestamp(now, ET):%Y-%m}" if provider == "jewish" else provider
             cached = self.cached(name, interval + 30)
+            if provider == "sentiment":
+                last = self.conn.execute("SELECT fetched FROM status_feeds WHERE name = ?", ("sentiment_attempt",)).fetchone()
+                # Older installations have no attempt record. Their last success was also an attempt.
+                last_attempt = last[0] if last else cached["fetched"]
+                if last_attempt is not None and now - last_attempt < SENTIMENT_INTERVAL:
+                    await asyncio.sleep(min(SENTIMENT_INTERVAL - (now - last_attempt), 300))
+                    continue
+                with self.conn:
+                    self.conn.execute("INSERT OR REPLACE INTO status_feeds VALUES (?, ?, ?)",
+                                      ("sentiment_attempt", now, "{}"))
             age = now - cached["fetched"] if cached["fetched"] is not None else interval
-            if name not in self.failures and age < interval:
+            if provider != "sentiment" and name not in self.failures and age < interval:
                 await asyncio.sleep(min(interval - age, 300))
                 continue
             try:
@@ -224,7 +248,7 @@ class StatusContext:
             except (httpx.HTTPError, ValueError, KeyError, TypeError):
                 # Provider errors can include signed URLs. Store only the health state.
                 self.failures.add(name)
-                await asyncio.sleep(delay)
+                await asyncio.sleep(min(SENTIMENT_INTERVAL, 300) if provider == "sentiment" else delay)
                 delay = min(delay * 2, 300)
 
     def snapshot(self):
@@ -244,4 +268,4 @@ class StatusContext:
         return {"now": now, "month": month, "sessions": session_windows(now), "jewish": jewish,
                 "nyse_coverage": NYSE_END.isoformat(), "fed_coverage": FED_END.isoformat(),
                 "events": sorted(events, key=lambda row: (row["date"], row["category"])),
-                "sentiment": self.cached("sentiment", 3630), "news": self.cached("news", 330)}
+                "sentiment": self.cached("sentiment", SENTIMENT_MAX_AGE), "news": self.cached("news", 330)}

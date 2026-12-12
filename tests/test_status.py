@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from terminal import status
 from terminal.app import create_app
@@ -173,4 +174,49 @@ def test_context_cache_recovers_without_replacing_good_data(tmp_path, monkeypatc
     assert ny["active"] and ny["next"] == early_close.replace(hour=13, minute=0).timestamp()
     sunday = datetime(2026, 12, 6, 19, 0, tzinfo=ET)
     assert session_windows(sunday.timestamp())[0]["active"]
+    engine.ledger.conn.close()
+
+
+def test_sentiment_poll_limit_survives_failure_and_restart(tmp_path, monkeypatch):
+    now = [NOW]
+    engine = make_engine(tmp_path, now)
+    monkeypatch.setenv("COINGECKO_DEMO_API_KEY", "test-key")
+    calls = []
+
+    def respond(request):
+        calls.append(now[0])
+        if len(calls) == 1:
+            return httpx.Response(200, json={"data": {"fear_and_greed_index": {"value": 15, "sentiment": "extreme_fear"}}})
+        return httpx.Response(503)
+
+    class Stop(Exception):
+        pass
+
+    async def stop(_seconds):
+        raise Stop
+
+    async def run_once():
+        ctx = StatusContext(engine.ledger.conn, engine.clock)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr("terminal.status_context.asyncio.sleep", stop)
+                with pytest.raises(Stop):
+                    await ctx.run(client, "sentiment", 43200)
+        return ctx
+
+    ctx = asyncio.run(run_once())
+    assert len(calls) == 1 and ctx.snapshot()["sentiment"]["status"] == "Current"
+    now[0] += 100
+    asyncio.run(run_once())
+    assert len(calls) == 1
+    now[0] = NOW + 43200
+    ctx = asyncio.run(run_once())
+    assert len(calls) == 2 and ctx.snapshot()["sentiment"]["status"] == "Cached"
+    now[0] += 100
+    asyncio.run(run_once())
+    assert len(calls) == 2
+    now[0] = NOW + 86400
+    assert ctx.snapshot()["sentiment"]["status"] == "Cached"
+    now[0] += 1
+    assert ctx.snapshot()["sentiment"]["status"] == "Stale"
     engine.ledger.conn.close()
