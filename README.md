@@ -22,7 +22,7 @@ For the offline walkthrough, run `./run.sh --demo` and open [Demo](http://127.0.
 
 ### Web upgrades
 
-Run PolySniper15m from a Git clone with `origin` set to the PolySniper15m GitHub repository. The server account needs write access to the clone's Git directory and the instance data directory, read access to GitHub through a Git credential helper or SSH agent, and `git`, `uv`, and `npm` on its PATH. For a source-archive installation, launch a clone with the same `--data-dir` and credential settings to enable web upgrades.
+Run PolySniper15m from a Git clone with `origin` set to the PolySniper15m GitHub repository. The server account needs write access to the clone's Git directory and the instance data directory, network access to GitHub, and `git`, `uv`, and `npm` on its PATH. The public HTTPS clone can fetch updates without a GitHub login. If your origin uses SSH, configure a key or agent for the server account. For a source-archive installation, launch a clone with the same `--data-dir` and credential settings to enable web upgrades.
 
 The worker checks GitHub's `main` branch at startup and every 24 hours. Use **Check for Updates** in the upper right to check immediately. The update dialog lets you skip that revision or ask for a reminder in 24 hours. Either choice still allows a manual check.
 
