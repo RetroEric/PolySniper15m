@@ -46,7 +46,10 @@ RANGE_LOOKBACK, RANGE_MAX_HOLD, RANGE_CLOSE_BUFFER = 30, 45, 40
 RANGE_MIN_MOVE, RANGE_MAX_TARGET = D(".08"), D(".55")
 SNIPE, SNIPE_TAKE_PROFIT = "snipe", "Snipe take profit"
 SNIPE_REVERSAL, SNIPE_FAST_REVERSAL = "Snipe reversal", "Snipe high-velocity reversal"
-SNIPE_EXIT_SOURCES = {SNIPE_TAKE_PROFIT, SNIPE_REVERSAL, SNIPE_FAST_REVERSAL}
+SNIPE_TRIMS = {SNIPE_REVERSAL, SNIPE_FAST_REVERSAL}
+SNIPE_RETEST, SNIPE_CONTINUE = "Snipe retest", "Snipe continued decline"
+SNIPE_EXIT_SOURCES = {SNIPE_TAKE_PROFIT, *SNIPE_TRIMS, SNIPE_RETEST, SNIPE_CONTINUE}
+SNIPE_CONTINUATION_DROP = D(".03")
 SNIPE_MIN_CHANCE, SNIPE_TAKE_PRICE, SNIPE_MIN_NET = D(".65"), D(".85"), D(".05")
 SNIPE_REVERSAL_PRICE, SNIPE_FAST_PRICE = D(".35"), D(".50")
 SNIPE_CLOSE_BUFFER = 10
@@ -95,6 +98,16 @@ MARKET_CHAOS_SWING_BPS = 8
 
 def et_date(timestamp):
     return datetime.fromtimestamp(timestamp, ET).date()
+
+
+def snipe_trim_size(position, market):
+    qty = num(position["qty"])
+    step, minimum = num(market["step"]), num(market["minimum"])
+    if "snipe_trim_left" in position:
+        left = num(position["snipe_trim_left"])
+        return left if minimum <= left <= qty - minimum else D(0)
+    half = floor_step(qty / 2, step)
+    return half if min(half, qty - half) >= minimum else floor_step(qty, step)
 
 
 def fee(quantity, price):
@@ -1097,6 +1110,8 @@ class Engine:
                 plan = self.snipe_exit_plan(mode, position, market, book, now)
                 if order["kind"] != "immediate" or not plan or plan[:2] != (order["source"], limit):
                     raise TradeError("Snipe exit needs a fresh qualifying signal and executable bid at the sell limit")
+                if order["source"] in SNIPE_TRIMS and quantity != snipe_trim_size(position, market):
+                    raise TradeError("Snipe reversal size changed")
                 order["send_by"] = min(order["expiry"], plan[2])
             elif order["source"] == volatility.SOURCE:
                 self.validate_volatility_exit(order, position, market, book)
@@ -1508,6 +1523,10 @@ class Engine:
             position["entry_gross"] = str(num(position["entry_gross"]) + gross)
             state["cash"] = str(num(state["cash"]) - gross - fees)
         else:
+            if order["source"] in SNIPE_TRIMS and position and quantity > 0:
+                left = num(position.get("snipe_trim_left", order["qty"]))
+                position["snipe_trim_left"] = str(max(D(0), left - quantity))
+                position.setdefault("snipe_first_exit", str(gross / quantity))
             if order["source"] in {"Slow-reversal trim", "Slow-reversal exit"}:
                 if (not position or quantity > num(position["qty"])
                     or num(position.get("slow_trim_filled", "0")) + quantity > num(position.get("slow_trim_target", "0"))):
@@ -2449,6 +2468,14 @@ class Engine:
             limit = ceil_step(num(target), tick)
             if executable(limit):
                 return SNIPE_TAKE_PROFIT, limit, deadline
+        first = position.get("snipe_first_exit")
+        if first is not None:
+            qty, basis = num(position["qty"]), num(position["basis"])
+            limit = ceil_step(basis / qty, tick)
+            while limit < 1 and qty * limit - fee(qty, limit) < basis:
+                limit += tick
+            if limit < 1 and executable(limit):
+                return SNIPE_RETEST, limit, deadline
         if not market.get("target"):
             return None
         history = self.reference[market["asset"]]
@@ -2457,6 +2484,15 @@ class Engine:
             return None
         deadline = min(deadline, latest + 2)
         bid = next((price for price, size in bids if size > 0), D(0))
+        if first is not None:
+            floor = ceil_step(SNIPE_REVERSAL_PRICE, tick)
+            if (bid < num(first) and bid <= max(floor, num(first) - SNIPE_CONTINUATION_DROP)
+                    and executable(floor)
+                    and (late_trend_slow_detected(market, position, history, now, bid)
+                         or late_trend_rug_detected(market, position, history, now, bid))):
+                return SNIPE_CONTINUE, floor, deadline
+            if not snipe_trim_size(position, market):
+                return None
         limit = ceil_step(SNIPE_FAST_PRICE, tick)
         if executable(limit) and late_trend_rug_detected(market, position, history, now, bid):
             return SNIPE_FAST_REVERSAL, limit, deadline
@@ -2676,7 +2712,10 @@ class Engine:
                 draft["limit"] = snipe_limit
             elif trigger == "Take profit" and ("scalp_opened_at" in position or position["source"] == MANUAL_DESK):
                 draft["limit"] = position["exits"]["take"]
-            order = self.draft(draft, source=trigger, sell_quantity=hedge[1] if hedge else slow_qty)
+            sell_qty = hedge[1] if hedge else slow_qty
+            if trigger in SNIPE_TRIMS:
+                sell_qty = snipe_trim_size(position, market)
+            order = self.draft(draft, source=trigger, sell_quantity=sell_qty)
             if trigger == hypervisor.STOP:
                 order.update(trigger=trigger, trigger_bid=risk_bid, hypervisor_reason=risk_stop)
             if position["source"] == HOURLY_LATE_TREND:

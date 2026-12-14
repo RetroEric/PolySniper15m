@@ -783,7 +783,7 @@ function renderSignals() {
           : legacyLateTrend ? `${earlyTest ? 'Test opens at 7:00' : 'Opens at 5:00'} · Closes at 3:00 left · Below 98¢`
             : `9:00 to 3:00 left · 99% estimate · ${dip}`;
       const timing = name === 'late_trend' ? `<small>${window}</small>`
-        : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 85¢ target · 35¢ reversal floor · 50¢ fast reversal floor</small>' : '';
+        : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' : '';
       const sizing = signal?.late_trend_sizing;
       const signalText = signal
         ? [signal.side, signal.confidence == null ? ''

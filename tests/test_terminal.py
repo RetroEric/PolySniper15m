@@ -1407,7 +1407,50 @@ def test_paper_snipe_reversal_requires_confirmation_and_bid_floor(rig, side, fas
             source, floor = "Snipe reversal", D(".35")
         [sale] = state["orders"].values()
         assert sale["source"] == source and D(sale["limit"]) == floor
-        assert D(state["blotter"][0]["exit"]) >= floor and not state["positions"]
+        assert D(state["blotter"][0]["exit"]) >= floor
+        assert D(sale["qty"]) == D(position["qty"]) == 5
+        now[0] += 6
+        slow_readings(engine, now[0], side)
+        await tick(*((".50", ".52") if fast else (".37", ".39")))
+        assert len(state["orders"]) == 1
+        now[0] += 6
+        if fast:
+            slow_readings(engine, now[0], side)
+            await tick(".47", ".49")
+            assert state["blotter"][-1]["reason"] == "Snipe continued decline"
+        else:
+            await tick(".68", ".70")
+            assert len(state["orders"]) == 1
+            now[0] += 6
+            await tick(".69", ".71")
+            assert state["blotter"][-1]["reason"] == "Snipe retest"
+            assert D(state["blotter"][-1]["pnl"]) >= 0
+        assert not state["positions"]
+
+    asyncio.run(workflow())
+
+
+def test_snipe_partial_trim_retries_only_outstanding_half(rig):
+    engine, _, now = rig
+    slug = "btc-15-test"
+    state = engine.state("paper")
+    position = slow_position(engine, engine.markets[slug], now[0], qty="7.36")
+    position.update(source="snipe", exits={"take": ".85"})
+
+    async def workflow():
+        for size, remaining in [("1", "6.36"), ("20", "3.68"), ("20", "3.68")]:
+            now[0] += 6
+            slow_readings(engine, now[0])
+            snipe_book(engine, bid=".37", ask=".39", size=size)
+            await engine.maintain()
+            assert D(position["qty"]) == D(remaining)
+        assert [D(o["qty"]) for o in state["orders"].values()] == [D("3.68"), D("2.68")]
+        now[0] += 6
+        slow_readings(engine, now[0])
+        snipe_book(engine, bid=".35", ask=".37")
+        await engine.maintain()
+        assert not state["positions"]
+        assert state["blotter"][-1]["reason"] == "Snipe continued decline"
 
     asyncio.run(workflow())
 
