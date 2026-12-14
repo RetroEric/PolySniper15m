@@ -99,7 +99,7 @@ class MockVenue:
 
 @pytest.fixture
 def rig(tmp_path, request):
-    now = [START + 30]
+    now = [START if getattr(request, "param", None) == "round_open" else START + 30]
     sdk = MockVenue()
     engine = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
     # Existing strategy scenarios isolate their own entry rules from the chaos pause.
@@ -1316,7 +1316,7 @@ def snipe_book(engine, side="UP", *, bid=".64", ask=".66", **kwargs):
 
 
 @pytest.mark.parametrize("asset,side", [("BTC", "UP"), ("ETH", "DOWN")])
-def test_paper_snipe_waits_from_enable_and_sells_remaining_at_target_or_better(rig, asset, side):
+def test_paper_snipe_enters_on_enable_and_sells_remaining_at_target_or_better(rig, asset, side):
     engine, sdk, now = rig
     now[0] = START + 180
     slug = f"{asset.lower()}-15-test"
@@ -1334,11 +1334,6 @@ def test_paper_snipe_waits_from_enable_and_sells_remaining_at_target_or_better(r
         assert state["orders"] == {}
 
         engine.set_paper_strategy("snipe", True)
-        for _ in range(9):
-            now[0] += 1
-            snipe_book(engine, side, slug=slug)
-            await engine.maintain()
-        assert state["orders"] == {}
 
         now[0] += 1
         snipe_book(engine, side, slug=slug)
@@ -1418,9 +1413,10 @@ def test_paper_snipe_reversal_requires_confirmation_and_bid_floor(rig, side, fas
 
 
 @pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("rig", ["round_open"], indirect=True)
 def test_snipe_retries_an_expired_entry_once_after_a_new_quote(rig, monkeypatch, mode):
     engine, sdk, now = rig
-    now[0] = START + 168
+    now[0] = START + 8
     state = engine.state(mode)
     match = engine.paper_match
 
@@ -1446,10 +1442,12 @@ def test_snipe_retries_an_expired_entry_once_after_a_new_quote(rig, monkeypatch,
             snipe_book(engine)
             await engine.maintain()
             now[0] += 1
-        assert now[0] == START + 180 and not state["orders"] and not sdk.sent
+        assert now[0] == START + 20 and not state["orders"] and not sdk.sent
         snipe_book(engine, bid=".77", ask=".79")
         await engine.maintain()
         assert not state["orders"]  # Less than 5¢ estimated net at the target.
+        assert not any("snipe" in event["message"].lower() and "Skipped" in event["message"]
+                       for event in state["events"])
         now[0] += 1
         snipe_book(engine)
         await engine.maintain()
@@ -1466,47 +1464,35 @@ def test_snipe_retries_an_expired_entry_once_after_a_new_quote(rig, monkeypatch,
     asyncio.run(workflow())
 
 
-@pytest.mark.parametrize("interruption", ["dip", "side change", "cached book"])
-def test_snipe_restarts_ten_second_hold_after_interrupted_quotes(rig, interruption):
+@pytest.mark.parametrize("invalid", ["dip", "stale"])
+@pytest.mark.parametrize("rig", ["round_open"], indirect=True)
+def test_snipe_accepts_first_fresh_qualifying_quote(rig, invalid):
     engine, _, now = rig
-    now[0] = START + 180
-    state = engine.state("paper")
+    now[0] = START + 20
     engine.set_paper_strategy("snipe", True)
 
     async def workflow():
-        for _ in range(8):
-            snipe_book(engine)
-            await engine.maintain()
-            now[0] += 1
-        if interruption == "cached book":
-            stamp = now[0] - 1
-            for _ in range(10):
-                snipe_book(engine, stamp=stamp, observed=now[0])
-                await engine.maintain()
-                now[0] += 1
+        if invalid == "dip":
+            snipe_book(engine, bid=".63", ask=".65")
         else:
-            if interruption == "dip":
-                snipe_book(engine, bid=".63", ask=".65")
-            else:
-                snipe_book(engine, "DOWN")
-            now[0] += 1
-        for _ in range(10):
-            snipe_book(engine)
-            await engine.maintain()
-            now[0] += 1
-        assert not state["orders"]
-
-        snipe_book(engine)
+            snipe_book(engine, stamp=now[0] - 4, observed=now[0])
         await engine.maintain()
-        assert len(state["orders"]) == 1
+        assert not engine.state("paper")["orders"]
+        now[0] += 0.25
+        snipe_book(engine, "DOWN")
+        await engine.maintain()
+        [entry] = engine.state("paper")["orders"].values()
+        assert entry["side"] == "DOWN"
 
     asyncio.run(workflow())
 
 
+
 @pytest.mark.parametrize("change", [None, "chance", "offer"])
+@pytest.mark.parametrize("rig", ["round_open"], indirect=True)
 def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
     engine, sdk, now = rig
-    now[0] = START + 166
+    now[0] = START + 6
     state = engine.state("live")
 
     async def preview(order, *, manual):
@@ -1534,7 +1520,7 @@ def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
             now[0] += 1
             snipe_book(engine)
             await engine.maintain()
-        assert now[0] == START + 179 and not sdk.previews and not sdk.sent and not state["orders"]
+        assert now[0] == START + 19 and not sdk.previews and not sdk.sent and not state["orders"]
         now[0] += 1
         snipe_book(engine)
         await engine.maintain()

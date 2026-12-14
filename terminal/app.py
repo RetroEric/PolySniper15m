@@ -563,12 +563,14 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
                     await engine.maintain()
                     engine.maintenance_seen = engine.clock()
 
-                tasks.append(asyncio.create_task(feeds.cycle(engine, maintain_with_heartbeat, "Trade worker", 0.7)))
+                tasks.append(asyncio.create_task(feeds.cycle(engine, maintain_with_heartbeat, "Trade worker",
+                                                             lambda: 0.25 if engine.snipe_enabled() else 0.7)))
                 if demo:
                     tasks.append(asyncio.create_task(feeds.cycle(engine, lambda: feeds.demo_tick(engine), "Demo", 1)))
                 else:
                     loops = [(lambda key=k: feeds.discover(engine, key), "Market discovery", 3) for k in MARKET_KEYS]
-                    loops += [(lambda key=k: feeds.book(engine, key), f"{k} book", 2) for k in MARKET_KEYS]
+                    loops += [(lambda key=k: feeds.book(engine, key), f"{k} book",
+                               lambda key=k: 1 if engine.snipe_enabled(key) else 2) for k in MARKET_KEYS]
                     loops += [(lambda: feeds.references(engine), "Reference prices", 1),
                               (lambda: feeds.retired_books(engine), "Books for retired positions", 2),
                               (lambda: feeds.relay_pull(engine), "Alert relay", 4)]

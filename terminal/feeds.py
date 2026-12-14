@@ -15,18 +15,19 @@ log = logging.getLogger("roundline")
 
 
 async def cycle(engine, lookup, label, every, *, error_interval=None):
-    delay = every
+    interval = every if callable(every) else lambda: every
+    delay = interval()
     while True:
         try:
             await lookup()
-            delay = every
+            delay = interval()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.debug("%s waiting: %s", label, exc)
             if error_interval:
                 engine.feed_note = f"{label} delayed"
-            delay = min(error_interval or 20, max(every, delay * 2))
+            delay = min(error_interval or 20, max(interval(), delay * 2))
         await asyncio.sleep(delay)
 
 
