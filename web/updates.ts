@@ -47,15 +47,18 @@ export function setupUpdates(
     let summary = status?.checking || !status ? 'Checking GitHub…' :
       status.check_error || (available ? 'A new version of PolySniper15m is available.' : 'PolySniper15m is up to date.');
 
-    if (available && !busy()) heading = 'Update available';
+    if (available && !busy()) {
+      heading = 'Update available';
+      detail += ' Open and unsettled positions are preserved. Automated exits are unavailable during restart. Paper bots and funded automation restart paused.';
+    }
     if (waiting) {
-      heading = 'Waiting for trades';
-      summary = 'New entries are paused. The upgrade starts automatically once all managed positions and orders are resolved.';
+      heading = 'Waiting for orders';
+      summary = 'New entries are paused. The upgrade starts automatically once all active or unresolved orders clear. Positions can stay open.';
       const counts = (['paper', 'live'] as const).map(mode => {
         const exposure = status?.blockers[mode];
         return exposure && `${mode === 'paper' ? 'Paper' : 'Funded'} · ${exposure.positions} open or unsettled, ${exposure.orders} active or unresolved orders`;
       }).filter(Boolean);
-      detail = counts.join(' | ') + ' You can return to the terminal to close positions or cancel working orders.';
+      detail = counts.join(' | ') + ' You can return to the terminal to review working orders.';
     } else if (status?.phase === 'preparing') {
       heading = 'Preparing upgrade';
       summary = 'Building the new version and backing up the trade ledger. The worker will restart and sign you out.';

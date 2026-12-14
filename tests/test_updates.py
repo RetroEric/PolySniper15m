@@ -53,7 +53,7 @@ def test_update_checks_and_revision_specific_reminders(tmp_path, monkeypatch):
         engine.ledger.conn.close()
 
 
-def test_upgrade_waits_for_both_modes_and_reconciled_orders_then_restarts(tmp_path, monkeypatch):
+def test_upgrade_preserves_open_and_unsettled_positions_but_waits_for_orders(tmp_path, monkeypatch):
     db = tmp_path / "demo.sqlite"
     source = updates.UpdateSource(tmp_path, db)
     service = updates.Updates(source, installed=INSTALLED)
@@ -63,6 +63,8 @@ def test_upgrade_waits_for_both_modes_and_reconciled_orders_then_restarts(tmp_pa
     salt = bytes(16)
     credentials = {"salt": salt.hex(), "hash": auth.password_hash(password, salt).hex()}
     engine.state("paper")["positions"] = {"paper-round": {"end": 0, "display_hidden": True}}
+    engine.state("live")["positions"] = {"open-round": {"end": 4102444800}}
+    engine.state("paper")["orders"] = {"pending": {"state": "working", "slug": "paper-round"}}
     engine.state("live")["orders"] = {"uncertain": {"state": "uncertain", "slug": "funded-round"}}
     engine.running["snipe"] = True
     engine.live_armed = True
@@ -100,8 +102,8 @@ def test_upgrade_waits_for_both_modes_and_reconciled_orders_then_restarts(tmp_pa
             assert (await client.post(start, json={"revision": NEXT}, headers=headers)).status_code == 409
             first = await client.post(start, json=data, headers=headers)
             assert first.status_code == 202
-            assert first.json()["blockers"] == {"paper": {"positions": 1, "orders": 0},
-                                                "live": {"positions": 0, "orders": 1}}
+            assert first.json()["blockers"] == {"paper": {"positions": 1, "orders": 1},
+                                                "live": {"positions": 1, "orders": 1}}
             assert engine.upgrade_pending
             for mode in ("paper", "live"):
                 with pytest.raises(TradeError, match="upgrade is pending"):
@@ -112,12 +114,14 @@ def test_upgrade_waits_for_both_modes_and_reconciled_orders_then_restarts(tmp_pa
 
             assert (await client.post(start, json=data, headers=headers)).status_code == 202
             async with engine.lock:
-                engine.state("paper")["positions"].clear()
+                engine.state("paper")["orders"]["pending"]["state"] = "canceled"
             await asyncio.sleep(0)
             assert not prepared and not releases
             assert (await client.get("/api/updates")).json()["phase"] == "waiting"
             async with engine.lock:
                 engine.state("live")["orders"]["uncertain"]["state"] = "canceled"
+                for mode in ("paper", "live"):
+                    engine.ledger.save(mode)
             await asyncio.wait_for(service.job, timeout=3)
             assert prepared == [(INSTALLED, TARGET)] and releases == [tmp_path / "candidate"]
             assert not any(engine.running.values()) and not engine.live_armed
@@ -127,6 +131,13 @@ def test_upgrade_waits_for_both_modes_and_reconciled_orders_then_restarts(tmp_pa
         asyncio.run(workflow())
     finally:
         engine.ledger.conn.close()
+
+    reopened = Ledger(db)
+    try:
+        assert reopened.data["paper"]["positions"] == {"paper-round": {"end": 0, "display_hidden": True}}
+        assert reopened.data["live"]["positions"] == {"open-round": {"end": 4102444800}}
+    finally:
+        reopened.conn.close()
 
 
 def init_git(cwd, *args):

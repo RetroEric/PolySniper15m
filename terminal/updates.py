@@ -279,7 +279,7 @@ class Updates:
 
     def cancel(self, engine):
         if self.phase != "waiting":
-            raise UpdateError("An upgrade can be canceled while it is waiting for trades.")
+            raise UpdateError("An upgrade can be canceled while it is waiting for orders.")
         self.job.cancel()
         self.phase = "idle"
         engine.upgrade_pending = False
@@ -289,7 +289,7 @@ class Updates:
             release = None
             while True:
                 async with engine.lock:
-                    if any(counts["orders"] or counts["positions"] for counts in self.blockers(engine).values()):
+                    if any(counts["orders"] for counts in self.blockers(engine).values()):
                         self.phase = "waiting"
                     elif release is None:
                         self.phase = "preparing"
