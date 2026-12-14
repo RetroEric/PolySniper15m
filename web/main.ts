@@ -2,6 +2,7 @@ import './styles.css';
 import { readCheckbox, rememberCheckbox, saveCheckbox } from './checkbox-cookies';
 import { parseMreaObservation, type MreaObservation } from './mrea-observations';
 import { setupUpdates } from './updates';
+import { setupManualDesk } from './manual-desk';
 import {
   AreaSeries, CandlestickSeries, ColorType, CrosshairMode, LineStyle, createChart,
   type IPriceLine, type UTCTimestamp,
@@ -10,7 +11,7 @@ import {
 type Mode = 'paper' | 'live';
 type Side = 'UP' | 'DOWN';
 type Kind = 'immediate' | 'limit';
-const strategyLabels = { snipe: 'Snipe', scalp: 'Scalping (experimental)', range_scalp: 'Range Scalping (experimental)', late_trend: 'Late Trend (experimental)' } as const;
+const strategyLabels = { late_trend: 'Late Trend (experimental)', snipe: 'Snipe (experimental)', scalp: 'Scalping (experimental)', range_scalp: 'Range Scalping (experimental)' } as const;
 type Strategy = keyof typeof strategyLabels;
 type Cash = string | number | null;
 type Exits = { stop?: Cash; take?: Cash; trail?: Cash; timed?: number };
@@ -20,7 +21,7 @@ const volatilityFields = ['short_seconds', 'baseline_seconds', 'spike_multiplier
 type VolatilitySettings = { enabled: boolean } & Record<typeof volatilityFields[number], number>;
 type VolatilityReading = { ratio?: number | null; adverse_bps?: number | null; count?: number; bid?: Cash; quantity?: Cash };
 type VolatilityStatus = VolatilityReading & { status: string; reason: string };
-type Position = { key: string; side: Side; slug: string; qty: Cash; basis: Cash; mark: Cash; pending: boolean; exit_bid?: Cash; settlement?: { status: string; detail: string } | null; exits: Exits; late_trend_rug_test?: boolean; rug_cashout_at?: number; volatility?: VolatilityStatus | null };
+type Position = { source: string; key: string; side: Side; slug: string; qty: Cash; basis: Cash; mark: Cash; pending: boolean; exit_bid?: Cash; settlement?: { status: string; detail: string } | null; exits: Exits; late_trend_rug_test?: boolean; rug_cashout_at?: number; volatility?: VolatilityStatus | null };
 type LateTrendSizing = { enabled: boolean; confidence: Cash; fraction: Cash; base_budget: Cash; budget: Cash };
 type Order = { id: string; slug: string; key: string; side: Side; mode: Mode; action: 'buy' | 'sell'; kind: Kind; limit: Cash; qty: Cash; filled: Cash; state: string; message: string; expiry: number; exits: Exits; source: string; end: number; submitted_at?: number; automation_id?: string; late_trend_sizing?: LateTrendSizing; volatility?: VolatilityReading; trigger?: string; trigger_bid?: Cash; hypervisor?: { stage: string; budget: Cash; round_budget: Cash }; hypervisor_reason?: string; decision?: { max_spread?: Cash; edge_check?: { edge: Cash } } };
 type Preview = { token: string; deadline: number; order: Order; estimated_gross: Cash; estimated_qty: Cash; estimated_fee: Cash; venue_fee: Cash };
@@ -179,6 +180,12 @@ let editingVolatility = false;
 let savingPaperKnn = false;
 let editingPaperKnn = false;
 const mreaStorage = 'roundline.mrea-observations.v1';
+const manualDesk = setupManualDesk({
+  context: () => ({ mode, key, state,
+    fresh: !sessionUnavailable && !feedInterrupted && receivedAt > 0 && Date.now() - receivedAt < 5000,
+    now: state ? state.now + (Date.now() - receivedAt) / 1000 : Date.now() / 1000 }),
+  api, refresh, changeMode,
+});
 
 const chart = createChart($('chart'), {
   autoSize: true,
@@ -326,6 +333,7 @@ function updateStatus() {
 }
 
 function tick() {
+  manualDesk.render();
   const now = state ? state.now + (Date.now() - receivedAt) / 1000 : Date.now() / 1000;
   text('clock', `${time(now)} ET`);
   text('countdown', countdown(state?.market?.end, now));
@@ -552,7 +560,7 @@ function renderPositions() {
   const autoCashOutPrice = state?.auto_cash_out_price;
   $('auto-cash-out-note').hidden = autoCashOutPrice == null;
   text('auto-cash-out-note', autoCashOutPrice == null ? '' :
-    `Positions automatically attempt to cash out at ${cents(autoCashOutPrice)} or higher when a fresh bid is available. Late Trend positions may hold when the reference price is sufficiently favorable.`);
+    `Strategy and legacy positions automatically attempt to cash out at ${cents(autoCashOutPrice)} or higher when a fresh bid is available. Manual desk positions use their selected rules. Late Trend positions may hold when the reference price is sufficiently favorable.`);
   text('position-count', `${positions.length} OPEN`);
   const current = positions.find(position => position.slug === state?.market?.slug);
   const existingScope = `${mode}:${key}:${current?.slug ?? 'draft'}`;
@@ -941,11 +949,14 @@ function renderSettings() {
   $('trade-limits-form').hidden = !supportsLimits;
   $('funded-allocation-field').hidden = mode !== 'live';
   input('funded-allocation').disabled = mode !== 'live' || savingTradeLimits;
+  $('funded-exposure-limit-field').hidden = mode !== 'live';
+  input('funded-exposure-limit').disabled = mode !== 'live' || savingTradeLimits;
   input('per-buy-limit').disabled = savingTradeLimits;
   $<HTMLButtonElement>('save-trade-limits').disabled = savingTradeLimits;
   if (!tradeLimitsDirty && state && supportsLimits) {
     input('per-buy-limit').value = String(state.per_order_limit);
     input('funded-allocation').value = String(state.funded_allocation);
+    input('funded-exposure-limit').value = String(state.exposure_limit);
   }
   const dailyLoss = state?.stats.daily_loss_limit;
   text('daily-loss-label', `${mode === 'paper' ? 'Paper' : 'Funded'} daily loss limit`);
@@ -1242,7 +1253,7 @@ input('automation-late-trend-start').addEventListener('input', renderFundedStrat
 input('automation-late-trend-start-auto').addEventListener('change', renderFundedStrategyOptions);
 $('automation-setup').addEventListener('click', () => {
   for (const option of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
-    option.checked = option.value === 'snipe' && state?.strategies.snipe != null;
+    option.checked = option.value === 'late_trend';
   }
   input('automation-consent').checked = false;
   resetSessionLimit('automation-max-orders');
@@ -1508,7 +1519,7 @@ $('trade-limits-form').addEventListener('submit', event => {
   event.preventDefault();
   if (savingTradeLimits || state?.funded_allocation == null) return;
   const settings = { mode, per_buy: input('per-buy-limit').value,
-    ...(mode === 'live' ? { allocation: input('funded-allocation').value } : {}) };
+    ...(mode === 'live' ? { allocation: input('funded-allocation').value, exposure_limit: input('funded-exposure-limit').value } : {}) };
   savingTradeLimits = true;
   renderSettings();
   void command('/api/trade-limits', settings).then(() => {

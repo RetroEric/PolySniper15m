@@ -58,6 +58,7 @@ from .engine import (
     LATE_TREND_STABLE_SECONDS,
     MARKET_KEYS,
     MAX_FUNDED_PER_BUY,
+    MAX_FUNDED_EXPOSURE,
     MAX_LATE_TREND_START,
     MAX_STRATEGY_SPREAD,
     RETIRED_MARKET_KEYS,
@@ -136,6 +137,26 @@ class Confirm(Strict):
     token: str = Field(min_length=20, max_length=80)
 
 
+class ManualDraft(Strict):
+    mode: Mode
+    slug: VenueId
+    side: Literal["UP", "DOWN"]
+    action: Literal["buy", "sell"]
+    amount: Literal["2", "5", "10"]
+    kind: Literal["immediate", "limit"] = "immediate"
+    limit: Probability | None = None
+    cashout: Literal["0.80", "0.85", "0.90", "0.95", "0.99"] | None = None
+    rug_guard: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def order_terms(self):
+        if (self.kind == "limit") != (self.limit is not None):
+            raise ValueError("Only a limit order requires an explicit price")
+        if self.action == "sell" and (self.cashout is not None or self.rug_guard):
+            raise ValueError("Attach exit rules to buys, or update the held position")
+        return self
+
+
 class Gate(Strict):
     mode: Mode
     halt: bool
@@ -150,10 +171,11 @@ class TradeLimits(Strict):
     mode: Mode
     per_buy: Decimal = Field(ge=Decimal(".01"), le=MAX_FUNDED_PER_BUY, decimal_places=2)
     allocation: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    exposure_limit: Decimal | None = Field(default=None, ge=Decimal(".01"), le=MAX_FUNDED_EXPOSURE, decimal_places=2)
 
     @model_validator(mode="after")
     def allocation_is_funded(self):
-        if self.mode == "paper" and self.allocation is not None:
+        if self.mode == "paper" and (self.allocation is not None or self.exposure_limit is not None):
             raise ValueError("Allocation applies to Funded only")
         if self.mode == "paper" and self.per_buy > EXPOSURE:
             raise ValueError("Paper maximum per buy is $15")
@@ -919,6 +941,14 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             except (ValueError, KeyError, ArithmeticError, TypeError) as exc:
                 raise TradeError(str(exc)) from exc
 
+    @app.post("/api/manual/preview")
+    async def manual_preview(body: ManualDraft, engine: E):
+        async with mutate(engine):
+            try:
+                return json_response(await engine.manual_preview(body.model_dump(exclude_none=True)))
+            except (ValueError, KeyError, ArithmeticError, TypeError) as exc:
+                raise TradeError(str(exc)) from exc
+
     @app.post("/api/gate")
     async def gate(body: Gate, engine: E):
         async with mutate(engine):
@@ -940,7 +970,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @app.post("/api/trade-limits")
     async def trade_limits(body: TradeLimits, engine: E):
         async with mutate(engine):
-            engine.set_trade_limits(body.mode, body.per_buy, body.allocation)
+            engine.set_trade_limits(body.mode, body.per_buy, body.allocation, body.exposure_limit)
         return {"ok": True}
 
     @app.post("/api/account/refresh")

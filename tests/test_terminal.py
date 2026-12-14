@@ -2015,15 +2015,20 @@ def test_edit_funded_limits_and_refresh_balance_without_arming(rig, tmp_path):
             token = (await client.get("/api/session")).json()["token"]
             headers = {"Origin": base, "X-Roundline-Token": token}
             assert (await client.post("/api/account/refresh", headers=headers, json={})).status_code == 200
-            edited = {"mode": "live", "per_buy": "12.25", "allocation": "125"}
+            assert engine.exposure_limit("live") == 15
+            edited = {"mode": "live", "per_buy": "12.25", "allocation": "125", "exposure_limit": "200"}
             assert (await client.post("/api/trade-limits", headers=headers, json=edited)).status_code == 200
             live = (await client.get("/api/state?mode=live")).json()
             assert live["account"]["balance"] == "80" and live["stats"]["available"] == "75"
             assert live["per_order_limit"] == "12.25" and live["funded_allocation"] == "125"
+            assert live["exposure_limit"] == "200" and engine.exposure_limit("paper") == 15
+            assert (await client.post("/api/trade-limits", headers=headers, json={**edited, "exposure_limit": "200.01"})).status_code == 422
+            assert (await client.post("/api/trade-limits", headers=headers, json={**edited, "mode": "paper"})).status_code == 422
             assert live["halt"] and not sdk.sent and engine.per_buy_limit("paper") == 10
         restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk)
         try:
             assert restored.per_buy_limit("live") == D("12.25") and restored.funded_allocation() == 125
+            assert restored.exposure_limit("live") == 200
         finally:
             restored.ledger.conn.close()
 
@@ -5100,5 +5105,297 @@ def test_fear_greed_filter_and_paper_observation(rig, tmp_path):
             reopened = Ledger(tmp_path / "engine.sqlite")
             assert reopened.data["paper"]["fgi_filter"] == {"enabled": False, "threshold": 15, "observe": True}
             reopened.conn.close()
+
+    asyncio.run(workflow())
+
+
+# Manual desk uses the existing preview/confirm lifecycle; no test connects to a venue.
+def manual_payload(**overrides):
+    return {"mode": "paper", "slug": "btc-15-test", "side": "UP", "action": "buy",
+            "kind": "immediate", "amount": "2", **overrides}
+
+
+async def manual_accept(engine, **overrides):
+    preview = await engine.manual_preview(manual_payload(**overrides))
+    return await engine.confirm(preview["token"])
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("amount", ["2", "5", "10"])
+def test_manual_desk_presets_and_dollar_sells(rig, side, amount):
+    engine, venue, now = rig
+
+    async def workflow():
+        snipe_book(engine, side, bid=".47", ask=".50", size="100")
+        buy = await manual_accept(engine, side=side, amount=amount)
+        assert buy["source"] == "manual_desk" and buy["state"] == "filled"
+        assert D(buy["gross"]) + D(buy["fees"]) <= D(amount)
+        held = D(buy["filled"])
+        now[0] += 1
+        snipe_book(engine, side, bid=".60", ask=".63", size="100")
+        sell = await manual_accept(engine, side=side, action="sell", amount="2")
+        assert D(sell["filled"]) == min(held, D("3.33"))
+        assert D(sell["gross"]) <= 2
+        assert not venue.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("target", ["0.80", "0.85", "0.90", "0.95", "0.99"])
+def test_manual_desk_cashout_targets(rig, side, target):
+    engine, _, now = rig
+
+    async def workflow():
+        snipe_book(engine, side, bid=".47", ask=".50")
+        buy = await manual_accept(engine, side=side, cashout=target, rug_guard=True)
+        position = engine.state("paper")["positions"][buy["slug"]]
+        await engine.halt("paper", True)
+        now[0] += 1
+        snipe_book(engine, side, bid=str(D(target) - D(".01")), ask=target)
+        await engine.manage_position("paper", position)
+        assert len(engine.state("paper")["orders"]) == 1
+        now[0] += 1
+        snipe_book(engine, side, bid=target, ask=str(min(D(".999"), D(target) + D(".01"))))
+        await engine.manage_position("paper", position)
+        exit_order = list(engine.state("paper")["orders"].values())[-1]
+        assert exit_order["source"] == "Take profit" and exit_order["state"] == "filled"
+        assert D(exit_order["limit"]) == D(target)
+        assert D(exit_order["gross"]) / D(exit_order["filled"]) >= D(target)
+        assert not engine.state("paper")["positions"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_manual_desk_95_99_limit_partial_fill_restart_and_exit(rig, tmp_path, side):
+    engine, venue, now = rig
+
+    async def workflow():
+        snipe_book(engine, side, bid=".96", ask=".97")
+        buy = await manual_accept(engine, side=side, kind="limit", limit=".95", cashout="0.99", rug_guard=True)
+        assert buy["state"] == "working" and D(buy["filled"]) == 0
+        now[0] += 1
+        snipe_book(engine, side, bid=".93", ask=".94", size="1")
+        engine.paper_match(buy)
+        assert buy["state"] == "partial" and D(buy["filled"]) == 1
+        position = engine.state("paper")["positions"][buy["slug"]]
+        assert position["exits"] == {"take": "0.99", "stop": "0.20"}
+        now[0] += 1
+        snipe_book(engine, side, bid=".93", ask=".94", size="100")
+        engine.paper_match(buy)
+        assert buy["state"] == "filled"
+        path = tmp_path / "restored-manual.sqlite"
+        backup = Ledger(path)
+        engine.ledger.conn.backup(backup.conn)
+        backup.conn.close()
+        restored = Engine(Ledger(path), venue, clock=lambda: now[0])
+        try:
+            restored.markets.update(engine.markets)
+            restored.active.update(engine.active)
+            held = restored.state("paper")["positions"][buy["slug"]]
+            assert held["exits"] == position["exits"] and held["source"] == "manual_desk"
+            now[0] += 1
+            snipe_book(restored, side, bid=".98", ask=".99")
+            await restored.manage_position("paper", held)
+            assert len(restored.state("paper")["orders"]) == 1
+            now[0] += 1
+            snipe_book(restored, side, bid=".99", ask=".999")
+            await restored.manage_position("paper", held)
+            row = restored.state("paper")["blotter"][-1]
+            assert row["source"] == "manual_desk" and D(row["pnl"]) > 0
+            assert not restored.state("paper")["positions"]
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_manual_desk_rug_cancels_limit_then_exits_partial_depth(rig, side):
+    engine, _, now = rig
+
+    async def workflow():
+        snipe_book(engine, side, bid=".47", ask=".50")
+        buy = await manual_accept(engine, side=side, rug_guard=True)
+        position = engine.state("paper")["positions"][buy["slug"]]
+        resting = await manual_accept(engine, side=side, action="sell", kind="limit", limit=".99")
+        assert resting["state"] == "working"
+        now[0] += 1
+        snipe_book(engine, side, bid=".21", ask=".23")
+        await engine.manage_position("paper", position)
+        assert resting["state"] == "working"
+        now[0] += 1
+        snipe_book(engine, side, bid=".20", ask=".22", size="1")
+        await engine.manage_position("paper", position)
+        assert resting["state"] == "canceled"
+        now[0] += 5
+        snipe_book(engine, side, bid=".19", ask=".21", size="1")
+        await engine.manage_position("paper", position)
+        stop = list(engine.state("paper")["orders"].values())[-1]
+        assert stop["source"] == "Stop loss" and D(stop["filled"]) == 1
+        assert stop["state"] == "canceled"  # IOC remainder; no overselling.
+        remaining = D(position["qty"])
+        now[0] += 5
+        snipe_book(engine, side, bid=".18", ask=".20", size="100")
+        await engine.manage_position("paper", position)
+        final = list(engine.state("paper")["orders"].values())[-1]
+        assert D(final["filled"]) == remaining
+        assert not engine.state("paper")["positions"]
+
+    asyncio.run(workflow())
+
+
+def test_manual_desk_exits_off_and_stale_quote(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        buy = await manual_accept(engine)
+        position = engine.state("paper")["positions"][buy["slug"]]
+        for bid, ask in [(".99", ".999"), (".19", ".21")]:
+            now[0] += 1
+            book(engine, bid=bid, ask=ask)
+            await engine.manage_position("paper", position)
+            assert len(engine.state("paper")["orders"]) == 1
+        position["exits"] = {"stop": ".20"}
+        now[0] += 6
+        await engine.manage_position("paper", position)
+        assert len(engine.state("paper")["orders"]) == 1
+        with pytest.raises(TradeError, match="fresh"):
+            await engine.manual_preview(manual_payload(action="sell"))
+
+    asyncio.run(workflow())
+
+
+def test_manual_desk_funded_approval_reconciliation_and_retirement(rig):
+    engine, venue, now = rig
+
+    async def workflow():
+        with pytest.raises(TradeError, match="Connect"):
+            await engine.manual_preview(manual_payload(mode="live"))
+        await connect_and_arm_manual(engine)
+        preview = await engine.manual_preview(manual_payload(mode="live", kind="limit", limit=".45"))
+        assert not venue.sent and venue.previews[-1][1] is True
+        order = await engine.confirm(preview["token"])
+        assert len(venue.sent) == 1 and order["source"] == "manual_desk"
+        with pytest.raises(TradeError, match="already used"):
+            await engine.confirm(preview["token"])
+        await engine.cancel_paused_funded_entries()
+        assert not venue.canceled  # New manual desk limits are not legacy retired entries.
+        order["state"] = "uncertain"
+        with pytest.raises(TradeError, match="Reconcile"):
+            await engine.manual_preview(manual_payload(mode="live"))
+        assert len(venue.sent) == 1
+
+    asyncio.run(workflow())
+
+
+def test_manual_desk_limits_guards_and_expiry(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        engine.state("paper")["halt"] = True
+        with pytest.raises(TradeError, match="paused"):
+            await engine.manual_preview(manual_payload())
+        engine.state("paper")["halt"] = False
+        engine.set_trade_limits("paper", D(5))
+        with pytest.raises(TradeError, match="budget"):
+            await engine.manual_preview(manual_payload(amount="10"))
+        preview = await engine.manual_preview(manual_payload())
+        now[0] += 13
+        book(engine)
+        with pytest.raises(TradeError, match="expired"):
+            await engine.confirm(preview["token"])
+        resting = await manual_accept(engine, kind="limit", limit=".45")
+        with pytest.raises(TradeError, match="working order"):
+            await engine.manual_preview(manual_payload())
+        now[0] = resting["expiry"]
+        book(engine)
+        engine.paper_match(resting)
+        assert resting["state"] == "expired" and not engine.state("paper")["positions"]
+
+    asyncio.run(workflow())
+
+
+def test_manual_desk_api_validation_csrf_and_rule_updates(rig, tmp_path):
+    engine, _, _ = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            path = "/api/manual/preview"
+            assert (await client.post(path, json=manual_payload())).status_code == 403
+            headers = {"Origin": base, "X-Roundline-Token": (await client.get("/api/session")).json()["token"]}
+            for invalid in [{"amount": "3"}, {"cashout": "0.88"}, {"kind": "limit"},
+                            {"limit": ".95"}, {"rug_guard": "true"}, {"action": "sell", "rug_guard": True},
+                            {"kind": "limit", "limit": "NaN"}, {"source": "scalp"}]:
+                response = await client.post(path, headers=headers, json=manual_payload(**invalid))
+                assert response.status_code == 422
+            assert not engine.state("paper")["orders"]
+            response = await client.post(path, headers=headers, json=manual_payload(cashout="0.85", rug_guard=True))
+            assert response.status_code == 200
+            confirmed = await client.post("/api/confirm", headers=headers, json={"token": response.json()["token"]})
+            assert confirmed.status_code == 200 and confirmed.json()["state"] == "filled"
+            exits = await client.post("/api/exits", headers=headers,
+                                     json={"mode": "paper", "slug": "btc-15-test", "exits": {"take": None, "stop": None}})
+            assert exits.status_code == 200
+            assert engine.state("paper")["positions"]["btc-15-test"]["exits"] == {}
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("trigger,bid,changed_bid", [("Take profit", ".95", ".94"), ("Stop loss", ".20", ".21")])
+def test_manual_desk_funded_exit_rechecks_trigger_after_account_check(rig, trigger, bid, changed_bid):
+    engine, venue, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        buy = await manual_accept(engine, mode="live", cashout="0.95", rug_guard=True)
+        quantity = D(buy["qty"])
+        engine.apply_order_report(buy, buy["venue_id"], ("filled", quantity, D(".50"), D(".03")))
+        position = engine.state("live")["positions"][buy["slug"]]
+        venue.remote_net = quantity
+        now[0] += 1
+        book(engine, bid=bid, ask=str(D(bid) + D(".01")))
+
+        async def drifting_net(slug):
+            book(engine, bid=changed_bid, ask=str(D(changed_bid) + D(".01")))
+            return quantity
+
+        venue.net = drifting_net
+        await engine.manage_position("live", position)
+        assert len(venue.sent) == 1
+        assert len(engine.state("live")["orders"]) == 1
+        assert "Manual exit trigger changed" in engine.state("live")["events"][-1]["message"]
+
+    asyncio.run(workflow())
+
+
+def test_manual_desk_excludes_strategy_exit_models_and_other_holdings(rig, monkeypatch):
+    engine, _, now = rig
+
+    def unexpected(*args):
+        pytest.fail("A strategy exit model evaluated a manual-desk holding")
+
+    async def workflow():
+        buy = await manual_accept(engine)
+        position = engine.state("paper")["positions"][buy["slug"]]
+        engine.paper_knn_enabled = True
+        engine.volatility_settings["paper"] = volatility.Settings(enabled=True)
+        monkeypatch.setattr(engine, "knn_exit_limit", unexpected)
+        monkeypatch.setattr(engine, "volatility_reading", unexpected)
+        now[0] += 1
+        book(engine)
+        await engine.manage_position("paper", position)
+        assert engine.volatility_status("paper", position) is None
+        assert len(engine.state("paper")["orders"]) == 1
+        with pytest.raises(TradeError, match="holding"):
+            await engine.manual_preview(manual_payload(action="sell", side="DOWN"))
+        position["source"] = "scalp"
+        with pytest.raises(TradeError, match="manual-desk holding"):
+            await engine.manual_preview(manual_payload(action="sell"))
+        with pytest.raises(TradeError, match="Close the current position"):
+            await engine.manual_preview(manual_payload())
 
     asyncio.run(workflow())

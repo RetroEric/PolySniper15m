@@ -32,8 +32,10 @@ CENT = D("0.01")
 FEE = D("0.0695")
 PER_ORDER, EXPOSURE, DEFAULT_DAILY_LOSS_LIMIT, CAPITAL = D(10), D(15), D(10), D(100)
 MAX_FUNDED_PER_BUY = D(50)
+MAX_FUNDED_EXPOSURE = D(200)
 ACTIVE = {"working", "partial", "submitting", "submitted", "uncertain"}
 AUTO_CASH_OUT, AUTO_CASH_OUT_PRICE = "99¢ cash-out", D(".99")
+MANUAL_DESK = "manual_desk"
 MARKET_KEYS = FUNDED_MARKET_KEYS = ("BTC-15", "ETH-15")
 RETIRED_SHORT_KEYS = ("BTC-5", "ETH-5")
 RETIRED_HOURLY_KEYS = ("BTC-60", "ETH-60")
@@ -503,7 +505,7 @@ class Engine:
         if pending:
             return {**pending["volatility"], "status": "Awaiting reconciliation",
                     "reason": pending["message"] or pending["state"]}
-        if (not self.volatility_settings[mode].enabled or position["key"] not in (*MARKET_KEYS, *RETIRED_SHORT_KEYS)
+        if (position["source"] == MANUAL_DESK or not self.volatility_settings[mode].enabled or position["key"] not in (*MARKET_KEYS, *RETIRED_SHORT_KEYS)
                 or self.clock() >= position["end"]):
             return None
         return self.volatility_positions.get((mode, slug), {"status": "Monitoring", "reason": "Waiting for an observation"})
@@ -547,7 +549,7 @@ class Engine:
         return num(self.state(mode).get("per_buy_limit", PER_ORDER))
 
     def exposure_limit(self, mode):
-        return max(EXPOSURE, self.per_buy_limit(mode)) if mode == "live" else EXPOSURE
+        return num(self.state(mode).get("exposure_limit", max(EXPOSURE, self.per_buy_limit(mode)))) if mode == "live" else EXPOSURE
 
     def buying_headroom(self, mode, totals):
         return min(totals["available"], self.exposure_limit(mode) - totals["exposure"])
@@ -555,13 +557,16 @@ class Engine:
     def funded_allocation(self):
         return num(self.state("live").get("allocation", CAPITAL))
 
-    def set_trade_limits(self, mode, per_buy, allocation=None):
+    def set_trade_limits(self, mode, per_buy, allocation=None, exposure_limit=None):
         state = self.state(mode)
         state["per_buy_limit"] = str(per_buy)
         if allocation is not None:
             state["allocation"] = str(allocation)
+        if exposure_limit is not None:
+            state["exposure_limit"] = str(exposure_limit)
         self.event(mode, f"Maximum per buy set to ${per_buy:.2f}"
-                   + (f" · Funded allocation ${allocation:.2f}" if allocation is not None else ""))
+                   + (f" · Funded allocation ${allocation:.2f}" if allocation is not None else "")
+                   + (f" · Exposure cap ${exposure_limit:.2f}" if exposure_limit is not None else ""))
         self.ledger.save(mode)
 
     def event(self, mode, message, **details):
@@ -1076,6 +1081,15 @@ class Engine:
         if order["action"] == "sell":
             if not position or position["side"] != order["side"] or quantity > num(position["qty"]):
                 raise TradeError("Sell quantity exceeds the app-managed holding")
+            if position["source"] == MANUAL_DESK and order["source"] in {"Take profit", "Stop loss"}:
+                bids = levels_for(book, order["side"], "sell")
+                trigger = exit_trigger(position["exits"], bids[0][0] if bids else D(0),
+                                       num(position["high"]), market["end"] - now)
+                if not bids or trigger != order["source"]:
+                    raise TradeError("Manual exit trigger changed during order checks")
+                if order["source"] == "Take profit" and limit < num(position["exits"]["take"]):
+                    raise TradeError("Manual cashout cannot sell below its target")
+                order["send_by"] = min(order["expiry"], book["time"] + 5, book.get("observed", book["time"]) + 5)
             if order["source"] == AUTO_CASH_OUT:
                 if self.late_trend_hold(position, market, now):
                     raise TradeError("Late Trend distance qualifies to hold through settlement")
@@ -1194,8 +1208,37 @@ class Engine:
             self.update_account_balance(balance)
         self.validate(order)
 
-    async def preview(self, body):
-        order = self.draft(body)
+    async def manual_preview(self, body):
+        """Dollar presets share the normal approval, risk, and reconciliation path."""
+        market, book = self.market_orderable(body["slug"])
+        if market_key(market) not in MARKET_KEYS:
+            raise TradeError("Manual desk supports active BTC and ETH 15-minute rounds")
+        amount = num(body["amount"])
+        if amount not in {D(2), D(5), D(10)}:
+            raise TradeError("Choose a $2, $5, or $10 preset")
+        exits = {}
+        if body.get("cashout") is not None:
+            target = num(body["cashout"])
+            if target not in {D(".80"), D(".85"), D(".90"), D(".95"), D(".99")} or target % num(market["tick"]):
+                raise TradeError("Cashout target must match a preset and the market tick")
+            exits["take"] = str(target)
+        if body.get("rug_guard"):
+            exits["stop"] = "0.20"
+        quantity = None
+        if body["action"] == "sell":
+            position = self.state(body["mode"])["positions"].get(body["slug"])
+            if not position or position["source"] != MANUAL_DESK or position["side"] != body["side"]:
+                raise TradeError("Select the side of an open manual-desk holding to sell")
+            levels = levels_for(book, body["side"], "sell")
+            price = num(body["limit"]) if body.get("limit") is not None else levels[0][0] if levels else None
+            if price is None or not 0 < price < 1:
+                raise TradeError("No executable bid on this side")
+            quantity = floor_step(min(num(position["qty"]), amount / price), num(market["step"]))
+        draft = {**body, "budget": str(amount), "exits": exits}
+        return await self.preview(draft, source=MANUAL_DESK, sell_quantity=quantity)
+
+    async def preview(self, body, *, source="manual", sell_quantity=None):
+        order = self.draft(body, source=source, sell_quantity=sell_quantity)
         venue_fee = None
         if order["mode"] == "live":
             await self.check_account(order)
@@ -1538,7 +1581,7 @@ class Engine:
         if delta < 0:
             raise TradeError("Venue fill quantity regressed")
         bounded_sources = {"Slow-reversal trim", "Slow-reversal exit", volatility.SOURCE, knn_exit.SOURCE,
-                           SNIPE, *SNIPE_EXIT_SOURCES}
+                           SNIPE, MANUAL_DESK, *SNIPE_EXIT_SOURCES}
         if order["source"] in bounded_sources and filled > num(order["qty"]):
             raise TradeError(f"{order['source']} fill exceeds the submitted quantity")
         if delta == 0 and (total != num(order["gross"]) or fees != num(order["fees"])):
@@ -2359,7 +2402,7 @@ class Engine:
         if high != num(position["high"]):
             position["high"] = str(high)
             self.ledger.save(mode)
-        cash_out = cash_out and not self.late_trend_hold(position, market, now)
+        cash_out = cash_out and position["source"] != MANUAL_DESK and not self.late_trend_hold(position, market, now)
         exits = position["exits"]
         if position["source"] == SNIPE:
             exits = {rule: value for rule, value in exits.items() if rule != "take"}
@@ -2552,7 +2595,7 @@ class Engine:
         hedge_test = mode == "paper" and position.get("late_trend_hedge") and not position.get("late_trend_hedged")
         reading = None
         settings = self.volatility_settings[mode]
-        if settings.enabled and position["key"] in (*MARKET_KEYS, *RETIRED_SHORT_KEYS):
+        if settings.enabled and position["source"] != MANUAL_DESK and position["key"] in (*MARKET_KEYS, *RETIRED_SHORT_KEYS):
             sample = self.volatility_reading(mode, position)
             if sample.count >= settings.confirmation:
                 reading = sample
@@ -2601,7 +2644,7 @@ class Engine:
                 if remaining >= num(market["minimum"]) and depth >= remaining:
                     slow_qty, trigger = remaining, "Slow-reversal exit"
             knn_limit = None
-            if (not trigger and mode == "paper" and self.paper_knn_enabled and position["key"] in (*MARKET_KEYS, *RETIRED_MARKET_KEYS)
+            if (not trigger and position["source"] != MANUAL_DESK and mode == "paper" and self.paper_knn_enabled and position["key"] in (*MARKET_KEYS, *RETIRED_MARKET_KEYS)
                     and 0 <= now - book["time"] <= 5 and not self.active_orders(mode, slug)):
                 knn_limit = self.knn_exit_limit(position, market, book, now)
                 if knn_limit is not None:
@@ -2636,7 +2679,7 @@ class Engine:
                 draft["limit"] = str((AUTO_CASH_OUT_PRICE / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
             elif snipe_limit is not None:
                 draft["limit"] = snipe_limit
-            elif trigger == "Take profit" and "scalp_opened_at" in position:
+            elif trigger == "Take profit" and ("scalp_opened_at" in position or position["source"] == MANUAL_DESK):
                 draft["limit"] = position["exits"]["take"]
             order = self.draft(draft, source=trigger, sell_quantity=hedge[1] if hedge else slow_qty)
             if trigger == hypervisor.STOP:

@@ -278,3 +278,22 @@ dialog::backdrop { background: #080b10bb; }
 @media (hover: none) { button kbd { display: none; } }
 .shortcuts-off button kbd { display: none; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+.manual-panel { border-color: #59604a; scroll-margin-top: 20px; }
+.manual-body { padding: 0 16px 16px; display: grid; gap: 12px; }
+.manual-body p { margin: 0; overflow-wrap: anywhere; }
+.manual-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.manual-fields label { display: grid; gap: 5px; font-size: 12px; color: var(--muted); }
+.manual-fields input, .manual-fields select { width: 100%; min-width: 0; background: var(--surface); border: 1px solid var(--edge); color: var(--ink); border-radius: 6px; padding: 10px; }
+.manual-sides button { flex: 1; min-height: 48px; }
+.manual-sides span { display: block; font-size: 10px; color: var(--muted); }
+.manual-order-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.manual-order-row button { min-height: 44px; padding: 8px 4px; border-radius: 6px; font-size: 12px; border: 1px solid; }
+.manual-buy { color: var(--up); background: #142922; border-color: #3d6254 !important; }
+.manual-sell { color: var(--down); background: #2a1a22; border-color: #65353e !important; }
+.manual-exits { border-block: 1px solid var(--edge); padding-block: 12px; display: grid; gap: 10px; }
+.manual-targets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
+.manual-targets button { border: 1px solid var(--edge); border-radius: 5px; min-height: 44px; background: var(--surface); }
+.manual-targets button.on { border-color: var(--accent); color: var(--accent); }
+.manual-order-status { display: flex; align-items: center; gap: 8px; padding-top: 8px; }
+.manual-order-status span { flex: 1; overflow-wrap: anywhere; }
