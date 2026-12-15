@@ -95,6 +95,17 @@ Select **Limit** and enter a price in cents to place a resting order. Limits exp
 
 Funded orders require the existing account connection and funded-entry arming, plus **Enable one-click real-money orders for this desk**. The checkbox resets on reload or account-mode changes. Each click obtains a short-lived preview and consumes its approval token once; the UI disables repeat submissions while awaiting a result and never automatically retries an order request. Login, CSRF, fresh-book validation, balance checks, per-buy and exposure limits, daily-loss limits, and unresolved-order reconciliation remain in force. No funded order is sent by selecting the Paper preset.
 
+### Download a Codex research snapshot
+
+Sign in on the cloud instance and choose **Journal > Codex context ZIP · Both modes** beside Export CSV. The same download is available at `/api/trade-context.zip` on that instance. No extra service, credentials or remote upload is needed. Download separately from each instance. Store the ZIP outside the checkout and review it before sharing because it contains private financial history.
+
+Open `README.md` in the ZIP for a summary and an analysis prompt. Attach the ZIP to Codex or give Codex its local path. Each download is a complete snapshot. Avoid adding overlapping exports together.
+
+- `stats.json` separates Paper and Funded results by strategy, market, side, exit reason, closing date and estimated entry hour in New York. Net P&L includes fees. Partial exits are separate observations, and realized drawdown excludes open positions.
+- `paper/` and `live/` contain all retained exits, cumulative order records and outstanding positions as NDJSON. Dashboard win-rate and daily display resets do not truncate these histories.
+- `diagnostics.ndjson` covers up to seven days of worker and feed health, limits, strategy settings and schedules. Download weekly to keep older diagnostics. Historical settings cannot be reconstructed from samples collected before the upgrade.
+- Account identifiers, credentials, exchange order IDs, free-form logs and the database are excluded. Price history and detailed decision logs remain separate downloads.
+
 ### Diagnostic stats log
 
 The worker saves a diagnostic snapshot about once per minute in the local ledger, retaining seven days. It records worker and feed ages, book availability, strategy and automation state, and Paper and Funded position, order, trade, and P&L summaries. It does not contain credentials or individual order details. Sampling starts when this version of the worker starts; gaps indicate periods without a saved sample, not necessarily downtime. A failed sample is reported in the worker log and retried on the next interval.

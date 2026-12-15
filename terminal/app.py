@@ -40,6 +40,7 @@ from . import (
     stats_log,
     status,
     stock_sessions,
+    trade_context,
     updates,
     volatility,
 )
@@ -921,6 +922,21 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @app.get("/api/status/context")
     async def status_context(request: Request):
         return json_response(request.app.state.status_context.snapshot())
+
+    context_lock = asyncio.Lock()
+
+    @app.get("/api/trade-context.zip")
+    async def download_trade_context(engine: E):
+        if context_lock.locked():
+            raise HTTPException(429, "A trade context export is already running")
+        async with context_lock:
+            path = engine.ledger.conn.execute("PRAGMA database_list").fetchone()[2]
+            now = engine.clock()
+            revision = getattr(update_service, "installed", None)
+            archive = await asyncio.to_thread(trade_context.build, Path(path), now, engine.demo, revision)
+        stamp = datetime.fromtimestamp(now, ET).strftime("%Y%m%d-%H%M%S%z")
+        return Response(archive, media_type="application/zip", headers={
+            "Content-Disposition": f'attachment; filename="polysniper-context-{stamp}.zip"'})
 
     @app.get("/api/stats-log")
     async def diagnostic_stats(request: Request, engine: E, hours: int = 24):

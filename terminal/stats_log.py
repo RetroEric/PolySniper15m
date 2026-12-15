@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 
-from .engine import MARKET_KEYS, jsonify, quote_age, usable_book
+from .engine import MARKET_KEYS, jsonify, quote_age, scheduled_strategy, usable_book
 from .venue import num
 
 INTERVAL = 60
@@ -29,7 +29,19 @@ def snapshot(engine):
         state = engine.state(mode)
         orders = list(state["orders"].values())
         rows = state["blotter"]
+        if mode == "paper":
+            schedule = state.get("schedule")
+            settings = {"strategies": [name for name, enabled in engine.running.items() if enabled],
+                        "schedule": schedule, "scheduled": scheduled_strategy(schedule, now),
+                        "max_spread": engine.spread, "late_trend_percent": engine.paper_late_trend_percent(),
+                        "late_trend_start_auto": engine.late_trend_start_auto(mode),
+                        "late_trend_start_after": engine.late_trend_start_after(mode)}
+        else:
+            settings = engine.funded_automation_status()
+            settings.pop("reason", None)
         modes[mode] = {
+            "settings": settings, "per_buy_limit": engine.per_buy_limit(mode),
+            "exposure_limit": engine.exposure_limit(mode),
             "metrics": engine.metrics(mode),
             "halted": state["halt"],
             "positions": len(state["positions"]),
@@ -39,7 +51,7 @@ def snapshot(engine):
             "wins": sum(num(row["pnl"]) > 0 for row in rows),
         }
     return {
-        "version": 1, "time": now, "demo": engine.demo,
+        "version": 2, "time": now, "demo": engine.demo,
         "worker_age_seconds": max(0, now - engine.maintenance_seen) if engine.maintenance_seen is not None else None,
         "account_connected": engine.venue.signer is not None,
         "private_stream_online": engine.private_online,

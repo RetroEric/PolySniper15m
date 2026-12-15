@@ -51,3 +51,6 @@ __pycache__/
 .coverage*
 htmlcov/
 .DS_Store
+
+# Private combined trade history and diagnostics
+polysniper-context-*.zip

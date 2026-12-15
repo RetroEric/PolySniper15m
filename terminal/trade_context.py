@@ -1,0 +1,142 @@
+"""Portable research snapshot from committed ledger records, never the raw database."""
+
+import io
+import json
+import re
+import sqlite3
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime
+from decimal import Decimal
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from .engine import ET, jsonify
+from .stats_log import INTERVAL, RETENTION
+from .venue import num
+
+EXIT = "time slug key side qty entry exit fees pnl source reason held_seconds"
+ORDER = "created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing"
+POSITION = "opened_at end slug key side qty basis entry_gross source high"
+SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
+            "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
+            "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal hypervisor_cap")
+
+
+def select(record, fields):
+    return {key: record[key] for key in fields.split() if key in record}
+
+
+def local(timestamp):
+    return datetime.fromtimestamp(timestamp, ET).isoformat()
+
+
+def diagnostic(sample):
+    result = select(sample, "time version demo worker_age_seconds private_stream_online funded_armed")
+    result["markets"] = {key: select(market, "slug book_age_seconds book_usable")
+                         for key, market in sample["markets"].items()}
+    result["modes"] = {}
+    for mode, data in sample["modes"].items():
+        row = select(data, "halted positions active_orders uncertain_orders closed_trades wins per_buy_limit exposure_limit")
+        row["metrics"] = select(data["metrics"], "realized day exposure reserved daily_loss_limit daily_loss_reached")
+        if "settings" in data:
+            row["settings"] = select(data["settings"], SETTINGS)
+        elif mode == "paper":
+            row["settings"] = {"strategies": [k for k, v in sample.get("strategies", {}).items() if v]}
+        result["modes"][mode] = row
+    return result
+
+
+def performance(rows):
+    net = peak = drawdown = fees = Decimal(0)
+    wins = losses = 0
+    for row in rows:
+        pnl = num(row["pnl"])
+        wins += pnl > 0
+        losses += pnl < 0
+        net += pnl
+        fees += num(row.get("fees", 0))
+        peak = max(peak, net)
+        drawdown = max(drawdown, peak - net)
+    count = len(rows)
+    return {"exits": count, "wins": wins, "losses": losses, "flat": count - wins - losses,
+            "win_pct": round(100 * wins / count, 2) if count else None, "net_usd": net,
+            "fees_usd": fees, "mean_net_usd": net / count if count else None,
+            "max_realized_drawdown_usd": drawdown}
+
+
+def summarize(rows):
+    groups = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        for field in ("source", "key", "side", "reason"):
+            groups[field][row.get(field, "unknown")].append(row)
+        groups["exit_date_et"][local(row["time"])[:10]].append(row)
+        held = row.get("held_seconds")
+        hour = local(row["time"] - held)[11:13] if held is not None else "unknown"
+        groups["estimated_entry_hour_et"][hour].append(row)
+    return {"overall": performance(rows), "breakdowns": {
+        field: {name: performance(bucket) for name, bucket in values.items()} for field, values in groups.items()}}
+
+
+def build(path, now, demo, revision):
+    # One SQLite snapshot for both modes and samples. Release it before analysis and compression.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        journals = dict(conn.execute("SELECT mode, journal FROM ledger"))
+        samples = conn.execute("SELECT time, payload FROM diagnostic_stats WHERE time BETWEEN ? AND ? ORDER BY time",
+                               (now - RETENTION, now)).fetchall()
+
+    info = {"schema": 1, "generated_et": local(now), "demo": demo,
+            "installed_revision": revision if re.fullmatch("[a-f0-9]{40}", revision or "") else None,
+            "sample_interval_seconds": INTERVAL, "samples": len(samples),
+            "first_sample_et": local(samples[0][0]) if samples else None,
+            "last_sample_et": local(samples[-1][0]) if samples else None, "modes": {}}
+    lines = ["# PolySniper15m trade review", "", f"Generated {local(now)}. Demo data: {demo}.",
+             f"Diagnostic samples in the past seven days: {len(samples)}.", ""]
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED, compresslevel=4) as archive:
+        def records(name, data):
+            with archive.open(name + ".ndjson", "w") as stream:
+                for row in data:
+                    stream.write((jsonify(row) + "\n").encode())
+
+        for mode, label in (("paper", "Paper"), ("live", "Funded")):
+            state = json.loads(journals.pop(mode))
+            rows = sorted(state["blotter"], key=lambda r: r["time"])
+            orders = list(state["orders"].values())
+            positions = state["positions"].values()
+            stats = summarize(rows)
+            buys = [o for o in orders if o.get("action") == "buy"]
+            stats["entry_orders"] = {
+                "count": len(buys), "with_fills": sum(num(o.get("filled", 0)) > 0 for o in buys),
+                "states": Counter(o["state"] for o in buys),
+            }
+            stats.update(orders=len(orders), positions=len(positions), first_exit_et=local(rows[0]["time"]) if rows else None,
+                         last_exit_et=local(rows[-1]["time"]) if rows else None)
+            info["modes"][mode] = stats
+            totals = stats["overall"]
+            lines.extend([f"## {label}", "",
+                          f"{len(rows)} exits, {totals['wins']} wins, {totals['losses']} losses, {totals['flat']} flat.",
+                          f"Net ${totals['net_usd']:.2f}, fees ${totals['fees_usd']:.2f}, "
+                          f"maximum realized drawdown ${totals['max_realized_drawdown_usd']:.2f}.",
+                          f"{len(orders)} orders and {len(positions)} outstanding positions.", ""])
+            records(mode + "/exits", (select(r, EXIT) | {"time_et": local(r["time"])} for r in rows))
+            records(mode + "/orders", (select(o, ORDER) for o in orders))
+            records(mode + "/positions", (select(p, POSITION) for p in positions))
+
+        records("diagnostics", (diagnostic(json.loads(payload)) for _, payload in samples))
+        archive.writestr("stats.json", json.dumps(info, default=str, indent=2, allow_nan=False))
+        lines.extend(["## Reading the files", "",
+                      "stats.json covers all retained ledger exits, including settlements. Partial exits count separately.",
+                      "Net already includes fees. Drawdown uses cumulative net by exit time from zero, excluding open risk.",
+                      "Orders show cumulative fills per order. Outstanding positions may await settlement.",
+                      "NDJSON has one record per line. Numeric timestamps are Unix seconds. ET means America/New_York.",
+                      "Entry hours use exit time minus recorded holding duration, not individual fill times.",
+                      "When automatic timing is enabled, the reported Late Trend start is a fallback, not a per-market decision.",
+                      "Diagnostics are periodic observations. Missing samples and older settings are unknown.",
+                      "Installed revision applies to the export, not necessarily earlier trades.",
+                      "", "## Suggested Codex prompt", "",
+                      "Compare Paper and Funded separately by strategy, market and time of day. Check sample sizes, "
+                      "fees, drawdown, unfilled orders and diagnostic gaps. Separate observations from hypotheses. "
+                      "Suggest one change and a chronological out-of-sample test before modifying trading logic."])
+        archive.writestr("README.md", "\n".join(lines) + "\n")
+    return buffer.getvalue()

@@ -44,3 +44,81 @@ def test_samples_retention_and_authenticated_api(tmp_path):
     store.sample(engine)
     assert engine.ledger.conn.execute("SELECT count(*) FROM diagnostic_stats").fetchone()[0] == 1
     engine.ledger.conn.close()
+
+
+def test_context_export_from_existing_ledger(tmp_path):
+    import io
+    import json
+    import zipfile
+
+    now = 1_800_000_000
+    path = tmp_path / "existing ledger.sqlite"
+    ledger = Ledger(path)
+    secret = "private-value-do-not-export"
+    paper = ledger.data["paper"]
+    paper["schedule"] = {"late_trend": "08:15", "snipe": "16:30"}
+    paper["blotter"] = [
+        {"time": now - age, "key": "BTC-15", "side": "UP", "slug": "test-round",
+         "reason": "Settlement", "source": "snipe", "fees": "0.01", "pnl": amount,
+         "held_seconds": 100, "private": secret}
+        for age, amount in [(1, "-0.50"), (10, "-2.00"), (900000, "1.25"), (5, "0")]
+    ]
+    paper["win_rate_reset_index"] = 4
+    ledger.save("paper")
+    live = ledger.data["live"]
+    live["account"] = secret
+    live["events"] = [{"message": secret}]
+    live["orders"][secret] = {"id": secret, "venue_id": secret, "message": secret, "state": "filled",
+                              "slug": "test-round", "action": "buy", "filled": "2"}
+    live["positions"]["test-round"] = {"slug": "test-round", "qty": "2", "basis": "1", "end": now + 60, "private": secret}
+    ledger.save("live")
+    ledger.conn.close()
+    engine = Engine(Ledger(path), SimpleNamespace(signer=None), clock=lambda: now)
+    store = stats_log.StatsLog(engine.ledger.conn)
+    # Pre-upgrade diagnostic rows have no settings.
+    old = stats_log.snapshot(engine)
+    for mode in old["modes"].values():
+        mode.pop("settings")
+    old.update(version=1, time=now - 60, private=secret)
+    with store.conn:
+        store.conn.execute("INSERT INTO diagnostic_stats VALUES (?,?,?)",
+                           (now // 60 - 1, now - 60, json.dumps(old, default=str)))
+    store.sample(engine)
+    credentials = {"username": "operator", "salt": bytes(16).hex(),
+                   "hash": password_hash("context-test-password", bytes(16)).hex()}
+    app = create_app(path, supplied_engine=engine, credentials=credentials)
+    base = "http://127.0.0.1:8787"
+
+    async def download():
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client):
+            route = "/api/trade-context.zip"
+            assert (await client.get(route)).status_code == 401
+            await client.post("/login", data={"username": "operator", "password": "context-test-password"},
+                              headers={"Origin": base})
+            before = engine.ledger.conn.total_changes
+            response = await client.get(route)
+            assert engine.ledger.conn.total_changes == before
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            assert response.headers["content-type"] == "application/zip"
+            assert "polysniper-context-" in response.headers["content-disposition"]
+            return response.content
+
+    with zipfile.ZipFile(io.BytesIO(asyncio.run(download()))) as archive:
+        assert archive.testzip() is None
+        assert all(secret.encode() not in archive.read(name) for name in archive.namelist())
+        stats = json.loads(archive.read("stats.json"))
+        assert stats["samples"] == 2
+        samples = [json.loads(line) for line in archive.read("diagnostics.ndjson").splitlines()]
+        assert samples[1]["modes"]["paper"]["settings"]["schedule"] == paper["schedule"]
+        assert len(archive.read("paper/exits.ndjson").splitlines()) == 4
+        assert not archive.read("live/exits.ndjson")
+        assert json.loads(archive.read("live/positions.ndjson"))["qty"] == "2"
+        assert stats["modes"]["live"]["entry_orders"]["with_fills"] == 1
+        assert stats["modes"]["live"]["overall"]["win_pct"] is None
+        totals = stats["modes"]["paper"]["overall"]
+        assert totals == stats["modes"]["paper"]["breakdowns"]["source"]["snipe"]
+        assert totals["net_usd"] == "-1.25" and totals["fees_usd"] == "0.04"
+        assert totals["max_realized_drawdown_usd"] == "2.50" and totals["win_pct"] == 25
+    engine.ledger.conn.close()
