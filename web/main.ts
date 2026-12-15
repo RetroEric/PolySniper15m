@@ -11,8 +11,11 @@ import {
 type Mode = 'paper' | 'live';
 type Side = 'UP' | 'DOWN';
 type Kind = 'immediate' | 'limit';
-const strategyLabels = { late_trend: 'Late Trend (experimental)', snipe: 'Snipe (experimental)', scalp: 'Scalping (experimental)', range_scalp: 'Range Scalping (experimental)' } as const;
+const strategyLabels = { snipe: 'Snipe (experimental)', late_trend: 'Late Trend (experimental)', scalp: 'Scalping (experimental)', range_scalp: 'Range Scalping (experimental)' } as const;
 type Strategy = keyof typeof strategyLabels;
+type DailySchedule = Partial<Record<Strategy, string>>;
+const cycleNames = Object.keys(strategyLabels) as Strategy[];
+const shortName = (name: Strategy) => strategyLabels[name].replace(' (experimental)', '');
 type Cash = string | number | null;
 type Exits = { stop?: Cash; take?: Cash; trail?: Cash; timed?: number };
 type Market = { asset: string; minutes: number; slug: string; index: string; start: number; end: number; target: Cash; tick: Cash; step: Cash; minimum: Cash };
@@ -42,7 +45,7 @@ type LateTrendCheckpoint = LateTrendDecision & {
   paper_order: Pick<Order, 'side' | 'state' | 'filled' | 'qty' | 'limit' | 'submitted_at'> | null;
 };
 type FundedAutomation = { active: false; reason: string } | {
-  active: true; reason: string; markets: string[]; strategies: Strategy[];
+  active: true; schedule?: DailySchedule | null; scheduled?: Strategy | null; reason: string; markets: string[]; strategies: Strategy[];
   budget: Cash; max_orders: number | null; attempts: number; expires: number | null;
   max_spread?: Cash; late_trend_edge_filter?: boolean;
   late_trend_percent: Cash;
@@ -68,6 +71,8 @@ type State = {
   auto_cash_out_price?: Cash;
   volatility_settings?: VolatilitySettings;
   paper_knn?: { enabled: boolean; margin: Cash } | null;
+  funded_schedule_preset?: DailySchedule | null;
+  paper_schedule?: DailySchedule | null; paper_scheduled?: Strategy | null;
   stats: Stats; signals: Signal[]; strategies: Record<Strategy, boolean>; spread: Cash; halt: boolean; alerts: Alert[]; relay: string; note: string;
   fgi_filter?: { enabled: boolean; threshold: number; observe?: boolean };
   fgi_observations?: { market: string; strategy: string; side: Side; would_block: boolean | null; weak_trend: boolean | null; exits: number; wins: number; pnl: Cash; fees: Cash; drawdown: Cash }[];
@@ -645,6 +650,63 @@ function renderFundedHypervisorReference() {
 }
 input('automation-hypervisor').addEventListener('change', renderFundedHypervisorReference);
 
+function setupCycle(scope: 'paper' | 'live' | 'preset', schedule?: DailySchedule | null) {
+  const starts: DailySchedule = schedule ?? { snipe: '16:30', late_trend: '08:15' };
+  const container = $(scope + '-times');
+  container.innerHTML = `<label><input type="checkbox" id="${scope}-daily"> Daily entry schedule (ET)</label>
+    <div id="${scope}-windows">
+      <p>Each start replaces the previous strategy until the next start, every day. Exits continue.
+      ${scope === 'paper' ? 'Enable each scheduled bot separately. Blank times block entries.' : scope === 'preset' ? 'Enter two or more different start times. Leave unused strategies blank.' : 'Select the matching strategies above. Leave all other times blank.'}</p>
+      <div class="automation-limits">${cycleNames.map(name =>
+        `<label><span>${shortName(name)}</span><input type="time" id="${scope}-start-${name}"></label>`).join('')}</div>
+    </div>`;
+  for (const name of cycleNames) input(scope + '-start-' + name).value = starts[name] ?? '';
+  const enabled = input(scope + '-daily');
+  enabled.checked = !!schedule;
+  $(scope + '-windows').hidden = !enabled.checked;
+  enabled.onchange = () => {
+    $(scope + '-windows').hidden = !enabled.checked;
+  };
+}
+
+function readCycle(scope: 'paper' | 'live' | 'preset'): DailySchedule | null {
+  if (!input(scope + '-daily').checked) return null;
+  const schedule: DailySchedule = {};
+  for (const name of cycleNames) {
+    const field = input(scope + '-start-' + name);
+    if (field.value) schedule[name] = field.value;
+  }
+  return schedule;
+}
+
+$('funded-cycle').addEventListener('click', () => {
+  const session = state?.funded_automation;
+  setupCycle('preset', session?.active ? session.schedule : state?.funded_schedule_preset);
+  $<HTMLFieldSetElement>('preset-times').disabled = !!session?.active;
+  $('save-preset').hidden = !!session?.active;
+  text('preset-info', session?.active
+    ? 'Current session. Stop funded automation before changing the schedule.'
+    : 'Saves your selections for the next funded setup. You still need to arm entries and confirm automation.');
+  text('preset-error', '');
+  $<HTMLDialogElement>('funded-cycle-dialog').showModal();
+});
+$('save-preset').addEventListener('click', () => {
+  const save = $<HTMLButtonElement>('save-preset');
+  save.disabled = true;
+  void command('/api/funded-schedule-preset', { schedule: readCycle('preset') }, 'Funded schedule preference saved')
+    .then(() => $<HTMLDialogElement>('funded-cycle-dialog').close())
+    .catch(error => text('preset-error', message(error)))
+    .finally(() => { save.disabled = false; });
+});
+
+$('paper-cycle').addEventListener('toggle', () => {
+  if ($<HTMLDetailsElement>('paper-cycle').open) setupCycle('paper', state?.paper_schedule);
+});
+$('save-cycle').addEventListener('click', () => {
+  run(command('/api/paper-schedule', { schedule: readCycle('paper') }, 'Paper schedule saved')
+    .then(() => { $<HTMLDetailsElement>('paper-cycle').open = false; }));
+});
+
 function renderSignals() {
   renderMarketChaos();
   if (!$('fgi-filter-form').contains(document.activeElement)) {
@@ -667,6 +729,13 @@ function renderSignals() {
   }
   text('strategy-mode', mode === 'paper' ? 'PAPER BOTS' : automation?.active ? 'FUNDED ACTIVE' : 'FUNDED');
   $('strategy-mode').classList.toggle('funded', mode === 'live');
+  const scheduled = mode === 'paper' ? state?.paper_scheduled : automation?.active ? automation.scheduled : null;
+  $('funded-cycle').hidden = mode !== 'live' || state?.funded_schedule_preset === undefined;
+  text('funded-cycle', automation?.active
+    ? scheduled ? 'Funded window · ' + shortName(scheduled) : 'Funded schedule · Off'
+    : state?.funded_schedule_preset ? 'Funded schedule · Saved' : 'Funded schedule');
+  $('paper-cycle').hidden = mode === 'live' || state?.paper_schedule === undefined;
+  text('cycle-status', 'Daily schedule · ' + (state?.paper_scheduled ? shortName(state.paper_scheduled) + ' window (ET)' : 'Off'));
   $('paper-strategy-control').hidden = mode === 'live';
   $('paper-late-trend-control').hidden = mode === 'live';
   // The browser can load a new frontend while a funded session still uses the previous worker.
@@ -747,7 +816,9 @@ function renderSignals() {
       ? state.halt ? 'Arm funded entries to set up automation.'
         : state.stats.daily_loss_reached ? 'Daily loss limit reached.' : automation?.reason ?? 'Automation is off'
       : 'Connect a funded account in Settings.';
-  text('automation-status', automationText);
+  const times = automation?.active && automation.schedule
+    ? cycleNames.filter(name => automation.schedule?.[name]).map(name => shortName(name) + ' ' + automation.schedule?.[name]).join(' · ') : '';
+  text('automation-status', automationText + (times ? ' · Daily ET · ' + times : ''));
   const earlyTest = mode === 'paper' ? state?.paper_late_trend_early_test === true
     : automation?.active && automation.late_trend_early_test === true;
   const lateTrendCeiling = state?.late_trend_offer_ceiling;
@@ -755,7 +826,7 @@ function renderSignals() {
   const marketModel = state?.late_trend_model;
   const stability = state?.late_trend_stability;
   const fingerprint = JSON.stringify([mode, key, legacyLateTrend, earlyTest, lateTrendCeiling, lateTrendMinimum,
-    marketModel, stability, state?.strategies,
+    marketModel, stability, scheduled, state?.strategies,
     automation?.active ? automation.strategies : [],
     state?.signals?.map(({ time: _stamp, ...signal }) => signal)]);
   if (fingerprint !== signalFingerprint) {
@@ -771,7 +842,7 @@ function renderSignals() {
         ? `<button class="switch" type="button" role="switch" aria-label="${label} paper bot" aria-checked="${running}" data-strategy="${name}" data-focus-key="${name}" ${state ? '' : 'disabled'}></button>`
         : '';
       const scanning = running && (mode === 'paper' || automation?.active && automation.markets.includes(key));
-      const status = scanning ? 'Scanning this market' : 'Paused';
+      const status = !scanning ? 'Paused' : scheduled && scheduled !== name ? 'Outside schedule' : 'Scanning this market';
       const description = name === 'range_scalp' ? ' · 25–45¢ near the round threshold' : '';
       const dip = lateTrendCeiling == null ? '95–98¢ dip' : `Dip to ${cents(lateTrendCeiling)} or less`;
       const threshold = stability?.min_confidence;
@@ -785,7 +856,7 @@ function renderSignals() {
       const timing = name === 'late_trend' ? `<small>${window}</small>`
         : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' : '';
       const sizing = signal?.late_trend_sizing;
-      const signalText = signal
+      const signalText = signal && (!scheduled || scheduled === name)
         ? [signal.side, signal.confidence == null ? ''
           : `${percent(signal.confidence)} ${name === 'snipe' ? 'market-implied chance' : 'estimated win chance'}`, signal.status,
           name === 'late_trend' && threshold != null && signal.status.startsWith('Skipped') ? `Current threshold ${percent(threshold)}` : '',
@@ -1252,9 +1323,12 @@ for (const control of document.querySelectorAll<HTMLInputElement>('#automation-f
 input('automation-late-trend-start').addEventListener('input', renderFundedStrategyOptions);
 input('automation-late-trend-start-auto').addEventListener('change', renderFundedStrategyOptions);
 $('automation-setup').addEventListener('click', () => {
+  const preset = state?.funded_schedule_preset;
   for (const option of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
-    option.checked = option.value === 'late_trend';
+    option.checked = preset ? !!preset[option.value as Strategy] : option.value === (state?.strategies.snipe != null ? 'snipe' : 'late_trend');
   }
+  setupCycle('live', preset);
+  $('live-times').hidden = state?.funded_schedule_preset === undefined;
   input('automation-consent').checked = false;
   resetSessionLimit('automation-max-orders');
   resetSessionLimit('automation-minutes');
@@ -1288,6 +1362,11 @@ $('automation-form').addEventListener('submit', event => {
     text('automation-error', 'Select at least one market and one strategy.');
     return;
   }
+  const schedule = readCycle('live');
+  if (schedule && (strategies.length < 2 || cycleNames.some(name => strategies.includes(name) !== !!schedule[name]))) {
+    text('automation-error', 'Select at least two strategies above and set start times for exactly those strategies.');
+    return;
+  }
   const start = input('automation-late-trend-start');
   const auto = input('automation-late-trend-start-auto');
   const maximum = state?.late_trend_stability?.max_opens_after;
@@ -1297,6 +1376,7 @@ $('automation-form').addEventListener('submit', event => {
   submit.disabled = true;
   text('automation-error', '');
   void command('/api/funded-automation/arm', {
+    ...(schedule ? { schedule } : {}),
     markets, strategies, budget: input('automation-budget').value,
     max_spread: (input('automation-max-spread').valueAsNumber / 100).toFixed(2),
     late_trend_edge_filter: !input('automation-late-trend-edge').disabled && input('automation-late-trend-edge').checked,

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -213,6 +214,27 @@ class EntryPriceOutsideBand(TradeError):
         super().__init__(f"Waiting for a {band} maker bid")
 
 
+def validate_schedule(schedule, strategies=None):
+    if schedule is None:
+        return
+    if len(schedule) < 2 or not set(schedule) <= set(STRATEGIES):
+        raise TradeError("Set start times for at least two strategies")
+    if strategies is not None and set(schedule) != set(strategies):
+        raise TradeError("Schedule only the selected funded strategies and give each a start time")
+    if any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) for value in schedule.values()):
+        raise TradeError("Use 24-hour HH:MM start times")
+    if len(set(schedule.values())) != len(schedule):
+        raise TradeError("Each strategy needs a different start time")
+
+
+def scheduled_strategy(schedule, now):
+    if schedule is None:
+        return None
+    minute = datetime.fromtimestamp(now, ET).strftime("%H:%M")
+    # Starts earlier today outrank yesterday's starts. Before the first, wrap overnight.
+    return max(schedule, key=lambda name: (schedule[name] <= minute, schedule[name]))
+
+
 @dataclass(frozen=True)
 class FundedAutomation:
     id: str
@@ -232,6 +254,7 @@ class FundedAutomation:
     late_trend_start_auto: bool = False
     max_spread: Decimal = DEFAULT_STRATEGY_SPREAD
     late_trend_edge_filter: bool = False
+    schedule: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -758,6 +781,7 @@ class Engine:
             return {"active": False, "reason": self.automation_reason}
         return {
             "active": True, "reason": self.automation_reason, "markets": sorted(session.markets),
+            "schedule": session.schedule, "scheduled": scheduled_strategy(session.schedule, self.clock()),
             "strategies": sorted(session.strategies), "budget": min(session.budget, self.per_buy_limit("live")),
             "max_orders": session.max_orders,
             "attempts": self.funded_attempts(session), "expires": session.expires,
@@ -776,7 +800,8 @@ class Engine:
                                     late_trend_start_after=None, late_trend_start_auto=None, late_trend_slow_reversal=False,
                                     late_trend_dynamic_sizing=False, hypervisor_cap=False,
                                     hypervisor_reference_balance=None, max_spread=DEFAULT_STRATEGY_SPREAD,
-                                    late_trend_edge_filter=False):
+                                    late_trend_edge_filter=False, schedule=None):
+        validate_schedule(schedule, strategies)
         if hypervisor_reference_balance is not None and (
                 not hypervisor_cap or not hypervisor_reference_balance.is_finite() or hypervisor_reference_balance <= 0):
             raise TradeError("A positive reference balance requires the funded hypervisor cap")
@@ -827,6 +852,7 @@ class Engine:
             late_trend_slow_reversal, late_trend_dynamic_sizing, hypervisor_cap, hypervisor_reference_balance,
             late_trend_start_auto=LATE_TREND in strategies and automatic,
             max_spread=max_spread, late_trend_edge_filter=late_trend_edge_filter,
+            schedule=dict(schedule) if schedule else None,
         )
         self.next_funded_scan.clear()
         self.funded_signals.clear()
@@ -1387,6 +1413,11 @@ class Engine:
             if order["kind"] == "immediate":
                 order["state"], order["message"] = "canceled", str(exc)
                 self.ledger.save("paper")
+            return
+        if (order["action"] == "buy" and order["source"] in STRATEGIES
+                and scheduled_strategy(self.state("paper").get("schedule"), now) not in (None, order["source"])):
+            order["state"], order["message"] = "canceled", "Outside scheduled entry window"
+            self.ledger.save("paper")
             return
         if order["action"] == "buy" and order["source"] in STRATEGY_PROFILES:
             reason = self.market_chaos_reason("paper", market, now)
@@ -2110,6 +2141,16 @@ class Engine:
             "mode": mode, "slug": slug, "side": side, "action": "buy", "kind": "limit" if maker else "immediate",
             "budget": budget, "limit": price, "exits": exits,
         }, source=name, scalp_profile=maker, buy_depth=depth if mode == "live" else None, risk_plan=risk_plan)
+        schedule = self.state("paper").get("schedule") if mode == "paper" else (
+            self.automation.schedule if self.automation else None)
+        if schedule:
+            now = self.clock()
+            if scheduled_strategy(schedule, now) != name:
+                raise TradeError("Outside scheduled entry window")
+            # Strategy orders live under a minute, so only one boundary can occur.
+            boundary = (int(now) // 60 + 1) * 60
+            if scheduled_strategy(schedule, boundary) != name:
+                order["expiry"] = min(order["expiry"], boundary)
         if name == SNIPE and mode == "paper":
             order["snipe_book_time"] = self.books[slug]["time"]
         if late:
@@ -2141,6 +2182,9 @@ class Engine:
     def validate_funded_entry(self, order, session):
         self.check_funded_session(session)
         slug, strategy = order["slug"], order["source"]
+        checked_at = self.clock()
+        if scheduled_strategy(session.schedule, checked_at) not in (None, strategy):
+            raise TradeError("Outside scheduled entry window")
         late = strategy == LATE_TREND
         maker_only = strategy in STRATEGY_PROFILES
         kind = "limit" if maker_only else "immediate"
@@ -2246,7 +2290,7 @@ class Engine:
                                        late_trend_start_after=starts_after)
             signals[SNIPE], snipe_confidence = self.sample_snipe_confidence(slug)
             for name in STRATEGIES:
-                if name not in session.strategies:
+                if name not in session.strategies or scheduled_strategy(session.schedule, self.clock()) not in (None, name):
                     continue
                 side = signals.get(name)
                 if side is None:
@@ -2859,6 +2903,10 @@ class Engine:
             candidate = {"slug": slug, "side": side, "name": name, "key": key, "time": self.clock(), "status": "Candidate"}
             if name == SNIPE:
                 candidate["confidence"] = snipe_confidence
+            if scheduled_strategy(self.state("paper").get("schedule"), self.clock()) not in (None, name):
+                candidate["status"] = "Outside schedule"
+                self.signals[key, name] = candidate
+                continue
             if not self.running[name] and name != LATE_TREND:
                 self.signals[key, name] = candidate
                 continue

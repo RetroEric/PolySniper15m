@@ -403,3 +403,11 @@ The full `report.json` lists coverage, realized P&L, paired comparisons, missed 
 Ollama is optional. The default local model is `qwen3.5:4b`, with another installed model selectable after `--ollama`. It receives a compact calculation summary and event excerpts after replay. The deterministic output remains available if the model times out or its response fails schema or evidence validation.
 
 Add `--compare-exits` to the edge-study replay command to compare default exits, unconditional qualifying 99¢ cash-out, and a $0.01 KNN take-profit. Each execution scenario mirrors baseline paper entry fills. The holdout exit_comparison reports net P&L differences, realized drawdown, filled exits, early-sale proceeds less settlement value, unmatched sells, and capture coverage. Training uses labels received before midnight New York time on the cutoff date. The 30-date gate measures coverage only.
+
+## Daily strategy schedule
+
+In Paper, open **Daily schedule**, check **Daily entry schedule (ET)** and save. Then enable the individual bots. In Funded, open **Funded schedule** beside the entry controls. Enable the schedule and choose **Save for funded setup**. The saved times and matching strategies appear in the next automation setup for review. Changes inside setup apply only to that session. The default times give Late Trend the 8:15 AM to 4:30 PM window and Snipe the 4:30 PM to 8:15 AM window, in New York local time.
+
+Set two to four distinct start times. Each strategy owns the window from its start until the next start, including overnight. Blank times exclude a strategy. A paused bot leaves its window idle. Turning scheduling off restores normal operation for all enabled strategies.
+
+Only new strategy entries follow the schedule. Positions retain their exit rules. Existing round restrictions and session limits still apply. Paper saves its schedule across restarts with bots paused. The funded preset survives restarts. Each active schedule ends with its session and never rearms it.

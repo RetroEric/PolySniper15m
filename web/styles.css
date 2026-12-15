@@ -297,3 +297,10 @@ dialog::backdrop { background: #080b10bb; }
 .manual-targets button.on { border-color: var(--accent); color: var(--accent); }
 .manual-order-status { display: flex; align-items: center; gap: 8px; padding-top: 8px; }
 .manual-order-status span { flex: 1; overflow-wrap: anywhere; }
+
+.daily-cycle { padding: 9px 13px; color: var(--muted); font-size: 12px; }
+.daily-cycle summary { cursor: pointer; }
+.daily-cycle p { margin: 8px 0; line-height: 1.45; }
+.daily-cycle input[type="time"] { width: 100%; min-width: 0; color-scheme: dark; }
+.daily-cycle input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+#paper-times { margin: 10px 0; }

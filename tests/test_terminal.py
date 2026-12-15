@@ -26,6 +26,8 @@ from terminal.engine import (
     Engine,
     Ledger,
     TradeError,
+    scheduled_strategy,
+    validate_schedule,
     estimate_size,
     exit_trigger,
     fee_total,
@@ -1531,7 +1533,7 @@ def test_snipe_accepts_first_fresh_qualifying_quote(rig, invalid):
 
 
 
-@pytest.mark.parametrize("change", [None, "chance", "offer"])
+@pytest.mark.parametrize("change", [None, "chance", "offer", "handoff"])
 @pytest.mark.parametrize("rig", ["round_open"], indirect=True)
 def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
     engine, sdk, now = rig
@@ -1542,6 +1544,8 @@ def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
         assert not manual
         sdk.previews.append(order["id"])
         now[0] += 1
+        if change == "handoff":
+            now[0] = START + 60
         if change == "chance":
             snipe_book(engine, bid=".63", ask=".65")
         elif change == "offer":
@@ -1558,7 +1562,11 @@ def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
         sdk.preview = preview
         sdk.place = place
         await connect_and_arm_manual(engine)
-        await arm_auto(engine, strategies={"snipe"})
+        if change == "handoff":
+            await arm_auto(engine, strategies={"snipe", "late_trend"},
+                           schedule={"snipe": "00:05", "late_trend": "00:06"})
+        else:
+            await arm_auto(engine, strategies={"snipe"})
         for _ in range(13):
             now[0] += 1
             snipe_book(engine)
@@ -5428,3 +5436,98 @@ def test_manual_desk_excludes_strategy_exit_models_and_other_holdings(rig, monke
             await engine.manual_preview(manual_payload())
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("instant,expected", [
+    ("2026-12-15T00:00:00-05:00", "snipe"),
+    ("2026-12-15T08:14:59-05:00", "snipe"),
+    ("2026-12-15T08:15:00-05:00", "late_trend"),
+    ("2026-07-15T16:29:59-04:00", "late_trend"),
+    ("2026-07-15T16:30:00-04:00", "snipe"),
+    ("2026-11-01T01:30:00-04:00", "snipe"),
+    ("2026-11-01T01:30:00-05:00", "snipe"),
+])
+def test_daily_schedule(instant, expected):
+    schedule = {"snipe": "16:30", "late_trend": "08:15"}
+    assert scheduled_strategy(schedule, datetime.fromisoformat(instant).timestamp()) == expected
+
+
+def test_schedule_validation():
+    for value in ("24:00", "08:60", "08:15", "1:05"):
+        with pytest.raises(TradeError):
+            validate_schedule({"snipe": value, "late_trend": "08:15"})
+    with pytest.raises(TradeError):
+        validate_schedule({"snipe": "16:30", "late_trend": "08:15"}, {"snipe"})
+
+
+def test_paper_schedule_gates_enabled_snipe(rig):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state["schedule"] = {"late_trend": "00:05", "snipe": "00:09"}
+    engine.set_paper_strategy("snipe", True)
+
+    async def workflow():
+        for second in range(230, 241):
+            now[0] = START + second
+            snipe_book(engine)
+            await engine.maintain()
+            assert bool(state["orders"]) == (second == 240)
+
+    asyncio.run(workflow())
+
+
+def test_paper_schedule_api_restart(rig, tmp_path):
+    engine, sdk, now = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+    schedule = {"snipe": "16:30", "late_trend": "08:15"}
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            assert (await client.get("/api/state", headers=headers)).json()["paper_schedule"] is None
+            response = await client.post("/api/paper-schedule", headers=headers, json={"schedule": schedule})
+            assert response.status_code == 200
+            engine.set_paper_strategy("snipe", True)
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.state("paper")["schedule"] == schedule
+        assert not any(restored.running.values()) and restored.automation is None
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_funded_schedule_preset_is_not_authorization(rig, tmp_path):
+    engine, sdk, now = rig
+    base = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    schedule = {"snipe": "16:30", "late_trend": "08:15"}
+    path = "/api/funded-schedule-preset"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            assert (await client.post(path, json={"schedule": schedule})).status_code == 403
+            assert (await client.post(path, headers=headers, json={"schedule": schedule})).status_code == 200
+            live = (await client.get("/api/state?mode=live")).json()
+            assert live["funded_schedule_preset"] == schedule and live["paper_schedule"] is None
+            assert not engine.live_armed and not engine.automation
+            await connect_and_arm_manual(engine)
+            payload = {"markets": ["BTC-15"], "strategies": list(schedule), "schedule": schedule,
+                       "max_orders": 2, "duration_minutes": 60, "confirmation": "ARM FUNDED AUTOMATION"}
+            response = await client.post("/api/funded-automation/arm", headers=headers, json=payload)
+            assert response.json()["scheduled"] == "snipe"
+            assert (await client.post(path, headers=headers, json={"schedule": None})).status_code == 409
+            assert not sdk.sent
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.state("live")["schedule_preset"] == schedule
+        assert not restored.live_armed and restored.automation is None
+    finally:
+        restored.ledger.conn.close()

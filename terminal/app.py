@@ -75,6 +75,8 @@ from .engine import (
     reference_regime,
     reference_window,
     usable_book,
+    scheduled_strategy,
+    validate_schedule,
 )
 from .status_context import SENTIMENT_INTERVAL, SENTIMENT_MAX_AGE, StatusContext
 from .venue import (
@@ -243,7 +245,12 @@ class HypervisorReferenceUpdate(Strict):
     reference_balance: HypervisorReferenceBalance | None
 
 
+class EntrySchedule(Strict):
+    schedule: dict[StrategyName, str] | None
+
+
 class FundedAutomationArm(Strict):
+    schedule: dict[StrategyName, str] | None = None
     markets: set[Key] = Field(min_length=1, max_length=len(MARKET_KEYS))
     strategies: set[StrategyName] = Field(min_length=1, max_length=len(STRATEGIES))
     budget: Decimal = Field(default=Decimal(10), gt=0, le=MAX_FUNDED_PER_BUY, decimal_places=2)
@@ -371,6 +378,9 @@ def snapshot(engine, mode, key):
                   "started": state["started"]},
         "signals": [signals[key, name] for name in STRATEGIES
                     if (key, name) in signals and signals[key, name]["slug"] == slug],
+        "funded_schedule_preset": engine.state("live").get("schedule_preset"),
+        "paper_schedule": engine.state("paper").get("schedule"),
+        "paper_scheduled": scheduled_strategy(engine.state("paper").get("schedule"), engine.clock()),
         "strategies": engine.running, "spread": engine.spread,
         "fgi_filter": state.get("fgi_filter", {"enabled": False, "threshold": 15}),
         "fgi_feed": engine.sentiment_feed() if engine.sentiment_feed else None,
@@ -1057,6 +1067,26 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             position["high"] = "0"
             engine.event(body.mode, f"Exit rules updated for {position['key']}")
             engine.ledger.save(body.mode)
+        return {"ok": True}
+
+    @app.post("/api/funded-schedule-preset")
+    async def funded_schedule_preset(body: EntrySchedule, engine: E):
+        async with mutate(engine):
+            if engine.automation is not None:
+                raise TradeError("Stop funded automation before changing the saved schedule")
+            validate_schedule(body.schedule)
+            engine.state("live")["schedule_preset"] = body.schedule
+            engine.event("live", f"Funded schedule preset (ET): {body.schedule or 'off'}")
+            engine.ledger.save("live")
+        return {"ok": True}
+
+    @app.post("/api/paper-schedule")
+    async def paper_schedule(body: EntrySchedule, engine: E):
+        async with mutate(engine):
+            validate_schedule(body.schedule)
+            engine.state("paper")["schedule"] = body.schedule
+            engine.event("paper", f"Daily entry schedule (ET): {body.schedule or 'off'}")
+            engine.ledger.save("paper")
         return {"ok": True}
 
     @app.post("/api/strategy")
