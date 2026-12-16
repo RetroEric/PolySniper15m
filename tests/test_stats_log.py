@@ -121,4 +121,9 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert totals == stats["modes"]["paper"]["breakdowns"]["source"]["snipe"]
         assert totals["net_usd"] == "-1.25" and totals["fees_usd"] == "0.04"
         assert totals["max_realized_drawdown_usd"] == "2.50" and totals["win_pct"] == 25
+        round_totals = stats["modes"]["paper"]["round_scorecard"]["overall"]
+        assert round_totals["rounds"] == 1 and round_totals["net_usd"] == "-1.25"
+        assert round_totals["win_pct"] == 0 and round_totals["net_per_dollar_deployed_matched_rounds"] is None
+        assert stats["modes"]["live"]["verified_rebate_credits_usd"] is None
+        assert samples[-1]["ledger_save_ms"]["samples"] >= 2
     engine.ledger.conn.close()

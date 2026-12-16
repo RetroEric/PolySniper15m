@@ -102,6 +102,7 @@ Sign in on the cloud instance and choose **Journal > Codex context ZIP · Both m
 Open `README.md` in the ZIP for a summary and an analysis prompt. Attach the ZIP to Codex or give Codex its local path. Each download is a complete snapshot. Avoid adding overlapping exports together.
 
 - `stats.json` separates Paper and Funded results by strategy, market, side, exit reason, closing date and estimated entry hour in New York. Net P&L includes fees. Partial exits are separate observations, and realized drawdown excludes open positions.
+- `round_scorecard` groups partial exits by strategy and round. Open rounds and unverified rebate credits are excluded from its return figures. Return on deployed capital uses closed rounds whose exit quantity matches the recorded entry quantity.
 - `paper/` and `live/` contain all retained exits, cumulative order records and outstanding positions as NDJSON. Dashboard win-rate and daily display resets do not truncate these histories.
 - `diagnostics.ndjson` covers up to seven days of worker and feed health, limits, strategy settings and schedules. New samples include the known installed revision and percentiles of the last 2,048 journal saves. The export also summarizes funded decision-to-submit latency, submit-to-acknowledgement latency and decision-time quote age from retained orders with valid timestamps.
 - Account identifiers, credentials, exchange order IDs, free-form logs and the database are excluded. Price history and detailed decision logs remain separate downloads.

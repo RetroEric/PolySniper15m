@@ -10,16 +10,18 @@ from datetime import datetime
 from decimal import Decimal
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .engine import ET, jsonify
-from .stats_log import INTERVAL, RETENTION
+from .engine import ACTIVE, ET, jsonify
+from .stats_log import INTERVAL, RETENTION, timing_summary
 from .venue import num
 
 EXIT = "time slug key side qty entry exit fees pnl source reason held_seconds"
-ORDER = "created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing"
-POSITION = "opened_at end slug key side qty basis entry_gross source high"
+ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
+         "submitted_at acknowledged_at")
+POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
-            "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal hypervisor_cap")
+            "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal late_trend_momentum "
+            "late_trend_hedge hypervisor_cap hypervisor_enabled hypervisor_reference_balance pause_during_market_chaos")
 
 
 def select(record, fields):
@@ -78,13 +80,98 @@ def summarize(rows):
         field: {name: performance(bucket) for name, bucket in values.items()} for field, values in groups.items()}}
 
 
-def build(path, now, demo, revision):
-    # One SQLite snapshot for both modes and samples. Release it before analysis and compression.
+def read_snapshot(path, now, *, diagnostics=False):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("BEGIN")
         journals = dict(conn.execute("SELECT mode, journal FROM ledger"))
-        samples = conn.execute("SELECT time, payload FROM diagnostic_stats WHERE time BETWEEN ? AND ? ORDER BY time",
-                               (now - RETENTION, now)).fetchall()
+        samples = []
+        if diagnostics and conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'diagnostic_stats'").fetchone():
+            samples = conn.execute("SELECT time, payload FROM diagnostic_stats WHERE time BETWEEN ? AND ? ORDER BY time",
+                                   (now - RETENTION, now)).fetchall()
+    return {mode: json.loads(raw) for mode, raw in journals.items()}, samples
+
+
+def round_scorecard(rows, orders, positions):
+    rounds = {}
+    buys = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    open_slugs = {p["slug"] for p in positions}
+    for order in orders:
+        if order["action"] == "buy" and num(order.get("filled", 0)) > 0:
+            buy = buys[order["slug"], order.get("source")]
+            buy[0] += num(order["filled"])
+            buy[1] += num(order.get("gross", 0)) + num(order.get("fees", 0))
+    for row in rows:
+        key = row["slug"], row["source"], row["key"]
+        entry = rounds.setdefault(key, dict(pnl=Decimal(0), fees=Decimal(0), qty=Decimal(0), time=row["time"]))
+        for field in ("pnl", "fees", "qty"):
+            entry[field] += num(row.get(field, 0))
+        entry["time"] = max(entry["time"], row["time"])
+    groups = defaultdict(list)
+    for (slug, source, market), row in sorted(rounds.items(), key=lambda item: (item[1]["time"], item[0])):
+        if slug not in open_slugs:
+            qty, cost = buys[slug, source]
+            row["deployed"] = cost if qty > 0 and qty == row["qty"] and cost > 0 else None
+            for key in (("overall", "all"), ("source", source), ("market", market),
+                        ("source_market", f"{source}/{market}")):
+                groups[key].append(row)
+
+    def summarize_rounds(bucket):
+        scores = performance(bucket)
+        sessions = defaultdict(lambda: Decimal(0))
+        for row in bucket:
+            sessions[local(row["time"])[:10]] += row["pnl"]
+        matched = [row for row in bucket if row["deployed"] is not None]
+        deployed = sum((row["deployed"] for row in matched), Decimal(0))
+        scores["rounds"] = scores.pop("exits")
+        return scores | {
+            "worst_exit_day_usd": min(sessions.values(), default=None),
+            "deployed_usd_matched_rounds": deployed, "rounds_with_matched_entry_cost": len(matched),
+            "net_per_dollar_deployed_matched_rounds": sum(row["pnl"] for row in matched) / deployed if deployed else None,
+        }
+
+    result = {"overall": summarize_rounds(groups.get(("overall", "all"), [])), "breakdowns": defaultdict(dict)}
+    for (field, name), bucket in groups.items():
+        if field != "overall":
+            result["breakdowns"][field][name] = summarize_rounds(bucket)
+    return result
+
+
+def pending_positions(orders, positions, now):
+    activity = defaultdict(list)
+    for order in orders:
+        activity[order["slug"]].append(order)
+    result = []
+    for position in sorted(positions, key=lambda p: (p["end"], p["slug"])):
+        if position["end"] > now:
+            continue
+        market_orders = activity[position["slug"]]
+        result.append(select(position, POSITION) | {
+            "expired_seconds": now - position["end"],
+            "working_orders": sum(o.get("state") in ACTIVE for o in market_orders),
+            "recorded_filled_orders": sum(num(o.get("filled", 0)) > 0 for o in market_orders),
+        })
+    return result
+
+
+def execution_profile(orders):
+    groups = defaultdict(list)
+    for order in orders:
+        decision = order.get("decision", {})
+        sent, ack = order.get("submitted_at"), order.get("acknowledged_at")
+        for name, start, end in (
+            ("decision_to_submit_ms", decision.get("time"), sent),
+            ("submit_to_ack_ms", sent, ack),
+            ("decision_book_age_ms", decision.get("book_time"), decision.get("time")),
+        ):
+            if start is not None and end is not None:
+                groups[name].append((end - start) * 1000)
+    return {name: timing_summary(groups.get(name, ())) for name in
+            ("decision_to_submit_ms", "submit_to_ack_ms", "decision_book_age_ms")}
+
+
+def build(path, now, demo, revision):
+    # Finish the SQLite read transaction before scoring or compressing the export.
+    journals, samples = read_snapshot(path, now, diagnostics=True)
 
     info = {"schema": 1, "generated_et": local(now), "demo": demo,
             "installed_revision": revision if re.fullmatch("[a-f0-9]{40}", revision or "") else None,
@@ -101,7 +188,7 @@ def build(path, now, demo, revision):
                     stream.write((jsonify(row) + "\n").encode())
 
         for mode, label in (("paper", "Paper"), ("live", "Funded")):
-            state = json.loads(journals.pop(mode))
+            state = journals.pop(mode)
             rows = sorted(state["blotter"], key=lambda r: r["time"])
             orders = list(state["orders"].values())
             positions = state["positions"].values()
@@ -111,6 +198,13 @@ def build(path, now, demo, revision):
                 "count": len(buys), "with_fills": sum(num(o.get("filled", 0)) > 0 for o in buys),
                 "states": Counter(o["state"] for o in buys),
             }
+            stats["entry_orders"]["fill_rate"] = stats["entry_orders"]["with_fills"] / len(buys) if buys else None
+            stats["round_scorecard"] = round_scorecard(rows, orders, positions)
+            pending = pending_positions(orders, positions, now)
+            stats["expired_positions"] = {"count": len(pending),
+                                          "basis_usd": sum((num(p.get("basis", 0)) for p in pending), Decimal(0))}
+            stats["verified_rebate_credits_usd"] = None
+            stats["execution_profile"] = execution_profile(orders)
             stats.update(orders=len(orders), positions=len(positions), first_exit_et=local(rows[0]["time"]) if rows else None,
                          last_exit_et=local(rows[-1]["time"]) if rows else None)
             info["modes"][mode] = stats
@@ -123,11 +217,15 @@ def build(path, now, demo, revision):
             records(mode + "/exits", (select(r, EXIT) | {"time_et": local(r["time"])} for r in rows))
             records(mode + "/orders", (select(o, ORDER) for o in orders))
             records(mode + "/positions", (select(p, POSITION) for p in positions))
+            records(mode + "/expired-positions", pending)
 
         records("diagnostics", (diagnostic(json.loads(payload)) for _, payload in samples))
         archive.writestr("stats.json", json.dumps(info, default=str, indent=2, allow_nan=False))
         lines.extend(["## Reading the files", "",
                       "stats.json covers all retained ledger exits, including settlements. Partial exits count separately.",
+                      "round_scorecard combines exit legs by strategy and round, excluding rounds with remaining holdings.",
+                      "Capital uses reconciled entry quantities, including buy fees. Rebate credits are unverified in this export.",
+                      "Expired positions retain their original basis while funded settlement is pending.",
                       "Net already includes fees. Drawdown uses cumulative net by exit time from zero, excluding open risk.",
                       "Orders show cumulative fills per order. Outstanding positions may await settlement.",
                       "NDJSON has one record per line. Numeric timestamps are Unix seconds. ET means America/New_York.",
