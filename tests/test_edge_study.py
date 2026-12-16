@@ -155,6 +155,42 @@ def test_snipe_runner_replay_leaves_only_paid_for_quantity_to_settle(tmp_path, p
         assert (runner["net"] > base["net"]) == bool(payout)
 
 
+@pytest.mark.parametrize("wins", [True, False])
+def test_snipe_scale_replay_compares_single_and_staged_entries_after_latency(tmp_path, wins):
+    start = 1797350400
+    market = dict(slug="eth", asset="ETH", minutes=15, start=start, end=start + 900,
+                  tick=".01", step=".01", minimum=".01", target="100")
+    events = [(start, "market", market)]
+    for second in range(56):
+        now = start + second
+        events.append((now, "reference", dict(asset="ETH", time=now, close=100 + second / 10)))
+        bid, ask = (".64", ".66") if second < 40 else (".71", ".72")
+        if second >= 50:
+            bid, ask = (".85", ".86") if wins else (".22", ".23")
+        events.append((now, "book", dict(slug="eth", time=now, observed=now, open=True, source="REST",
+                                         bid=[[bid, "100"]], ask=[[ask, "100"]])))
+    events.append((start + 905, "settlement", dict(slug="eth", payout=int(wins))))
+    path = tmp_path / "scale.jsonl"
+    path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in events))
+    stream = io.StringIO()
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D("7.5"), D(15), D(20)), stream, "test",
+                                profile=Profile("snipe-scale", budget=D(5), session_pause=False)))
+    for scenario in result["partitions"]["holdout"]["scenarios"].values():
+        base, larger, scale = (scenario["arms"][name] for name in ("baseline", "larger_entry", "scale_in"))
+        assert all(arm["reconciled"] for arm in (base, larger, scale))
+        assert base["filled_entries"] == larger["filled_entries"] == 1
+        assert scale["filled_entries"] == 2 and scale["scale_orders"] == scale["filled_scale_orders"] == 1
+        assert 4 < base["deployed_usd"] <= 5 < larger["deployed_usd"] <= D("7.50")
+        assert scale["deployed_usd"] == base["deployed_usd"] + scale["scale_cost_usd"]
+        assert 2 < scale["scale_cost_usd"] <= base["deployed_usd"] / 2
+        if wins:
+            assert scale["net"] > base["net"] > 0
+            assert scale["filled_sell_orders_by_exit"] == {"Snipe take profit": 1}
+        else:
+            assert scale["net"] == -scale["deployed_usd"] < base["net"] < 0
+    assert result["partitions"]["holdout"]["status"]["scale_in"] == "insufficient_evidence"
+
+
 def test_snipe_chop_study_only_enters_on_fresh_aligned_index_trends(tmp_path):
     start = 1797350400
     path = tmp_path / "snipe-chop.jsonl"
