@@ -73,15 +73,35 @@ class VenueError(Exception):
 
     @property
     def definite_rejection(self):
-        return "ORDER_OUTCOME_UNKNOWN" not in self.reasons and (
+        return self.status < 500 and self.status not in {408, 429} and "ORDER_OUTCOME_UNKNOWN" not in self.reasons and (
             self.status in {401, 403, 404, 405, 415, 422}
             or bool(self.reasons & {
                 "INSUFFICIENT_FUNDS", "POST_ONLY_WOULD_CROSS",
                 "ORD_REJECT_REASON_INSUFFICIENT_CREDIT_LIMIT", "ORD_REJECT_REASON_INVALID_PRICE_INCREMENT",
                 "ORD_REJECT_REASON_INCORRECT_QUANTITY", "ORD_REJECT_REASON_UNKNOWN_MARKET",
-                "LOCAL_DEADLINE_PASSED",
             })
         )
+
+
+class SendBlocked(VenueError):
+    """Local checks failed before handing a request to the HTTP client."""
+
+    definite_rejection = True
+
+
+def retry_delay(value, fallback):
+    """Honor both HTTP Retry-After formats without sleeping inside the trade lock."""
+    try:
+        if value.isascii() and value.isdecimal():
+            seconds = float(int(value))
+        else:
+            until = parsedate_to_datetime(value)
+            if until.tzinfo is None:
+                return fallback
+            seconds = until.timestamp() - time.time()
+        return max(seconds, fallback)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return fallback
 
 
 class CredentialError(ValueError):
@@ -246,7 +266,7 @@ class Venue:
         self.backoff = 0
 
     async def request(self, method, path, *, signed=False, signer=None, params=None, payload=None, key=None,
-                      observed=False, deadline=None):
+                      observed=False, deadline=None, before_send=None):
         headers = {"Accept": "application/json", "User-Agent": "Roundline/0.1"}
         if signed:
             signer = signer or self.signer
@@ -257,25 +277,32 @@ class Venue:
                 clock = time.monotonic()
                 wait = max(self.next_request, self.blocked_until) - clock
                 if deadline is not None and time.time() + max(wait, 0) >= deadline:
-                    raise VenueError("Order deadline passed before sending", reasons={"LOCAL_DEADLINE_PASSED"})
+                    raise SendBlocked("Order deadline passed before sending", reasons={"LOCAL_DEADLINE_PASSED"})
+                if self.blocked_until > clock:
+                    # Let exits, operator controls and reconciliation take their next turn.
+                    raise SendBlocked("Exchange rate limit in effect. Request not sent", status=429)
                 if wait <= 0:
                     self.next_request = clock + 0.22
                     break
             await asyncio.sleep(wait)
+        if before_send is not None:
+            before_send()
         if signed:
             headers.update(signer.headers(method, path))
         if key:
             headers["Idempotency-Key"] = key
         try:
-            response = await self.http.request(
-                method, (PRIVATE if signed else PUBLIC) + path, headers=headers, params=params, json=payload,
-            )
-        except httpx.HTTPError as exc:
+            # Bound total time as well as HTTPX's individual I/O timeouts.
+            async with asyncio.timeout(10):
+                response = await self.http.request(
+                    method, (PRIVATE if signed else PUBLIC) + path, headers=headers, params=params, json=payload,
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
             raise VenueError(f"{method} {path} did not return a usable response") from exc
         if response.status_code == 429:
             self.backoff = min(30, max(1, self.backoff * 2))
             retry = response.headers.get("Retry-After", "")
-            delay = max(self.backoff, int(retry)) if retry.isdecimal() else self.backoff
+            delay = retry_delay(retry, self.backoff)
             self.blocked_until = max(self.blocked_until, time.monotonic() + delay)
         elif response.is_success and clock >= self.blocked_until:
             self.backoff = 0
@@ -285,7 +312,8 @@ class Venue:
             data = {}
         if not isinstance(data, dict) or not response.is_success:
             reasons = [
-                detail.get("reason") for detail in data.get("details", []) if isinstance(detail, dict)
+                detail["reason"] for detail in data.get("details", [])
+                if isinstance(detail, dict) and isinstance(detail.get("reason"), str)
             ] if isinstance(data, dict) and isinstance(data.get("details"), list) else []
             raise VenueError(f"{method} {path} returned HTTP {response.status_code}",
                              status=response.status_code, reasons=reasons)
@@ -433,8 +461,13 @@ class Venue:
         data = await self.request("GET", "/v1/portfolio/positions", signed=True, params={"market": segment(slug)})
         if data.get("eof") is not True or not isinstance(data.get("positions"), dict):
             raise ValueError("Venue positions response is incomplete")
-        row = data["positions"].get(slug)
-        return num(row.get("netPositionDecimal", row.get("netPosition"))) if row is not None else Decimal(0)
+        positions = data["positions"]
+        if not positions:
+            return Decimal(0)
+        row = positions.get(slug)
+        if len(positions) != 1 or not isinstance(row, dict) or row.get("marketSlug", slug) != slug:
+            raise ValueError("Venue returned an unrelated or invalid position")
+        return num(row.get("netPositionDecimal", row.get("netPosition")))
 
     async def open_ids(self, slug):
         return {segment(row["id"]) for row in await self.open_orders(slug)}
@@ -443,7 +476,7 @@ class Venue:
         data = await self.request("GET", "/v2/orders/open", signed=True, params={"slugs": segment(slug)})
         if data.get("nextCursor") or data.get("eof") is False or not isinstance(data.get("orders"), list):
             raise ValueError("Venue orders response is incomplete")
-        if any(row.get("marketSlug") != slug for row in data["orders"]):
+        if any(not isinstance(row, dict) or row.get("marketSlug") != slug for row in data["orders"]):
             raise ValueError("Venue returned an unrelated working order")
         return data["orders"]
 
@@ -510,7 +543,7 @@ class Venue:
             raise ValueError("Venue declined the order preview")
         return str(num(row["commissionNotionalTotalCollected"])) if row.get("commissionNotionalTotalCollected") else None
 
-    async def place(self, order):
+    async def place(self, order, *, before_send=None):
         expiry = order["expiry"]
         body = {
             "marketSlug": order["slug"], "side": yes_side(order),
@@ -522,7 +555,7 @@ class Venue:
         if order.get("post_only"):
             body["post_only"] = True
         response = await self.request("POST", "/v2/orders", signed=True, payload=body, key=order["id"],
-                                      deadline=min(expiry, order.get("send_by", expiry)))
+                                      deadline=min(expiry, order.get("send_by", expiry)), before_send=before_send)
         venue_id = segment(response["id"])
         executions = response.get("executions")
         if isinstance(executions, list) and executions and not response.get("pending"):

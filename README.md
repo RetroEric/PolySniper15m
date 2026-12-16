@@ -4,6 +4,8 @@ PolySniper15m is a Unix-compatible browser-based trading terminal (macOS, Ubuntu
 
 PolySniper15m was formerly called Roundline. Existing installations use the same data directories, login, saved settings, environment variables, and relay configuration.
 
+See the [operating guide and readiness assessment](OPERATIONS.md) for release checks, monitoring, incident recovery and rollback. A successful demo verifies the local worker. Funded execution still needs independent verification.
+
 ## Start on macOS or Linux
 
 Install Node.js 22.12+ or 24+, npm, and uv. Clone the repository or extract a release source archive, then run this from the project directory:
@@ -24,13 +26,13 @@ For the offline walkthrough, run `./run.sh --demo` and open [Demo](http://127.0.
 
 Run PolySniper15m from a Git clone with `origin` set to the PolySniper15m GitHub repository. The server account needs write access to the clone's Git directory and the instance data directory, network access to GitHub, and `git`, `uv`, and `npm` on its PATH. The public HTTPS clone can fetch updates without a GitHub login. If your origin uses SSH, configure a key or agent for the server account. For a source-archive installation, launch a clone with the same `--data-dir` and credential settings to enable web upgrades.
 
-The worker checks GitHub's `main` branch at startup and every 24 hours. Use **Check for Updates** in the upper right to check immediately. The update dialog lets you skip that revision or ask for a reminder in 24 hours. Either choice still allows a manual check.
+The regular worker checks GitHub's `main` branch at startup and every 24 hours. Demo skips automatic network checks. Use **Check for Updates** in the upper right to check immediately. The update dialog lets you skip that revision or ask for a reminder in 24 hours. Either choice still allows a manual check.
 
 **Start Upgrade** pauses new entries in Paper and Funded. The worker keeps processing exits, orders, and settlements. Open and unsettled positions carry over in the ledger. The upgrade waits only for working orders and unresolved submissions in either mode to clear. Use **Back to trades** to review orders or **Cancel upgrade** to remove the temporary entry pause. Automated exits are unavailable during restart. Sign back in and review open positions before resuming automation.
 
 The updater builds and tests the selected revision in a private directory under the instance's data directory. It takes a SQLite backup as `before-upgrade.sqlite` in that release directory and starts the new version with the same data directory, credential settings, and server arguments. The original checkout, login, credentials, settings, and trade ledger stay in place. The browser returns to sign-in after restart. Paper bots and funded automation start paused. Future launches through the same clone and data directory use the installed release.
 
-If the build or backup fails, the current worker keeps running and reports the error in **Check for Updates**. If a new worker fails to start, check the worker log and relaunch with the original command. The active release is recorded once the worker is listening. Keep the original Git clone and your instance data directory available to the worker.
+If the build or backup fails, the current worker keeps running and reports the error in **Check for Updates**. The new release is recorded after the worker starts listening and completes a maintenance cycle. A damaged active release marker or an unlaunchable saved release stops startup. Keep the original Git clone and instance data directory available and follow the [recovery procedure](OPERATIONS.md#recovery-and-rollback).
 
 ### Linux installation and migration
 
@@ -45,7 +47,7 @@ npm run build
 ./run.sh
 ```
 
-When updating source, run `uv sync --locked --python 3.11` and `npm ci && npm run build` before restarting. The launcher builds automatically only when `dist/index.html` is absent. Existing Linux deployments using a custom `--data-dir` must keep that argument. To migrate state, stop the old worker, copy the complete data directory to the new host, preserve owner-only permissions, and use its path with `--data-dir`. Run only one worker against a ledger. Account connection does not arm funded automation.
+When updating source, run `uv sync --locked --python 3.11` and `npm ci && npm run build` before restarting. The launcher builds automatically if either `dist/index.html` or `dist/status.html` is missing. Existing Linux deployments using a custom `--data-dir` must keep that argument. To migrate state, stop the old worker, copy the complete data directory to the new host, preserve owner-only permissions, and use its path with `--data-dir`. Run only one worker against a ledger. Account connection does not arm funded automation.
 
 For headless operation, supply **both** `ROUNDLINE_KEY_ID` and `ROUNDLINE_SECRET_KEY` in the worker environment, or connect through browser setup, which saves the key and reconnects at startup. For keys saved separately in Settings, pass `--key-id YOUR_KEY_ID` to connect automatically. Environment credentials take precedence and must match the requested key ID. Settings cannot replace environment-managed credentials. A `.env` file is not loaded automatically. For systemd, an administrator can provide a mode-600 `EnvironmentFile`; never put the secret in command arguments or the unit file. Keep the service's user, HOME, credential directory, and data directory consistent across restarts.
 
@@ -128,7 +130,7 @@ uv run --locked --python 3.11 ruff check terminal relay research tests
 sh scripts/smoke-demo.sh
 ```
 
-The smoke test starts the synthetic demo on loopback port 18786 with a temporary data directory, then stops it. Pass a different free port to the script if needed.
+The smoke test starts the synthetic demo on loopback port 18786 with a temporary data directory, checks liveness, feed and maintenance readiness, setup and login protection, then stops it. Pass a different free port to the script if needed.
 
 ## Access from another device
 

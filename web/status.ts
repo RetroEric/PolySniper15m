@@ -7,6 +7,7 @@ type Round = { key: string; slug: string | null; start: number | null; end: numb
   status: string; has_position: boolean; detail: string | null };
 type Log = { time: number; key: string | null; severity: string; message: string; slug: string | null; detail?: string };
 type Live = {
+  readiness_issues?: string[];
   now: number; demo: boolean; heartbeat: number | null; worker: string; gate: string; session_reason: string;
   session: { started: number; expires: number | null } | null; positions: number; unresolved: number;
   basis: Amount; reserved: Amount; account: { time: number; balance: Amount; buying_power: Amount } | null;
@@ -169,6 +170,9 @@ function renderLive() {
   $('exposure-meta').classList.toggle('accent', live.unresolved > 0);
   text('log-meta', `${lost ? 'Last received' : 'Updated'} · ${stamp(live.now)}`);
   if (!lost) {
+    const issues = live.readiness_issues ?? [];
+    text('readiness', issues.join(' · '));
+    $('readiness').hidden = !issues.length;
     renderRounds(live.rounds);
     renderLogs();
   }

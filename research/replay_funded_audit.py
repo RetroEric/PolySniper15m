@@ -54,7 +54,8 @@ class OfflineExchange:
     async def preview(self, order, *, manual):
         return None
 
-    async def place(self, order):
+    async def place(self, order, *, before_send):
+        before_send()
         assert order["kind"] == "immediate"
         key = order["id"]
         self.pending[key] = order.copy()
@@ -67,7 +68,7 @@ class OfflineExchange:
     async def settlement(self, slug):
         return self.payouts.get(slug)
 
-    async def check_resolution(self, slug, signed_qty, bought, sold, payout):
+    async def check_resolution(self, slug, signed_qty, bought, sold, payout, *, recovered_entry=False):
         # Single simulated owner, with settlement supplied only on its receipt tick.
         if slug not in self.payouts:
             return ResolutionCheck.MISSING

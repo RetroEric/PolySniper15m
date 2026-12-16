@@ -1,10 +1,11 @@
 """Read-only projections and dashboard history for the funded account."""
 
 import asyncio
+import time
 from collections import defaultdict
 from decimal import Decimal
 
-from .engine import FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, reserve
+from .engine import FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, reserve, usable_book
 from .venue import VenueError, num
 
 SAMPLE_SECONDS = 300
@@ -186,6 +187,41 @@ def unresolved(order):
     return order["state"] in {"uncertain", "submitting"} or bool(order.get("lookup_missing"))
 
 
+def readiness_issues(engine):
+    """Local checks only. No venue requests and no wait for the trading lock."""
+    issues = []
+    now = engine.clock()
+    if engine.restarting:
+        issues.append("Worker restarting")
+    if engine.maintenance_seen is None or not 0 <= now - engine.maintenance_seen <= 15:
+        issues.append("Waiting for a successful maintenance cycle")
+    if engine.ledger.funded_save_failed:
+        issues.append("Funded journal write failed. Restart and reconcile before resuming")
+    if getattr(engine.venue, "blocked_until", 0) > time.monotonic():
+        issues.append("Exchange rate limit in effect")
+    journal = engine.state("live")
+    orders = engine.active_orders("live")
+    if engine.venue.signer is None and (engine.account_expected or orders or journal["positions"]):
+        issues.append("Funded account disconnected")
+    if any(o["state"] == "uncertain" or o.get("lookup_missing") for o in orders):
+        issues.append("Funded order awaiting reconciliation")
+    if any(o.get("cancel_pending") for o in orders):
+        issues.append("Funded entry cancellation awaiting confirmation")
+    if any(p.get("settlement_pending") for p in journal["positions"].values()):
+        issues.append("Funded settlement awaiting account verification")
+    for key in FUNDED_MARKET_KEYS:
+        slug = engine.active.get(key)
+        market, book = engine.markets.get(slug), engine.books.get(slug)
+        if (not market or not market["start"] <= now < market["end"] or not usable_book(book, now)
+                or now - book["time"] > 5 or not book.get("bid") or not book.get("ask")):
+            issues.append(f"{key} needs a fresh two-sided book")
+        asset = key.split("-")[0]
+        latest = max(engine.reference.get(asset, {}), default=None)
+        if latest is None or not -1 <= now - latest <= 5:
+            issues.append(f"{asset} reference unavailable or stale")
+    return issues
+
+
 def activity_log(journal, orders):
     result = []
     for event in journal["events"]:
@@ -208,7 +244,7 @@ def activity_log(journal, orders):
     return sorted(result, key=lambda event: event["time"], reverse=True)[:250]
 
 
-def live(engine, store, restarting):
+def live(engine, store):
     now = engine.clock()
     seen = engine.maintenance_seen
     journal = engine.state("live")
@@ -224,7 +260,8 @@ def live(engine, store, restarting):
         account = {"time": engine.account_seen, "balance": engine.account_balance, "buying_power": engine.account}
     return {
         "now": now, "demo": engine.demo, "heartbeat": seen,
-        "worker": "Restarting" if restarting else "Starting" if seen is None else "Online" if now - seen <= 15 else "Stale",
+        "readiness_issues": readiness_issues(engine),
+        "worker": "Restarting" if engine.restarting else "Starting" if seen is None else "Online" if 0 <= now - seen <= 15 else "Stale",
         "gate": "Halted" if journal["halt"] else "Armed" if engine.live_armed else "Disarmed",
         "session": {"started": active.started, "expires": active.expires} if active else None,
         "session_reason": "Session expired" if session and active is None else engine.automation_reason,

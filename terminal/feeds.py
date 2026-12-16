@@ -24,7 +24,10 @@ async def cycle(engine, lookup, label, every, *, error_interval=None):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.debug("%s waiting: %s", label, exc)
+            if label == "Trade worker":
+                log.error("Trade worker cycle failed (%s). Retrying.", type(exc).__name__)
+            else:
+                log.debug("%s waiting (%s)", label, type(exc).__name__)
             if error_interval:
                 engine.feed_note = f"{label} delayed"
             delay = min(error_interval or 20, max(interval(), delay * 2))
@@ -136,7 +139,7 @@ async def market_stream(engine):
                 if "trade" in message:
                     record_trade(engine, message["trade"])
         except Exception as exc:
-            log.debug("Market stream reconnecting: %s", exc)
+            log.debug("Market stream reconnecting (%s)", type(exc).__name__)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -163,7 +166,7 @@ async def private_stream(engine):
                     if row.get("currency") == "USD":
                         engine.update_account_balance(parse_account_balance(row))
         except Exception as exc:
-            log.debug("Private stream reconnecting: %s", exc)
+            log.debug("Private stream reconnecting (%s)", type(exc).__name__)
         finally:
             engine.private_online = False
         await asyncio.sleep(2)

@@ -163,3 +163,73 @@ def test_browser_password_setup_resumes_and_can_skip_account(tmp_path, offline_w
         assert not (tmp_path / "UserData.json").exists()
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("origin", ["https://wrong.example", "https://terminal.example/path",
+                                    "https://user@terminal.example", "https://terminal.example?x=1"])
+def test_rejects_inconsistent_trusted_origin(tmp_path, origin):
+    with pytest.raises(ValueError, match="exact terminal host"):
+        app.create_app(tmp_path / "demo.sqlite", demo=True, credentials={"kind": "password"},
+                       trusted_host="terminal.example", trusted_origin=origin)
+
+
+def test_demo_lock_excludes_second_worker_and_releases_on_shutdown(tmp_path, offline_worker):
+    db = tmp_path / "demo.sqlite"
+
+    async def workflow():
+        first = app.create_app(db, demo=True)
+        second = app.create_app(db, demo=True)
+        async with first.router.lifespan_context(first):
+            with pytest.raises(RuntimeError, match="owns this ledger"):
+                async with second.router.lifespan_context(second):
+                    pytest.fail("Second worker started")
+        async with second.router.lifespan_context(second):
+            assert not second.state.engine.live_armed
+        assert not (tmp_path / "terminal.sqlite").exists()
+
+    asyncio.run(workflow())
+
+
+def test_data_directory_defaults_are_portable(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "custom"))
+    monkeypatch.setattr(app.sys, "platform", "darwin")
+    assert app.default_data_dir() == tmp_path / "Library/Application Support/Roundline"
+    monkeypatch.setattr(app.sys, "platform", "linux")
+    assert app.default_data_dir() == tmp_path / "custom/roundline"
+    monkeypatch.setenv("XDG_DATA_HOME", "relative")
+    assert app.default_data_dir() == tmp_path / ".local/share/roundline"
+
+
+@pytest.mark.parametrize("case", ["missing_id", "bad_port", "damaged_release"])
+def test_configuration_errors_stop_before_worker_start(tmp_path, monkeypatch, capsys, case):
+    import os
+
+    args = ["terminal", "--data-dir", str(tmp_path)]
+    monkeypatch.delenv("ROUNDLINE_KEY_ID", raising=False)
+    monkeypatch.delenv("ROUNDLINE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("ROUNDLINE_UPDATE_RELEASE", raising=False)
+    if case == "missing_id":
+        monkeypatch.setenv("ROUNDLINE_SECRET_KEY", "sensitive-fixture")
+        message = "matching ROUNDLINE_KEY_ID"
+    elif case == "bad_port":
+        args += ["--demo", "--port", "65536"]
+        message = "--port must be"
+    else:
+        args += ["--demo"]
+        source = app.updates.UpdateSource(app.ROOT, tmp_path / "demo.sqlite")
+        source.ensure_home()
+        (source.home / "active.json").write_text("invalid")
+        message = "Cannot launch the saved release"
+    monkeypatch.setattr(app.sys, "argv", args)
+    monkeypatch.setattr(app, "create_app", lambda *_a, **_kw: pytest.fail("Started worker"))
+    previous = os.umask(0o077)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            app.command_line()
+    finally:
+        os.umask(previous)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert message in err and "sensitive-fixture" not in err
+    assert not list(tmp_path.glob("*.sqlite"))

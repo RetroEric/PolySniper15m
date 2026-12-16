@@ -33,12 +33,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 sys.path.insert(0, sys.argv[1])
 from terminal.app import create_app
+from terminal.status import readiness_issues
 
 async def main():
     with TemporaryDirectory() as path:
         app = create_app(Path(path) / "demo.sqlite", demo=True)
         async with app.router.lifespan_context(app):
-            assert app.state.engine.demo
+            engine = app.state.engine
+            assert engine.demo and engine.venue.signer is None and not engine.live_armed
+            async with asyncio.timeout(20):
+                while readiness_issues(engine):
+                    await asyncio.sleep(0.1)
             for page in ("index.html", "status.html"):
                 assert (Path(sys.argv[1]) / "dist" / page).is_file()
 
@@ -111,10 +116,20 @@ class UpdateSource:
         if not self.home.exists():
             return None
         self.ensure_home()
-        name = load_json(self.home / "active.json").get("release")
-        if isinstance(name, str) and RELEASE.fullmatch(name):
-            return self.home / name
-        return None
+        marker = self.home / "active.json"
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise UpdateError("The active release marker must be an owner-only file.")
+        name = load_json(marker).get("release")
+        if not isinstance(name, str) or not RELEASE.fullmatch(name):
+            raise UpdateError("Invalid active release marker.")
+        release = self.home / name
+        if release.is_symlink() or not release.is_dir():
+            raise UpdateError("The active release directory is missing or invalid.")
+        return release
 
     def activate(self, release):
         self.ensure_home()
@@ -203,6 +218,14 @@ class UpdateSource:
         with closing(sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True)) as current:
             with closing(sqlite3.connect(target)) as backup:
                 current.backup(backup)
+                if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise UpdateError("The ledger backup failed SQLite verification.")
+                rows = dict(backup.execute("SELECT mode, journal FROM ledger"))
+                for mode in ("paper", "live"):
+                    record = json.loads(rows.get(mode, "null"))
+                    if not isinstance(record, dict) or not all(
+                            isinstance(record.get(key), dict) for key in ("positions", "orders")):
+                        raise UpdateError("The ledger backup is missing a complete trading journal.")
 
 
 class Updates:

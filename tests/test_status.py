@@ -220,3 +220,62 @@ def test_sentiment_poll_limit_survives_failure_and_restart(tmp_path, monkeypatch
     now[0] += 1
     assert ctx.snapshot()["sentiment"]["status"] == "Stale"
     engine.ledger.conn.close()
+
+
+def test_health_and_readiness_are_bodyless_and_do_not_wait_for_trade_lock(tmp_path):
+    from terminal import feeds
+
+    now = [NOW]
+    engine = make_engine(tmp_path, now)
+    app = create_app(tmp_path / "demo.sqlite", supplied_engine=engine, demo=True, credentials={"kind": "pin"})
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with (app.router.lifespan_context(app), engine.lock,
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client):
+            async def probe(expected):
+                assert (await client.get("/healthz")).status_code == 204
+                response = await asyncio.wait_for(client.get("/readyz"), 1)
+                assert response.status_code == expected
+                assert not response.content and response.headers["cache-control"] == "no-store"
+                assert not response.cookies
+
+            await probe(503)
+            assert (await client.head("/healthz")).status_code == 204
+            assert (await client.post("/readyz")).status_code == 401
+            assert (await client.get("/readyz", headers={"Host": "wrong.example"})).status_code == 403
+            assert (await client.get("/api/status/live")).status_code == 401
+            engine.maintenance_seen = now[0]
+            await probe(503)
+            await feeds.demo_tick(engine)
+            await probe(204)
+            assert not engine.live_armed and engine.venue.signer is None
+            now[0] += 6
+            await probe(503)
+            await feeds.demo_tick(engine)
+            engine.maintenance_seen = now[0] - 16
+            await probe(503)
+            engine.maintenance_seen = now[0]
+            await probe(204)
+            journal = engine.state("live")
+            journal["orders"]["pending"] = {"state": "uncertain"}
+            await probe(503)
+            assert "Funded order awaiting reconciliation" in status.readiness_issues(engine)
+            journal["orders"].clear()
+            journal["positions"]["old"] = {"settlement_pending": True}
+            assert "Funded settlement awaiting account verification" in status.readiness_issues(engine)
+            journal["positions"].clear()
+            engine.account_expected = True
+            await probe(503)
+            engine.account_expected = False
+            engine.ledger.funded_save_failed = True
+            await probe(503)
+            engine.ledger.funded_save_failed = False
+            await probe(204)
+            engine.restarting = True
+            await probe(503)
+
+    try:
+        asyncio.run(workflow())
+    finally:
+        engine.ledger.conn.close()

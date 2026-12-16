@@ -218,3 +218,60 @@ def test_prepare_uses_committed_source_and_backs_up_the_original_ledger(tmp_path
         assert source.active_release() == release
     finally:
         ledger.conn.close()
+
+
+@pytest.mark.parametrize("fault", ["malformed", "missing", "permissions", "symlink"])
+def test_invalid_active_release_never_silently_selects_checkout(tmp_path, fault):
+    source = updates.UpdateSource(tmp_path, tmp_path / "demo.sqlite")
+    assert source.active_release() is None
+    release = source.home / (TARGET + "-abcdefgh")
+    source.activate(release)
+    marker = source.home / "active.json"
+    if fault == "malformed":
+        marker.write_text("{")
+    elif fault == "permissions":
+        release.mkdir()
+        marker.chmod(0o644)
+    elif fault == "symlink":
+        release.symlink_to(tmp_path)
+    with pytest.raises(updates.UpdateError):
+        source.active_release()
+
+
+def test_backup_rejects_incomplete_journal(tmp_path):
+    db = tmp_path / "terminal.sqlite"
+    source = updates.UpdateSource(tmp_path, db)
+    ledger = Ledger(db)
+    try:
+        with ledger.conn:
+            ledger.conn.execute("DELETE FROM ledger WHERE mode = 'live'")
+        with pytest.raises(updates.UpdateError, match="incomplete|complete trading journal"):
+            source.backup_ledger(tmp_path)
+    finally:
+        ledger.conn.close()
+
+
+def test_pre_upgrade_crash_preserves_reserves_settings_and_history(tmp_path):
+    import json
+
+    db = tmp_path / "terminal.sqlite"
+    state = {"account": "fixture", "positions": {}, "orders": {}, "events": [], "cash": "50",
+             "halt": False, "started": 1, "blotter": [{"pnl": "-1", "time": 5}], "spent_depth": {}}
+    order = {"id": "pending", "slug": "round", "key": "BTC-15", "state": "submitting", "kind": "limit",
+             "action": "buy", "side": "UP", "qty": "3", "limit": ".50", "filled": "0", "expiry": 600}
+    funded = state | {"orders": {"pending": order}, "daily_loss_limit": "7", "allocation": "20"}
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE ledger (mode TEXT PRIMARY KEY, journal TEXT NOT NULL)")
+        conn.executemany("INSERT INTO ledger VALUES (?, ?)", [("paper", json.dumps(state)), ("live", json.dumps(funded))])
+    source = updates.UpdateSource(tmp_path, db)
+    source.backup_ledger(tmp_path)
+    for path in [db, tmp_path / "before-upgrade.sqlite"]:
+        ledger = Ledger(path)
+        try:
+            engine = Engine(ledger, feeds.DemoVenue(), clock=lambda: 90)
+            assert engine.state("paper") == state
+            assert engine.state("live") == funded | {"halt": True, "orders": {"pending": order | {"state": "uncertain"}}}
+            assert engine.metrics("live")["reserved"] > 0
+            assert not engine.live_armed and engine.automation is None
+        finally:
+            ledger.conn.close()

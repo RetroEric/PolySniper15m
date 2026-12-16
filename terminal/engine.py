@@ -26,7 +26,7 @@ from . import (
     volatility,
 )
 from .status_context import ET
-from .venue import ResolutionCheck, VenueError, levels_for, num, yes_side
+from .venue import ResolutionCheck, SendBlocked, VenueError, levels_for, num, yes_side
 
 D = Decimal
 CENT = D("0.01")
@@ -35,6 +35,7 @@ PER_ORDER, EXPOSURE, DEFAULT_DAILY_LOSS_LIMIT, CAPITAL = D(10), D(15), D(10), D(
 MAX_FUNDED_PER_BUY = D(50)
 MAX_FUNDED_EXPOSURE = D(200)
 ACTIVE = {"working", "partial", "submitting", "submitted", "uncertain"}
+JOURNAL_ERRORS = (sqlite3.Error, ValueError, TypeError, OverflowError)
 AUTO_CASH_OUT, AUTO_CASH_OUT_PRICE = "99¢ cash-out", D(".99")
 MANUAL_DESK = "manual_desk"
 MARKET_KEYS = FUNDED_MARKET_KEYS = ("BTC-15", "ETH-15")
@@ -285,6 +286,7 @@ class Ledger:
     def __init__(self, path):
         self.conn = sqlite3.connect(path)
         self.save_ms = deque(maxlen=2048)
+        self.funded_save_failed = False
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.execute("CREATE TABLE IF NOT EXISTS ledger (mode TEXT PRIMARY KEY, journal TEXT NOT NULL)")
@@ -314,8 +316,15 @@ class Ledger:
 
     def save(self, mode):
         started = time.perf_counter()
-        with self.conn:
-            self.conn.execute("INSERT OR REPLACE INTO ledger VALUES (?, ?)", (mode, jsonify(self.data[mode])))
+        try:
+            with self.conn:
+                self.conn.execute("INSERT OR REPLACE INTO ledger VALUES (?, ?)", (mode, jsonify(self.data[mode])))
+        except JOURNAL_ERRORS:
+            if mode == "live":
+                self.data[mode]["halt"] = True
+                self.funded_save_failed = True
+                log.error("Funded journal write failed. Entries suspended until worker restart and reconciliation.")
+            raise
         self.save_ms.append((time.perf_counter() - started) * 1000)
 
     def alerts(self):
@@ -378,6 +387,9 @@ class Engine:
         self.saved_checkpoints = set()
         self.lock = asyncio.Lock()
         self.upgrade_pending = False
+        self.restarting = False
+        self.pause_generation = 0
+        self.disarm_generation = 0
         self.active = {}
         self.markets = {}
         self.books = {}
@@ -391,6 +403,7 @@ class Engine:
         self.spread = num(self.state("paper").get("strategy_spread", DEFAULT_STRATEGY_SPREAD))
         self.previews = {}
         self.account = None
+        self.account_expected = False
         self.account_balance = None
         self.account_seen = 0.0
         self.maintenance_seen = None
@@ -849,6 +862,7 @@ class Engine:
                                     late_trend_dynamic_sizing=False, hypervisor_cap=False,
                                     hypervisor_reference_balance=None, max_spread=DEFAULT_STRATEGY_SPREAD,
                                     late_trend_edge_filter=False, schedule=None):
+        generation = self.disarm_generation
         validate_schedule(schedule, strategies)
         if hypervisor_reference_balance is not None and (
                 not hypervisor_cap or not hypervisor_reference_balance.is_finite() or hypervisor_reference_balance <= 0):
@@ -886,6 +900,8 @@ class Engine:
             self.update_account_balance(await self.venue.balance())
         except (VenueError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
             raise TradeError("Could not verify exchange buying power for funded automation") from exc
+        if generation != self.disarm_generation or not self.live_armed or self.state("live")["halt"]:
+            raise TradeError("Funded automation stopped during the balance check")
         required = CENT if late_only else budget
         available = self.buying_headroom("live", self.metrics("live"))
         if late_only:
@@ -915,12 +931,14 @@ class Engine:
         self.ledger.save("live")
         self.automation, self.automation_reason = session, "Armed"
 
-    def stop_funded_automation(self, reason):
+    def stop_funded_automation(self, reason, *, persist=True):
+        self.disarm_generation += 1
         if self.automation is None:
             return
         self.automation, self.automation_reason = None, reason
         self.event("live", f"Funded automation stopped · {reason}")
-        self.ledger.save("live")
+        if persist:
+            self.ledger.save("live")
 
     def check_funded_session(self, session):
         if session is None or self.automation is not session:
@@ -1296,10 +1314,13 @@ class Engine:
     async def check_account(self, order, *, balance=None):
         expected = self.state("live")["positions"].get(order["slug"])
         expected_net = num(expected["qty"]) * (1 if expected["side"] == "UP" else -1) if expected else D(0)
-        if order["action"] == "buy" and balance is None:
-            balance = await self.venue.balance()
-        remote_net = await self.venue.net(order["slug"])
-        remote_orders = await self.venue.open_ids(order["slug"])
+        try:
+            if order["action"] == "buy" and balance is None:
+                balance = await self.venue.balance()
+            remote_net = await self.venue.net(order["slug"])
+            remote_orders = await self.venue.open_ids(order["slug"])
+        except (ValueError, KeyError, ArithmeticError, TypeError, AttributeError):
+            raise TradeError("Could not verify the exchange account response for this round") from None
         if remote_net != expected_net or remote_orders:
             raise TradeError("Exchange holdings or orders differ from the local journal for this round")
         if balance is not None:
@@ -1386,6 +1407,8 @@ class Engine:
 
     async def submit(self, order, *, approved=False, session=None):
         mode = order["mode"]
+        if order["state"] != "draft" or order["id"] in self.state(mode)["orders"]:
+            raise TradeError("This order intent has already been submitted")
         if session is not None:
             self.validate_funded_entry(order, session)
             order["automation_id"] = session.id
@@ -1409,23 +1432,30 @@ class Engine:
         label = order.get("trigger", order["source"])
         self.event(mode, f"{label} · {order['action']} {order['side']} {order['key']}" if "trigger" in order
                    else f"{label} {order['action']} {order['side']} {order['key']}")
-        self.ledger.save(mode)
+        try:
+            self.ledger.save(mode)
+        except JOURNAL_ERRORS:
+            # No venue call took place. Never leave an unsent intent stuck in 'submitting'.
+            order.update(state="rejected", message="Journal write failed before submission")
+            raise
         if mode == "paper":
             self.paper_match(order, immediate_only=True)
         else:
             try:
-                placement = await self.venue.place(order)
+                placement = await self.venue.place(order, before_send=lambda: self.check_dispatch(order, session))
+                self.require_unique_venue_id(order, placement.id)
                 order["acknowledged_at"] = self.clock()
                 order["venue_id"] = placement.id
                 order["state"] = "submitted"
-            except (VenueError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
-                order["state"] = "rejected" if isinstance(exc, VenueError) and exc.definite_rejection else "uncertain"
-                order["message"] = str(exc)
-                if order["state"] == "uncertain":
-                    self.state(mode)["halt"] = True
-                    self.event(mode, "Funded order outcome unknown. Entries paused pending reconciliation")
-                    self.stop_funded_automation("Uncertain exchange order")
-                elif session is not None and not exc.reasons & {"LOCAL_DEADLINE_PASSED", "POST_ONLY_WOULD_CROSS"}:
+            except (asyncio.CancelledError, Exception) as exc:
+                if not isinstance(exc, VenueError) or not exc.definite_rejection:
+                    self.mark_uncertain(order)
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    log.warning("Funded submission requires reconciliation (%s)", type(exc).__name__)
+                    return order
+                order.update(state="rejected", message=str(exc))
+                if session is not None and not isinstance(exc, SendBlocked) and "POST_ONLY_WOULD_CROSS" not in exc.reasons:
                     self.stop_funded_automation("Exchange rejected an automated order")
             self.ledger.save(mode)
             if order["state"] == "submitted" and placement.final_report is not None:
@@ -1435,6 +1465,41 @@ class Engine:
                     self.event(mode, "Order receipt needs confirmation from the exchange status endpoint")
                     self.ledger.save(mode)
         return order
+
+    def check_dispatch(self, order, session):
+        """Runs synchronously after venue throttling, immediately before signing."""
+        if self.restarting:
+            raise SendBlocked("Worker restarting before submission")
+        try:
+            market, book = self.market_orderable(order["slug"])
+            if order["source"] == volatility.SOURCE:
+                self.require_funded_volatility_armed()
+        except TradeError as exc:
+            raise SendBlocked(str(exc)) from None
+        if order["action"] != "buy":
+            return
+        if not self.live_armed or self.state("live")["halt"] or self.upgrade_pending:
+            raise SendBlocked("Funded entries paused before submission")
+        if session is not None and (self.automation is not session
+                or scheduled_strategy(session.schedule, self.clock()) not in (None, order["source"])):
+            raise SendBlocked("Funded session changed before submission")
+        if market["end"] - self.clock() <= 10:
+            raise SendBlocked("Round too close to expiry before submission")
+        if order["kind"] == "immediate":
+            offers = levels_for(book, order["side"], "buy")
+            if not offers or offers[0][0] > num(order["limit"]):
+                raise SendBlocked("Offer outside the approved limit before submission")
+
+    def mark_uncertain(self, order):
+        message = "Funded order outcome uncertain. Entries paused pending reconciliation"
+        order.update(state="uncertain", message=message)
+        self.event("live", message)
+        self.pause_funded_entries("Uncertain exchange order")
+
+    def require_unique_venue_id(self, order, venue_id):
+        if not venue_id or any(o is not order and o.get("venue_id") == venue_id
+                              for o in self.state("live")["orders"].values()):
+            raise TradeError("Missing or duplicate exchange order ID")
 
     @staticmethod
     def cross(order, levels, quantity, *, strict=False):
@@ -1673,11 +1738,15 @@ class Engine:
             venue_id = await self.venue.find_order_id(order)
         if not venue_id:
             return
-        if not known_id and any(o is not order and o.get("venue_id") == venue_id
-                                for o in self.state("live")["orders"].values()):
-            raise TradeError("An existing order already owns that exchange ID")
         prior = (order["state"], order["filled"])
-        self.apply_order_report(order, venue_id, await self.venue.get(order, venue_id), recovered=not known_id)
+        try:
+            self.require_unique_venue_id(order, venue_id)
+            report = await self.venue.get(order, venue_id)
+            self.apply_order_report(order, venue_id, report, recovered=not known_id)
+        except (ValueError, KeyError, ArithmeticError, TypeError, AttributeError):
+            if known_id and order["state"] != "uncertain":
+                self.mark_uncertain(order)
+            raise TradeError("Exchange report conflicts with the journal. Reconciliation required") from None
         if not known_id:
             self.order_recovery_poll.pop(order["id"], None)
             self.event("live", f"{order['key']} {order['action']} {order['side']} recovered from exchange · {order['state']}")
@@ -1689,27 +1758,36 @@ class Engine:
 
     def apply_order_report(self, order, venue_id, report, *, recovered=False):
         status, filled, price, fees = report
+        quantity = num(order["qty"])
+        if order.get("venue_id", venue_id) != venue_id or order["state"] not in ACTIVE:
+            raise TradeError("Exchange report does not belong to an active order")
+        if (not 0 <= filled <= quantity or (status == "filled" and filled != quantity)
+                or (status == "partial" and not 0 < filled < quantity)
+                or (status == "rejected" and filled) or fees < num(order["fees"])):
+            raise TradeError("Venue reported inconsistent cumulative fills or fees")
         delta = filled - num(order["filled"])
         total = filled * price
         if delta < 0:
             raise TradeError("Venue fill quantity regressed")
-        bounded_sources = {"Slow-reversal trim", "Slow-reversal exit", volatility.SOURCE, knn_exit.SOURCE,
-                           SNIPE, MANUAL_DESK, *SNIPE_EXIT_SOURCES}
-        if order["source"] in bounded_sources and filled > num(order["qty"]):
-            raise TradeError(f"{order['source']} fill exceeds the submitted quantity")
         if delta == 0 and (total != num(order["gross"]) or fees != num(order["fees"])):
             raise TradeError("Venue changed a previously journaled fill")
         if delta:
             gross = total - num(order["gross"])
             floor = num(order["limit"])
-            if not 0 < gross < delta or (order["action"] == "buy" and total > filled * floor
-                                          or order["action"] == "sell" and total < filled * floor):
+            if not 0 < gross < delta or (order["action"] == "buy" and gross > delta * floor
+                                          or order["action"] == "sell" and gross < delta * floor):
                 raise TradeError("Venue fill is inconsistent with the approved price")
+            if order["action"] == "sell":
+                holding = self.state("live")["positions"].get(order["slug"])
+                if not holding or holding["side"] != order["side"] or delta > num(holding["qty"]):
+                    raise TradeError("Exit exceeds the app-managed holding")
             self.apply_fill(order, delta, gross, fees - num(order["fees"]))
         order["venue_id"], order["state"], order["message"] = venue_id, status, ""
         if recovered:
             order["recovered"] = True
         order.pop("lookup_missing", None)
+        if status not in ACTIVE:
+            order.pop("cancel_pending", None)
         if delta and order.get("scalp_profile"):
             minimum = num(order.get("entry_min", ".91"))
             maximum = num(order.get("entry_max", ".97"))
@@ -1726,25 +1804,60 @@ class Engine:
                 self.stop_funded_automation("Exchange rejected an automated order")
         self.ledger.save("live")
 
+    def save_suspension(self):
+        # A failed write latches the entry block in Ledger.save. Still try to cancel
+        # known working buys even if the disk is full or has become read-only.
+        try:
+            self.ledger.save("live")
+        except JOURNAL_ERRORS:
+            if not self.ledger.funded_save_failed:
+                raise
+
     async def cancel(self, mode, order_id):
         order = self.state(mode)["orders"].get(order_id)
         if not order or order["state"] not in ACTIVE:
             raise TradeError("That order is no longer working")
         if mode == "paper":
             order["state"] = "canceled"
-        elif order.get("venue_id"):
-            await self.venue.cancel(order)
+            self.ledger.save(mode)
+        elif order.get("venue_id") and order["state"] != "uncertain":
+            self.require_unique_venue_id(order, order["venue_id"])
+            order["cancel_requested_at"] = self.clock()
+            if order["action"] == "buy":
+                order["cancel_pending"] = True
+                self.save_suspension()
+            try:
+                async with asyncio.timeout(3):
+                    await self.venue.cancel(order)
+            except TimeoutError:
+                raise VenueError("Cancellation confirmation timed out") from None
             order["message"] = "Cancel requested, awaiting exchange confirmation"
+            self.save_suspension()
         else:
             raise TradeError("An unknown exchange order cannot be canceled from the terminal")
-        self.ledger.save(mode)
+
+    def pause_funded_entries(self, reason="Funded entries paused"):
+        # This synchronous veto may run while the engine lock owner awaits network I/O.
+        # Reconciliation and cancellation still run under the regular single-writer lock.
+        self.pause_generation += 1
+        self.live_armed = False
+        self.state("live")["halt"] = True
+        for order in self.active_orders("live"):
+            if order["action"] == "buy":
+                order["cancel_pending"] = True
+        self.previews = {token: item for token, item in self.previews.items()
+                         if item[1]["mode"] != "live" or item[1]["action"] != "buy"}
+        self.event("live", "Entries paused. Open exits remain enabled")
+        self.stop_funded_automation(reason, persist=False)
+        self.save_suspension()
 
     async def halt(self, mode, value):
         if value:
-            self.state(mode)["halt"] = True
             if mode == "live":
-                self.live_armed = False
-                self.stop_funded_automation("Funded entries paused")
+                self.pause_funded_entries()
+                await self.cancel_paused_funded_entries()
+                return
+            self.state(mode)["halt"] = True
             self.event(mode, "Entries paused. Open exits remain enabled")
             self.ledger.save(mode)
             for order in self.active_orders(mode):
@@ -1755,12 +1868,17 @@ class Engine:
                         self.event(mode, f"Cancellation pending: {exc}")
         else:
             if mode == "live":
+                generation = self.pause_generation
+                if self.ledger.funded_save_failed:
+                    raise TradeError("Funded journal write failed. Restart and reconcile first")
                 if self.demo or self.venue.signer is None or not self.state(mode)["account"]:
                     raise TradeError("Connect a verified funded account first")
                 if any(o["state"] in {"uncertain", "submitting"} and not self.acknowledged_uncertain(o)
                        for o in self.active_orders(mode)):
                     raise TradeError("Reconcile the unresolved funded order first")
                 self.update_account_balance(await self.venue.balance())
+                if generation != self.pause_generation:
+                    raise TradeError("Funded entries paused during the balance check")
                 self.live_armed = True
             self.state(mode)["halt"] = False
             self.event(mode, "Entries enabled")
@@ -1768,6 +1886,10 @@ class Engine:
 
     def update_book(self, book):
         slug = book["slug"]
+        now = self.clock()
+        if book["time"] > now + 1 or quote_age(book, now) < -1:
+            # Do not let one impossible timestamp suppress later valid snapshots.
+            return
         old = self.books.get(slug)
         if old and (old["time"] > book["time"]
                     or old["time"] == book["time"] and old == book):
@@ -1792,10 +1914,13 @@ class Engine:
         self.sample_late_trend_confidence(slug)
 
     def update_reference(self, series):
+        now = self.clock()
         for asset, points in series.items():
             history = self.reference[asset]
             for point in points:
                 stamp = point["time"]
+                if stamp > now + 1:
+                    continue
                 if history.get(stamp) != point:
                     history[stamp] = point
                     self.record("reference", {"asset": asset, **point})
@@ -1839,6 +1964,8 @@ class Engine:
 
     async def maintain(self):
         async with self.lock:
+            if self.restarting:
+                return
             self.ledger.late_trend_timing.finish(self.clock(), LATE_TREND_CLOSE_BUFFER)
             if self.venue.signer is not None:
                 for order in self.active_orders("live"):
@@ -1855,7 +1982,7 @@ class Engine:
                                 await self.reconcile(order)
                         else:
                             await self.reconcile(order)
-                    except (TimeoutError, ValueError, VenueError, KeyError, ArithmeticError, TypeError) as exc:
+                    except (TimeoutError, ValueError, VenueError, KeyError, ArithmeticError, TypeError, AttributeError) as exc:
                         missing = isinstance(exc, VenueError) and exc.status == 404 and order["state"] in {"submitted", "partial", "working"}
                         if missing:
                             if order.get("lookup_missing"):
@@ -2323,30 +2450,35 @@ class Engine:
         )
 
     async def cancel_paused_funded_entries(self):
+        if self.venue.signer is None:
+            return
         session = self.automation
         for order in self.active_orders("live"):
+            if order["action"] != "buy" or not order.get("venue_id") or order["state"] == "uncertain":
+                continue
             entry_session = order.get("automation_id")
             now = self.clock()
             retired = self.retired_entry(order) and order["kind"] == "limit"
-            if ((not retired and (not entry_session or not order.get("post_only"))) or not order.get("venue_id")
-                or now >= order["expiry"] or now - order.get("cancel_requested_at", 0) < 3):
+            pending = self.state("live")["halt"] or order.get("cancel_pending")
+            if (now >= order["expiry"] or now - order.get("cancel_requested_at", -float("inf")) < 3
+                    or not (pending or retired or (entry_session and order.get("post_only")))):
                 continue
-            market = self.markets.get(order["slug"])
-            chaos = self.market_chaos_reason("live", market, now) if market else None
-            session_active = session and session.id == entry_session and (session.expires is None or now < session.expires)
-            if session_active and not retired and not chaos:
-                continue
-            reason = "Entry feature retired" if retired else chaos if session_active else "Automation stopped"
-            order["cancel_requested_at"] = now
+            if pending:
+                reason = "Entry cancellation pending"
+            elif retired:
+                reason = "Entry feature retired"
+            elif session and session.id == entry_session and (session.expires is None or now < session.expires):
+                market = self.markets.get(order["slug"])
+                reason = self.market_chaos_reason("live", market, now) if market else None
+                if not reason:
+                    continue
+            else:
+                reason = "Automation stopped"
             try:
-                async with asyncio.timeout(3):
-                    await self.cancel("live", order["id"])
-            except VenueError as exc:
+                await self.cancel("live", order["id"])
+            except (TradeError, VenueError) as exc:
                 order["message"] = f"{reason}. Cancellation awaiting exchange: {exc}"
-                self.ledger.save("live")
-            except TimeoutError:
-                order["message"] = f"{reason}. Cancellation confirmation timed out."
-                self.ledger.save("live")
+                self.save_suspension()
 
     async def evaluate_funded(self):
         session = self.automation

@@ -80,11 +80,12 @@ class MockVenue:
         self.previews.append((order["id"], manual))
         return self.preview_fee
 
-    async def place(self, order):
+    async def place(self, order, *, before_send):
+        before_send()
         self.sent.append(order["id"])
         if self.unknown:
             raise VenueError("Connection was lost")
-        return OrderPlacement("mock-order")
+        return OrderPlacement("mock-order" if len(self.sent) == 1 else f"mock-order-{len(self.sent)}")
 
     async def get(self, order, order_id):
         return self.report
@@ -1771,7 +1772,8 @@ def test_snipe_retries_an_expired_entry_once_after_a_new_quote(rig, monkeypatch,
             return
         match(order, immediate_only=immediate_only)
 
-    async def expire_funded(order):
+    async def expire_funded(order, *, before_send):
+        before_send()
         sdk.sent.append(order["id"])
         return OrderPlacement(f"snipe-{len(sdk.sent)}", ("expired", D(0), D(0), D(0)))
 
@@ -1852,7 +1854,8 @@ def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
             snipe_book(engine, bid=".65", ask=".67")
         return "0.01"
 
-    async def place(order):
+    async def place(order, *, before_send):
+        before_send()
         sdk.sent.append(order["id"])
         quantity = D(order["qty"])
         sdk.remote_net += quantity if order["action"] == "buy" else -quantity
@@ -1941,7 +1944,8 @@ def test_funded_ioc_final_receipt_controls_retry_without_lookup(rig, status):
     market = late_trend_market(engine)
     now[0] = market["end"] - 280
 
-    async def place(order):
+    async def place(order, *, before_send):
+        before_send()
         sdk.sent.append(order["id"])
         fill = (D(order["qty"]), D(order["limit"]), D(".01")) if status == "filled" else (D(0), D(0), D(0))
         return OrderPlacement(f"order-{len(sdk.sent)}", (status, *fill))
@@ -4878,7 +4882,8 @@ def test_funded_volatility_respects_account_arming_and_cashout_guards(rig, case)
                 return D(10)
             sdk.net = changed_net
         elif case == "reject":
-            async def rejected(order):
+            async def rejected(order, *, before_send):
+                before_send()
                 sdk.sent.append(order["id"])
                 raise VenueError("Order rejected", status=422)
             sdk.place = rejected
@@ -5831,3 +5836,418 @@ def test_funded_schedule_preset_is_not_authorization(rig, tmp_path):
         assert not restored.live_armed and restored.automation is None
     finally:
         restored.ledger.conn.close()
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_funded_pause_during_dispatch(rig, tmp_path, monkeypatch, in_flight):
+    """Exercise the authenticated gate while confirm holds the engine lock."""
+    engine, sdk, now = rig
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    origin = "http://127.0.0.1:8787"
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    started, release, paused = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sent = []
+    pause = engine.pause_funded_entries
+
+    def observe_pause():
+        pause()
+        paused.set()
+
+    async def exchange(request):
+        sent.append(request.headers["Idempotency-Key"])
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={"id": "accepted"})
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        preview = await engine.manual_preview(manual_payload(mode="live", kind="limit", limit=".45"))
+        unused = await engine.manual_preview(manual_payload(mode="live"))
+        paper = await engine.manual_preview(manual_payload())
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as http,
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client):
+            venue = Venue(Signer("test-key", base64.b64encode(bytes(32)).decode()), http)
+
+            async def place(order, *, before_send):
+                if not in_flight:
+                    started.set()
+                return await venue.place(order, before_send=before_send)
+
+            sdk.place = place
+            monkeypatch.setattr(engine, "pause_funded_entries", observe_pause)
+            if not in_flight:
+                await venue.throttle.acquire()
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+            payload = {"mode": "live", "halt": True}
+            assert (await client.post("/api/gate", json=payload)).status_code == 403
+            assert engine.live_armed
+            confirm = asyncio.create_task(client.post("/api/confirm", headers=headers, json={"token": preview["token"]}))
+            await asyncio.wait_for(started.wait(), 2)
+            gate = asyncio.create_task(client.post("/api/gate", headers=headers, json=payload))
+            await asyncio.wait_for(paused.wait(), 2)
+            assert engine.lock.locked() and not engine.live_armed
+            assert unused["token"] not in engine.previews and paper["token"] in engine.previews
+            if not in_flight:
+                venue.throttle.release()
+            release.set()
+            assert (await confirm).status_code == 200
+            assert (await gate).status_code == 200
+            [order] = engine.state("live")["orders"].values()
+            assert sent == ([order["id"]] if in_flight else [])
+            assert sdk.canceled == (["accepted"] if in_flight else [])
+            assert order["state"] == ("submitted" if in_flight else "rejected")
+            assert bool(engine.metrics("live")["reserved"]) is in_flight
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_pause_wins_over_balance_check(rig, auto):
+    engine, sdk, _ = rig
+
+    async def balance():
+        engine.pause_funded_entries()
+        return AccountBalance(D(50))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.balance = balance
+        with pytest.raises(TradeError, match="balance check"):
+            if auto:
+                await arm_auto(engine)
+            else:
+                await engine.halt("live", False)
+        assert engine.state("live")["halt"] and not engine.live_armed and engine.automation is None
+
+    asyncio.run(workflow())
+
+
+def test_manual_cancel_intent_survives_failure_restart_and_late_fill(rig, tmp_path):
+    engine, sdk, now = rig
+    attempts = []
+
+    async def fail_once(order):
+        attempts.append(order["id"])
+        if len(attempts) == 1:
+            raise TimeoutError
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        order = await manual_accept(engine, mode="live", kind="limit", limit=".45")
+        sdk.cancel = fail_once
+        await engine.halt("live", True)
+        await engine.cancel_paused_funded_entries()
+        assert attempts == [order["id"]] and order["cancel_pending"]
+        assert "timed out" in order["message"]
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            assert not restored.live_armed
+            await restored.halt("live", False)
+            now[0] += 3
+            sdk.report = ("partial", D(1), D(".44"), D(".01"))
+            await restored.maintain()
+            assert attempts == [order["id"]] * 2 and restored.metrics("live")["reserved"] > 0
+            now[0] += 3
+            sdk.report = ("canceled", D(2), D(".445"), D(".02"))
+            await restored.maintain()
+            assert restored.metrics("live")["reserved"] == 0 and len(attempts) == 2
+            position = restored.state("live")["positions"][order["slug"]]
+            assert position["qty"] == "2" and D(position["basis"]) == D(".91")
+            assert len(sdk.sent) == 1
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "transport", "duplicate"])
+def test_interrupted_or_colliding_placement_is_never_resubmitted(rig, tmp_path, interruption, caplog):
+    engine, sdk, now = rig
+    started = asyncio.Event()
+    private = "synthetic-debug-info"
+
+    async def interrupted(order, *, before_send):
+        before_send()
+        sdk.sent.append(order["id"])
+        started.set()
+        if interruption == "cancel":
+            await asyncio.Future()
+        if interruption == "transport":
+            raise RuntimeError(private)
+        return OrderPlacement("previous", ("filled", D(order["qty"]), D(".50"), D(".01")))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        state = engine.state("live")
+        if interruption == "duplicate":
+            state["orders"]["old"] = {"state": "expired", "venue_id": "previous", "slug": "old"}
+        sdk.place = interrupted
+        task = asyncio.create_task(manual_accept(engine, mode="live"))
+        await asyncio.wait_for(started.wait(), 2)
+        if interruption == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        [order] = engine.active_orders("live")
+        assert order["state"] == "uncertain" and not order.get("venue_id")
+        assert not state["positions"] and not engine.live_armed and state["halt"]
+        assert private not in jsonify(state) and private not in caplog.text
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            await restored.maintain()
+            assert restored.metrics("live")["reserved"] > 0
+            with pytest.raises(TradeError, match="already been submitted"):
+                await restored.submit(order | {"state": "draft"}, approved=True)
+            assert sdk.sent == [order["id"]]
+            if interruption == "duplicate":
+                with pytest.raises(TradeError, match="conflicts"):
+                    await restored.reconcile(restored.active_orders("live")[0], "previous")
+                assert not sdk.canceled
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("report", [
+    ("partial", "2", ".45", ".02"),  # First fill at .30, second implied fill at .60 exceeds .51.
+    ("partial", "2", ".35", "0"),
+    ("partial", "1", ".31", ".01"),
+    ("filled", "1", ".30", ".01"),
+    ("rejected", "1", ".30", ".01"),
+    ("partial", "0", "0", "0"),
+    ("canceled", "100", ".30", ".01"),
+])
+def test_conflicting_report_quarantines_without_mutating_position(rig, report):
+    engine, sdk, _ = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        order = await manual_accept(engine, mode="live")
+        sdk.report = ("partial", D(1), D(".30"), D(".01"))
+        await engine.reconcile(order)
+        before = engine.metrics("live")
+        position = engine.state("live")["positions"][order["slug"]].copy()
+        sdk.report = (report[0], *map(D, report[1:]))
+        await engine.maintain()
+        assert order["state"] == "uncertain" and not engine.live_armed
+        assert engine.state("live")["positions"][order["slug"]] == position
+        assert engine.metrics("live") == before and not sdk.canceled
+        sdk.report = ("canceled", D(1), D(".30"), D(".01"))
+        await engine.reconcile(order)
+        assert order["state"] == "canceled" and engine.metrics("live")["reserved"] == 0
+        assert not engine.live_armed and len(sdk.sent) == 1
+
+    asyncio.run(workflow())
+
+
+def test_journal_write_failure_prevents_placement_and_rearm(rig):
+    import sqlite3
+
+    engine, sdk, _ = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        preview = await engine.manual_preview(manual_payload(mode="live"))
+        engine.ledger.conn.execute("PRAGMA query_only=ON")
+        with pytest.raises(sqlite3.OperationalError):
+            await engine.confirm(preview["token"])
+        engine.ledger.conn.execute("PRAGMA query_only=OFF")
+        assert engine.ledger.funded_save_failed and engine.state("live")["halt"]
+        assert not sdk.sent and not engine.active_orders("live")
+        with pytest.raises(TradeError, match="journal write failed"):
+            await engine.halt("live", False)
+
+    asyncio.run(workflow())
+
+
+def test_future_book_does_not_poison_reconnection(rig):
+    engine, _, now = rig
+    book(engine, stamp=now[0] + 3600)
+    now[0] += 2
+    current = book(engine, bid=".51", ask=".52")
+    assert engine.market_orderable(current["slug"])[1] is current
+
+
+@pytest.mark.parametrize("positions", [{"other": {}}, {"slug": None}, {"slug": {"marketSlug": "other", "netPosition": "0"}}])
+def test_filtered_position_response_cannot_be_treated_as_flat(positions):
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"eof": True, "positions": positions}),
+        )) as client:
+            venue = Venue(Signer("fixture", base64.b64encode(bytes(32)).decode()), client)
+            with pytest.raises(ValueError, match="position"):
+                await venue.net("slug")
+
+    asyncio.run(workflow())
+
+
+def test_retry_after_date_does_not_hold_worker_lock_or_resend(monkeypatch):
+    from email.utils import formatdate
+
+    calls = []
+    monkeypatch.setattr(time, "time", lambda: START)
+
+    def exchange(request):
+        calls.append(request.method)
+        return httpx.Response(429, headers={"Retry-After": formatdate(START + 60, usegmt=True)},
+                              json={"details": [{"reason": []}, {"reason": "INSUFFICIENT_FUNDS"}]})
+
+    async def workflow():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+            venue = Venue(client=client)
+            with pytest.raises(VenueError) as failed:
+                await venue.request("POST", "/test")
+            assert not failed.value.definite_rejection
+            assert venue.blocked_until - time.monotonic() > 59
+            with pytest.raises(VenueError) as blocked:
+                await asyncio.wait_for(venue.request("GET", "/test"), timeout=.5)
+            assert blocked.value.status == 429 and calls == ["POST"]
+
+    asyncio.run(workflow())
+
+
+def test_read_only_ledger_still_allows_emergency_cancel(rig):
+    engine, sdk, _ = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        order = await manual_accept(engine, mode="live", kind="limit", limit=".45")
+        engine.ledger.conn.execute("PRAGMA query_only=ON")
+        await engine.halt("live", True)
+        assert engine.ledger.funded_save_failed and not engine.live_armed
+        assert sdk.canceled == [order["venue_id"]]
+        assert order["cancel_pending"] and engine.metrics("live")["reserved"] > 0
+
+    asyncio.run(workflow())
+
+
+def test_shutdown_signal_blocks_order_during_connection_drain(rig, tmp_path):
+    import signal
+
+    import uvicorn
+
+    from terminal.app import WorkerServer
+
+    engine, sdk, _ = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    server = WorkerServer(uvicorn.Config(app, log_config=None))
+
+    async def stop_before_send(order, *, before_send):
+        server.handle_exit(signal.SIGTERM, None)
+        before_send()
+        pytest.fail("Dispatched during shutdown")
+
+    async def workflow():
+        async with app.router.lifespan_context(app):
+            await connect_and_arm_manual(engine)
+            sdk.place = stop_before_send
+            result = await manual_accept(engine, mode="live")
+            assert result["state"] == "rejected" and "restarting" in result["message"]
+            assert server.should_exit and engine.restarting and not sdk.sent
+            assert not engine.active_orders("live")
+
+    asyncio.run(workflow())
+
+
+def test_market_stream_gap_falls_back_to_rest_and_recovers(rig):
+    engine, sdk, now = rig
+    key = "BTC-15"
+    slug = engine.active[key]
+    calls = []
+
+    async def rest(requested, *, fresh):
+        assert fresh and requested == slug
+        calls.append(requested)
+        return engine.books[slug] | {"time": now[0], "observed": now[0], "source": "REST"}
+
+    async def workflow():
+        sdk.book = rest
+        engine.books[slug]["source"] = "WebSocket"
+        await feeds.book(engine, key)
+        assert not calls
+        now[0] += 6
+        await feeds.book(engine, key)
+        assert calls == [slug] and engine.market_orderable(slug)[1]["source"] == "REST"
+        now[0] += 1
+        engine.update_book(engine.books[slug] | {"time": now[0], "observed": now[0], "source": "WebSocket"})
+        await feeds.book(engine, key)
+        assert calls == [slug] and engine.market_orderable(slug)[1]["source"] == "WebSocket"
+        engine.update_reference({"BTC": [{"time": now[0], "close": 1}, {"time": now[0] + 3600, "close": 2}]})
+        assert max(engine.reference["BTC"]) == now[0]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("status,reasons,rejected", [
+    (400, ["POST_ONLY_WOULD_CROSS"], True),
+    (400, ["INSUFFICIENT_FUNDS", "ORDER_OUTCOME_UNKNOWN"], False),
+    (503, ["INSUFFICIENT_FUNDS"], False),
+    (408, ["POST_ONLY_WOULD_CROSS"], False),
+    (429, [], False),
+    (422, ["ORDER_OUTCOME_UNKNOWN"], False),
+    (401, [], True),
+])
+def test_definite_rejection_requires_consistent_response(status, reasons, rejected):
+    assert VenueError("Test", status=status, reasons=reasons).definite_rejection is rejected
+
+
+def test_storage_failure_after_ack_recovers_as_uncertain_without_reposting(rig, tmp_path):
+    import sqlite3
+
+    engine, sdk, now = rig
+
+    async def accepted(order, *, before_send):
+        before_send()
+        sdk.sent.append(order["id"])
+        engine.ledger.conn.execute("PRAGMA query_only=ON")
+        return OrderPlacement("accepted")
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.place = accepted
+        with pytest.raises(sqlite3.OperationalError):
+            await manual_accept(engine, mode="live")
+        assert engine.ledger.funded_save_failed and engine.state("live")["halt"]
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            [order] = restored.active_orders("live")
+            assert order["state"] == "uncertain" and "venue_id" not in order
+            assert not restored.live_armed and restored.metrics("live")["reserved"] > 0
+            await restored.maintain()
+            assert sdk.sent == [order["id"]]
+            sdk.report = ("filled", D(order["qty"]), D(".50"), D(".01"))
+            await restored.reconcile(order, "accepted")
+            assert order["state"] == "filled" and not restored.live_armed
+            assert len(restored.state("live")["positions"]) == 1 and len(sdk.sent) == 1
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
+def test_offline_funded_replay_adapter_verifies_simulated_settlement(rig):
+    from research.replay_funded_audit import OfflineExchange
+
+    engine, _, now = rig
+    exchange = engine.venue = OfflineExchange(1, D(1))
+    exchange.engine = engine
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        order = await manual_accept(engine, mode="live")
+        now[0] += 1
+        exchange.arrive(now[0], book(engine, observed=now[0]))
+        await engine.reconcile(order)
+        assert order["state"] == "filled"
+        exchange.payouts[order["slug"]] = D(1)
+        now[0] = order["end"] + 1
+        await engine.maintain()
+        assert not engine.state("live")["positions"]
+        assert engine.state("live")["blotter"][0]["reason"] == "Settlement"
+
+    asyncio.run(workflow())

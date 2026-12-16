@@ -468,6 +468,9 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         credentials = auth.load_login(login_file)
     origin_url = urlsplit(origin)
     secure = origin_url.scheme == "https"
+    if secure and (not origin_url.hostname or origin_url.username is not None or origin != f"https://{trusted_host}"
+                   or origin_url.path or origin_url.query or origin_url.fragment):
+        raise ValueError("Set the trusted HTTPS origin to the exact terminal host and optional port.")
     loopback_origin = (
         origin_url.hostname in {"127.0.0.1", "::1"}
         and origin == f"http://{trusted_host}"
@@ -485,7 +488,6 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     sessions = {}
     login_lock = asyncio.Lock()
     next_login = 0.0
-    restart_pending = False
     user_data = user_data_path(db.parent) if login_required and not demo else None
 
     def signed_in(request):
@@ -550,8 +552,10 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
                         saved = await asyncio.to_thread(read_user_data, user_data, startup_only=True)
                         startup_id = saved[0] if saved else None
                     if startup_id:
+                        engine.account_expected = True
                         await connect_account(engine, startup_id, user_data=user_data)
                 except (TradeError, CredentialError) as exc:
+                    engine.account_expected = True
                     engine.event("live", f"Account connection unavailable: {exc}")
                     engine.ledger.save("live")
             tasks = []
@@ -573,7 +577,11 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
                 tasks.append(asyncio.create_task(feeds.cycle(engine, capture_prices, "Hypervisor price journal", hypervisor.INTERVAL,
                                                              error_interval=10)))
                 async def maintain_with_heartbeat():
-                    await engine.maintain()
+                    try:
+                        await engine.maintain()
+                    except Exception:
+                        engine.maintenance_seen = None
+                        raise
                     engine.maintenance_seen = engine.clock()
 
                 tasks.append(asyncio.create_task(feeds.cycle(engine, maintain_with_heartbeat, "Trade worker",
@@ -603,10 +611,11 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             try:
                 if activate_release is not None:
                     tasks.append(asyncio.create_task(activate_release()))
-                if update_service is not None:
+                if update_service is not None and not demo:
                     tasks.append(asyncio.create_task(update_service.monitor()))
                 yield
             finally:
+                engine.restarting = True
                 if update_service is not None and update_service.job is not None:
                     tasks.append(update_service.job)
                 for task in tasks:
@@ -630,10 +639,13 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         nonlocal credentials
         if request.headers.get("host") != trusted_host:
             return json_response({"error": "Use the configured terminal URL"}, 403)
+        path = request.url.path
+        if path in {"/healthz", "/readyz"} and request.method in {"GET", "HEAD"}:
+            ready = path == "/healthz" or not status.readiness_issues(request.app.state.engine)
+            return Response(status_code=204 if ready else 503, headers={"Cache-Control": "no-store"})
         if login_required and credentials is None:
             # Demo and the regular worker can share the same login file.
             credentials = auth.load_login(login_file)
-        path = request.url.path
         is_form = path in {"/login", "/logout", "/setup", "/setup/account", "/setup/account/skip"}
         if path not in {"/login", "/logout", "/setup"} and not signed_in(request):
             if path in {"/", "/status", "/setup/account"} and request.method in {"GET", "HEAD"}:
@@ -655,7 +667,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             or not request.headers.get("content-type", "").startswith("application/json")
         ):
             return json_response({"error": "Invalid terminal session"}, 403)
-        if restart_pending and request.method not in ("GET", "HEAD") and request.url.path != "/api/worker/restart":
+        if request.app.state.engine.restarting and request.method not in ("GET", "HEAD") and request.url.path != "/api/worker/restart":
             return json_response({"error": "The PolySniper15m worker is restarting."}, 503)
         length = request.headers.get("content-length", "0")
         if not length.isdecimal() or len(length) > 6 or int(length) > 8192:
@@ -784,7 +796,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     async def mutate(engine):
         async with engine.lock:
             # A request can queue behind the restart after passing the middleware check.
-            if restart_pending:
+            if engine.restarting:
                 raise HTTPException(503, "The PolySniper15m worker is restarting.")
             yield
 
@@ -852,11 +864,10 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
                 "saved_key_id": None if engine.demo else await saved_key_id()}
 
     def stop_for_restart(engine, reason):
-        nonlocal restart_pending
         engine.stop_funded_automation(reason)
+        engine.restarting = True
         engine.live_armed = False
         engine.running = dict.fromkeys(STRATEGIES, False)
-        restart_pending = True
 
     @app.post("/api/worker/restart", status_code=202)
     async def restart_worker(engine: E, background: BackgroundTasks):
@@ -865,7 +876,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with engine.lock:
             if engine.upgrade_pending:
                 raise updates.UpdateError("An upgrade is already managing the worker restart.")
-            if not restart_pending:
+            if not engine.restarting:
                 stop_for_restart(engine, "Worker restart requested")
                 background.add_task(request_worker_restart)
         return {"restarting": True}
@@ -913,7 +924,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
 
     @app.get("/api/status/live")
     async def status_live(request: Request, engine: E):
-        return json_response(status.live(engine, request.app.state.status_history, restart_pending))
+        return json_response(status.live(engine, request.app.state.status_history))
 
     @app.get("/api/status/history")
     async def status_history(request: Request, engine: E, hours: int = 24):
@@ -950,7 +961,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @app.get("/api/stream")
     async def stream(request: Request, engine: E, mode: Mode = "paper", key: Key = "BTC-15"):
         async def publish():
-            while not restart_pending and signed_in(request) and not await request.is_disconnected():
+            while not engine.restarting and signed_in(request) and not await request.is_disconnected():
                 yield f"data: {jsonify(snapshot(engine, mode, key))}\n\n"
                 await asyncio.sleep(1)
         return StreamingResponse(publish(), media_type="text/event-stream")
@@ -981,8 +992,18 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
 
     @app.post("/api/gate")
     async def gate(body: Gate, engine: E):
+        generation = engine.pause_generation
+        if body.mode == "live" and body.halt:
+            engine.pause_funded_entries()
         async with mutate(engine):
-            await engine.halt(body.mode, body.halt)
+            if body.mode == "live" and body.halt:
+                await engine.cancel_paused_funded_entries()
+                if engine.ledger.funded_save_failed:
+                    raise TradeError("Entries paused in memory. Journal write failed. Verify open orders at the exchange.")
+            elif body.mode == "live" and generation != engine.pause_generation:
+                raise TradeError("Funded entries paused while the request was waiting")
+            else:
+                await engine.halt(body.mode, body.halt)
         return {"ok": True}
 
     @app.post("/api/daily-loss-limit")
@@ -1042,14 +1063,17 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
 
     @app.post("/api/funded-automation/arm")
     async def arm_funded_automation(body: FundedAutomationArm, engine: E):
+        generation = engine.disarm_generation
         async with mutate(engine):
+            if generation != engine.disarm_generation:
+                raise TradeError("Funded automation stopped while the request was waiting")
             await engine.arm_funded_automation(**body.model_dump(exclude={"confirmation"}))
             return json_response(engine.funded_automation_status())
 
     @app.post("/api/funded-automation/disarm")
     async def disarm_funded_automation(engine: E):
+        engine.stop_funded_automation("Stopped by the operator")
         async with mutate(engine):
-            engine.stop_funded_automation("Stopped by the operator")
             await engine.cancel_paused_funded_entries()
             return json_response(engine.funded_automation_status())
 
@@ -1358,6 +1382,15 @@ def default_data_dir() -> Path:
     return base / "roundline"
 
 
+class WorkerServer(uvicorn.Server):
+    def handle_exit(self, sig, frame):
+        # Reject new dispatches immediately, including during Uvicorn's connection drain.
+        engine = getattr(self.config.app.state, "engine", None)
+        if engine is not None:
+            engine.restarting = True
+        super().handle_exit(sig, frame)
+
+
 def command_line():
     parser = argparse.ArgumentParser(description="PolySniper15m · Unix trading terminal")
     parser.add_argument("--demo", action="store_true", help="Run the isolated synthetic walkthrough")
@@ -1381,6 +1414,8 @@ def command_line():
     parser.add_argument("--data-dir", type=Path, default=default_data_dir())
     parser.add_argument("--set-login", action="store_true", help="Set or replace the terminal login")
     args = parser.parse_args()
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
     if args.paper_knn_margin is not None and not 0 <= args.paper_knn_margin <= 1:
         parser.error("--paper-knn-margin must be between 0 and 1")
     if (args.replay_baseline or args.replay_strategy) and not args.replay:
@@ -1403,6 +1438,9 @@ def command_line():
         else:
             run_replay(args.replay, baseline=args.replay_baseline, strategy=args.replay_strategy, knn_margin=args.paper_knn_margin)
         return
+    if not args.demo and os.getenv("ROUNDLINE_SECRET_KEY") and (
+            not args.key_id or os.getenv("ROUNDLINE_KEY_ID") != args.key_id):
+        parser.error("Environment credentials require a matching ROUNDLINE_KEY_ID and ROUNDLINE_SECRET_KEY.")
     port = args.port or (8786 if args.demo else 8787)
     name = "demo" if args.demo else "terminal"
     lan_host = lan_origin = None
@@ -1436,7 +1474,7 @@ def command_line():
             if active is not None:
                 deployment.exec_release(active, sys.argv[1:])
         except (updates.UpdateError, OSError):
-            print("Could not launch the saved upgrade. Starting from the Git checkout.", file=sys.stderr, flush=True)
+            parser.error("Cannot launch the saved release. Check the active release and instance paths before restarting.")
 
     restart = False
     upgrade_release = None
@@ -1448,7 +1486,7 @@ def command_line():
         server.should_exit = True
 
     async def activate_release():
-        while not server.started:
+        while not server.started or app.state.engine.maintenance_seen is None:
             await asyncio.sleep(0.05)
         try:
             if deployment.active_release() != ROOT:
@@ -1461,13 +1499,15 @@ def command_line():
                      trusted_host=lan_host, trusted_origin=lan_origin, knn_margin=args.paper_knn_margin,
                      update_service=updates.Updates(deployment, installed=managed[1] if managed else None),
                      activate_release=activate_release if managed else None)
-    server = uvicorn.Server(uvicorn.Config(
+    server = WorkerServer(uvicorn.Config(
         app, host=args.host, port=port, access_log=False, server_header=False, timeout_graceful_shutdown=3,
         ssl_certfile=str(args.tls_cert) if args.lan else None, ssl_keyfile=str(args.tls_key) if args.lan else None,
     ))
     if lan_origin:
         print(f"LAN access: {lan_origin} (HTTPS; use this exact URL)", flush=True)
     server.run()
+    if not server.started:
+        raise SystemExit("PolySniper15m startup failed. Review worker logs before restarting.")
     if restart:
         args_to_add = []
         signer = app.state.engine.venue.signer
