@@ -12,9 +12,9 @@ from pathlib import Path
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from research.edge_capture import capture_public
-from research.edge_replay import Limits, replay
-from terminal.engine import jsonify
+from research.edge_capture import CaptureSpaceError, capture_public
+from research.edge_replay import PROFILES, Limits, Profile, replay
+from terminal.engine import MAX_LATE_TREND_START, MAX_STRATEGY_SPREAD, jsonify
 
 
 class Observation(BaseModel):
@@ -124,6 +124,9 @@ def main():
     capture_parser = commands.add_parser("capture", help="Record public Polymarket US and Coinbase data")
     capture_parser.add_argument("--output", type=Path, required=True)
     capture_parser.add_argument("--seconds", type=positive, default=Decimal(3600))
+    capture_parser.add_argument("--gzip", action="store_true", help="Compress each finalized UTC day")
+    capture_parser.add_argument("--min-free-gib", type=positive, help="Stop capture below this free space")
+    capture_parser.add_argument("--spot", action=argparse.BooleanOptionalAction, default=True)
     replay_parser = commands.add_parser("replay", help="Compare candidate arms and write an audit trail")
     replay_parser.add_argument("captures", type=Path, nargs="+")
     replay_parser.add_argument("--output", type=Path, required=True, help="New run directory")
@@ -137,7 +140,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "capture":
-            result = asyncio.run(capture_public(args.output, float(args.seconds)))
+            result = asyncio.run(capture_public(args.output, float(args.seconds), compress=args.gzip,
+                                                min_free_bytes=int((args.min_free_gib or 0) * 2**30), spot=args.spot))
         elif args.command == "replay":
             limits = Limits(args.market_limit, args.combined_limit, args.session_limit)
             paths = args.captures
@@ -149,7 +153,7 @@ def main():
             result = summary(args.output)
         else:
             result = summary(args.run, args.ollama)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, EOFError, ValueError, TypeError, KeyError, CaptureSpaceError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
     except KeyboardInterrupt:
         sys.exit(130)

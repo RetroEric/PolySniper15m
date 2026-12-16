@@ -8,7 +8,8 @@ import httpx
 import pytest
 
 from research import edge_study
-from research.edge_replay import Events, Limits, Study, StudyEngine, replay
+from research.edge_capture import Capture
+from research.edge_replay import Events, Limits, Profile, Study, StudyEngine, frames, replay
 from terminal.engine import D, reserve
 
 
@@ -86,6 +87,17 @@ def test_replay_deduplicates_overlapping_frames(tmp_path):
         results.append((result, output.getvalue()))
     assert results[0] == results[1]
     assert results[0][0]["gaps"][0]["count"] == 1
+
+
+def test_compressed_capture_publishes_only_closed_stream(tmp_path):
+    capture = Capture(tmp_path, compress=True)
+    capture.write("gap", {"source": "test", "reason": "fixture"})
+    assert not list(tmp_path.glob("*.jsonl.gz"))
+    capture.close()
+    [path] = tmp_path.glob("*.jsonl.gz")
+    [(_, kind, data)] = frames(path)
+    assert kind == "gap" and data["reason"] == "fixture"
+    assert not list(tmp_path.glob("*.partial"))
 
 
 @pytest.mark.parametrize("model_reply", [
