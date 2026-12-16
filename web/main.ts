@@ -59,6 +59,9 @@ type State = {
   book: { age: number; source: string; volume: Cash; fresh: boolean } | null;
   depth: Record<Side, { buy: Level[]; sell: Level[] }>; candles: Candle[];
   reference: { last: number; age: number; move: Cash } | null;
+  jarvis: { reason: string | null; until?: number; expires?: number } & ({ side?: undefined } | { side: Side; win: Cash;
+    price: Cash; quantity: Cash; spread: Cash; edge: Cash; room: Cash; short: Side | 'FLAT' | null;
+    long: Side | 'FLAT' | null }) | null;
   reference_regime: Regime | null;
   mrea: MreaTrend | null;
   tradevisor: TradevisorTrend | null;
@@ -341,9 +344,27 @@ function updateStatus() {
   status.classList.toggle('warn', !healthy);
 }
 
+function renderJarvis(now: number) {
+  const row = state?.jarvis;
+  $('jarvis').hidden = !row;
+  if (!row) return;
+  const stale = feedInterrupted || sessionUnavailable || now >= (row.expires ?? Infinity)
+    || Date.now() - receivedAt >= 5000;
+  const closed = row.until != null && now >= row.until;
+  const reason = stale ? 'Waiting for fresh data' : closed ? 'Opening six minutes ended' : row.reason;
+  const timer = row.until && !closed ? ` · ${countdown(row.until, now)} left in window` : '';
+  text('jarvis-status', (reason ? `WAIT · ${reason}` : `${row.side} candidate`) + timer);
+  $('jarvis-status').classList.toggle('accent', !reason);
+  text('jarvis-detail', stale || closed || !row.side ? '' :
+    `${row.side} estimate ${percent(row.win)} · Ask ${cents(row.price)} × ${qty(row.quantity)}`
+    + ` · Net edge ${edgeCents(row.edge)} · Net room ${cents(row.room)} · Spread ${cents(row.spread)}`
+    + ` · 15m ${row.short ?? '…'} / 40m ${row.long ?? '…'}`);
+}
+
 function tick() {
   manualDesk.render();
   const now = state ? state.now + (Date.now() - receivedAt) / 1000 : Date.now() / 1000;
+  renderJarvis(now);
   text('clock', `${time(now)} ET`);
   text('countdown', countdown(state?.market?.end, now));
   for (const button of all('[data-market]')) {

@@ -70,6 +70,7 @@ from .engine import (
     Engine,
     Ledger,
     TradeError,
+    fee_total,
     jsonify,
     late_trend_threshold,
     quote_age,
@@ -310,6 +311,55 @@ def bucket_candles(points, span=5):
     return list(buckets.values())[-200:]
 
 
+def jarvis_watch(market, history, book, now):
+    """Paper display only. Compare rolling index moves with the favored outcome."""
+    if not profile_open(market, now):
+        return {"reason": "Waiting for an active round"}
+    until = min(market["start"] + 360, market["end"])
+    if now >= until:
+        return {"reason": "Opening six minutes ended"}
+    result = {"until": until, "reason": "Need a fresh two-sided book"}
+    if not usable_book(book, now) or late_trend.market_midpoint(book) is None:
+        return result
+    bid, bid_qty = book["bid"][0]
+    ask, ask_qty = book["ask"][0]
+    if not 0 < bid < ask < 1 or min(bid_qty, ask_qty) <= 0:
+        return result
+    index = late_trend.up_probability(history, market.get("target"), market["end"], now)
+    up = late_trend.market_adjusted_probability(index, (ask + bid) / 2)
+    if up is None:
+        return {**result, "reason": "Need target and fresh index volatility"}
+    if up == D(".5"):
+        return {**result, "reason": "No favored side"}
+    side = "UP" if up > D(".5") else "DOWN"
+    win = late_trend.side_probability(up, side)
+    price, size = levels_for(book, side, "buy")[0]
+    quantity = max(D(1), num(market["minimum"]))
+    cost = price + fee_total([(quantity, price)]) / quantity
+    latest = max(t for t in history if t <= now)
+
+    def direction(seconds):
+        anchor = next((t for t in range(latest - seconds, latest - seconds - 6, -1) if t in history), None)
+        if anchor is None:
+            return None
+        move = num(history[latest]["close"]) - num(history[anchor]["close"])
+        return "UP" if move > 0 else "DOWN" if move < 0 else "FLAT"
+
+    short, long = direction(900), direction(2400)
+    checks = [
+        (ask - bid <= DEFAULT_STRATEGY_SPREAD, "Spread above 2¢"),
+        (size >= quantity, "Insufficient offer size"),
+        (win - cost >= late_trend.MIN_EDGE, "Net edge below 1¢"),
+        (short and long, "Waiting for index history"),
+        (short == long == side, "Trends disagree with forecast"),
+    ]
+    return {**result, "reason": next((msg for ok, msg in checks if not ok), None),
+            "expires": min(latest + 5, now - quote_age(book, now) + 5),
+            "side": side, "win": win, "price": price, "quantity": quantity,
+            "spread": ask - bid, "edge": win - cost, "room": 1 - cost,
+            "short": short, "long": long}
+
+
 def snapshot(engine, mode, key):
     state = engine.state(mode)
     now = engine.clock()
@@ -360,6 +410,7 @@ def snapshot(engine, mode, key):
         "markets": {k: engine.markets.get(engine.active.get(k)) for k in MARKET_KEYS},
         "book": {"age": max(0, quote_age(book, now)), "source": book["source"], "volume": book["volume"],
                  "fresh": fresh} if book else None,
+        "jarvis": jarvis_watch(market, history, book, now) if research else None,
         "hypervisor": risk, "funded_hypervisor_supported": True,
         "depth": depth, "candles": bucket_candles(history),
         "reference": {"last": history[last]["close"], "age": max(0, now - last),

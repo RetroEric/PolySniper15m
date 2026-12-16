@@ -304,3 +304,7 @@ dialog::backdrop { background: #080b10bb; }
 .daily-cycle input[type="time"] { width: 100%; min-width: 0; color-scheme: dark; }
 .daily-cycle input[type="checkbox"] { width: auto; accent-color: var(--accent); }
 #paper-times { margin: 10px 0; }
+
+#jarvis { padding: 10px 15px; border-bottom: 1px solid var(--edge-subtle); font: 12px/1.65 var(--font-mono); }
+#jarvis strong { margin-right: 8px; font-size: 11px; }
+#jarvis-detail { color: var(--muted); }

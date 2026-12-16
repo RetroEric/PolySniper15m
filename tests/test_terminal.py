@@ -6404,3 +6404,40 @@ def test_offline_funded_replay_adapter_verifies_simulated_settlement(rig):
         assert engine.state("live")["blotter"][0]["reason"] == "Settlement"
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("sign,side", [(1, "UP"), (-1, "DOWN")])
+def test_jarvis_paper_window(rig, sign, side):
+    engine, _, now = rig
+    stamp = now[0]
+    engine.update_reference({"BTC": [
+        {"time": stamp + i, **dict.fromkeys(("open", "high", "low", "close"), 60000 + sign * (80 + i))}
+        for i in range(-2400, 1)
+    ]})
+    book(engine, bid=".49", ask=".51")
+
+    def watch():
+        return snapshot(engine, "paper", "BTC-15")["jarvis"]
+
+    row = watch()
+    assert row["side"] == row["short"] == row["long"] == side
+    assert row["reason"] is None and row["edge"] == row["win"] - D(".53")
+    assert row["room"] == D(".47")
+    assert snapshot(engine, "live", "BTC-15")["jarvis"] is None
+    engine.reference["BTC"][stamp - 2400]["close"] = 60000 + sign * 100
+    assert "disagree" in watch()["reason"]
+    del engine.reference["BTC"][stamp - 2400]
+    assert watch()["long"] is None and watch()["reason"]
+    book(engine, bid=".47")
+    assert "Spread" in watch()["reason"]
+    book(engine, bid=".49", size=".5")
+    assert "size" in watch()["reason"]
+    bid, ask = (".98", ".99") if sign == 1 else (".01", ".02")
+    book(engine, bid=bid, ask=ask)
+    assert watch()["edge"] < 0 and "edge" in watch()["reason"]
+    now[0] += 6
+    assert "book" in watch()["reason"]
+    book(engine, bid=".49")
+    assert "index" in watch()["reason"]
+    now[0] = START + 360
+    assert "ended" in watch()["reason"]

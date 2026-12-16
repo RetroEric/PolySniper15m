@@ -1925,7 +1925,7 @@ class Engine:
                     history[stamp] = point
                     self.record("reference", {"asset": asset, **point})
             if history:
-                cutoff = max(history) - 1800
+                cutoff = max(history) - (2410 if asset == "BTC" else 1800)
                 for stamp in list(history):
                     if stamp < cutoff:
                         del history[stamp]
