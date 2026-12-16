@@ -52,6 +52,7 @@ PROFILES = {
     "late-trend": ARMS,
     "late-trend-edge": ("baseline", "fee_edge"),
     "snipe": ("baseline", "no_target", "settlement_only"),
+    "snipe-reversal": ("baseline", "full_reversal"),
     "snipe-runner": ("baseline", "runner"),
     "snipe-scale": ("baseline", "larger_entry", "scale_in"),
     "snipe-chop": ("baseline", "trend_filter"),
@@ -504,6 +505,11 @@ class StudyEngine(Engine):
 
 
 class ExitFollower(StudyEngine):
+    def snipe_reversal_size(self, position, market):
+        if self.arm == "full_reversal":
+            return floor_step(num(position["qty"]), num(market["step"]))
+        return super().snipe_reversal_size(position, market)
+
     async def evaluate(self, slug):
         pass  # Entry fills come exclusively from the baseline.
 
@@ -543,6 +549,7 @@ class Study:
         self.engines = {}
         follower_arms = {
             "snipe": ("no_target", "settlement_only"),
+            "snipe-reversal": ("full_reversal",),
             "snipe-hypervisor": ("hypervisor_stop",),
         }.get(profile.name, ())
         for partition in ("development", "holdout"):

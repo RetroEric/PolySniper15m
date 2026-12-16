@@ -128,6 +128,39 @@ def test_snipe_exit_study_mirrors_entry_and_holds_past_the_target(tmp_path):
     assert not any(row.get("arm") == "settlement_only" and row.get("action") == "sell" for row in rows)
 
 
+@pytest.mark.parametrize("rebound,thin", [(False, False), (True, False), (False, True)])
+def test_snipe_reversal_replay_shares_entries_and_prices_the_missed_recovery(tmp_path, rebound, thin):
+    start = 1797350400
+    market = dict(slug="btc", asset="BTC", minutes=15, start=start, end=start + 900,
+                  tick=".01", step=".01", minimum=".01", target="100")
+    events = [(start, "market", market)]
+    for second in range(56):
+        now = start + second
+        bid, ask = (".64", ".66") if second < 30 else (".39", ".41")
+        if second >= 50:
+            bid, ask = (".70", ".72") if rebound else (".20", ".22")
+        # A short first fill leaves a tradable remainder above the floor for the next attempt.
+        size = "2" if thin and 39 <= second <= 42 else "100"
+        events.append((now, "reference", dict(asset="BTC", time=now, close=101 if second < 30 else 99)))
+        events.append((now, "book", dict(slug="btc", time=now, observed=now, open=True, source="REST",
+                                         bid=[[bid, size]], ask=[[ask, "100"]])))
+    events.append((start + 905, "settlement", dict(slug="btc", payout=0)))
+    path = tmp_path / "reversal.jsonl"
+    path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in events))
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("snipe-reversal", session_pause=False)))
+    holdout = result["partitions"]["holdout"]
+    assert holdout["status"]["full_reversal"] == "insufficient_evidence"
+    for scenario in holdout["scenarios"].values():
+        base, full = (scenario["arms"][name] for name in ("baseline", "full_reversal"))
+        assert base["filled_entries"] == full["filled_entries"] == 1
+        assert base["deployed_usd"] == full["deployed_usd"]
+        assert base["reconciled"] and full["reconciled"]
+        assert full["filled_sell_orders_by_exit"] == {"Snipe reversal": 2 if thin else 1}
+        assert full["short_sell_orders_by_exit"] == ({"Snipe reversal": 1} if thin else {})
+        assert (full["net"] < base["net"] if rebound else full["net"] > base["net"])
+
+
 @pytest.mark.parametrize("payout", [0, 1])
 def test_snipe_runner_replay_leaves_only_paid_for_quantity_to_settle(tmp_path, payout):
     start = 1797350400

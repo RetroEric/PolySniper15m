@@ -110,6 +110,8 @@ def test_context_export_from_existing_ledger(tmp_path):
     live["orders"][secret] = {"id": secret, "venue_id": secret, "message": secret, "state": "filled",
                               "slug": "test-round", "action": "buy", "filled": "2"}
     live["positions"]["test-round"] = {"slug": "test-round", "qty": "2", "basis": "1", "end": now + 60, "private": secret}
+    live["orders"]["blocked"] = dict(slug="test-round", action="sell", state="rejected", filled="0",
+                                     dispatch_block="deadline", message=secret)
     ledger.save("live")
     ledger.conn.close()
     engine = Engine(Ledger(path), SimpleNamespace(signer=None), clock=lambda: now)
@@ -151,6 +153,8 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert stats["samples"] == 2
         samples = [json.loads(line) for line in archive.read("diagnostics.ndjson").splitlines()]
         assert samples[1]["modes"]["paper"]["settings"]["schedule"] == paper["schedule"]
+        assert any(json.loads(line).get("dispatch_block") == "deadline"
+                   for line in archive.read("live/orders.ndjson").splitlines())
         assert len(archive.read("paper/exits.ndjson").splitlines()) == 4
         assert not archive.read("live/exits.ndjson")
         assert json.loads(archive.read("live/positions.ndjson"))["qty"] == "2"

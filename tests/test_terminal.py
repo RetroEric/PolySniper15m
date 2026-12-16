@@ -42,6 +42,7 @@ from terminal.venue import (
     AccountBalance,
     OrderPlacement,
     ResolutionCheck,
+    SendBlocked,
     Signer,
     Venue,
     VenueError,
@@ -1733,6 +1734,67 @@ def test_paper_snipe_reversal_requires_confirmation_and_bid_floor(rig, side, fas
     asyncio.run(workflow())
 
 
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("decline", [False, True])
+def test_snipe_partial_trim_before_retest_after_restart(rig, tmp_path, mode, decline):
+    engine, sdk, now = rig
+    slug = "btc-15-test"
+    market = engine.markets[slug]
+    position = slow_position(engine, market, now[0])
+    position.update(source="snipe", basis="6.75", entry_gross="6.6", exits={"take": ".85"})
+    if mode == "live":
+        engine.state(mode)["account"] = "account"
+        engine.state(mode)["positions"][slug] = engine.state("paper")["positions"].pop(slug)
+        sdk.remote_net = D(10)
+        sdk.preview_fee = ".01"
+
+    async def tick(worker, bid, size="20"):
+        now[0] += 6
+        slow_readings(worker, now[0])
+        snipe_book(worker, bid=bid, ask=str(D(bid) + D(".02")), size=size)
+        await worker.maintain()
+
+    async def workflow():
+        await tick(engine, ".39", "2")
+        if mode == "live":
+            sdk.report = ("partial", D(2), D(".39"), D(".01"))
+            sdk.remote_net = D(8)
+            await tick(engine, ".39")
+        assert D(position["snipe_trim_left"]) == 3
+        engine.ledger.save(mode)
+        restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+        try:
+            restored.markets[slug] = market
+            restored.active["BTC-15"] = slug
+            state = restored.state(mode)
+            holding = state["positions"][slug]
+            # Cancellation repeats the cumulative fill already saved before restart.
+            sdk.report = ("canceled", D(2), D(".39"), D(".01"))
+            await tick(restored, ".69")
+            assert len(state["orders"]) == 1
+            assert D(holding["snipe_trim_left"]) == 3
+            if decline:
+                await tick(restored, ".35")
+                _, sale = state["orders"].values()
+                assert sale["source"] == "Snipe continued decline" and D(sale["qty"]) == 8
+                return
+            await tick(restored, ".38")
+            _, retry = state["orders"].values()
+            assert retry["source"] == "Snipe reversal" and D(retry["qty"]) == 3
+            if mode == "live":
+                sdk.report = ("filled", D(3), D(".38"), D(".01"))
+                sdk.remote_net = D(5)
+                await tick(restored, ".38")
+            assert D(holding["snipe_trim_left"]) == 0
+            await tick(restored, ".69")
+            _, _, sale = state["orders"].values()
+            assert sale["source"] == "Snipe retest" and D(sale["qty"]) == 5
+        finally:
+            restored.ledger.conn.close()
+
+    asyncio.run(workflow())
+
+
 def test_snipe_partial_trim_retries_only_outstanding_half(rig):
     engine, _, now = rig
     slug = "btc-15-test"
@@ -1909,6 +1971,65 @@ def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
         assert D(sale["limit"]) == D(".85") and not state["positions"]
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("bid,ask,size,allowed", [
+    (".63", ".65", "20", False),  # Cheaper but no longer a 65% midpoint.
+    (".64", ".68", "20", False),  # Midpoint qualifies, spread no longer does.
+    (".65", ".67", ".001", False),
+    (".68", ".70", "20", False),
+    (".65", ".67", "20", True),
+])
+def test_funded_snipe_rechecks_quote_after_throttle(rig, side, bid, ask, size, allowed):
+    engine, sdk, now = rig
+    place = sdk.place
+
+    async def delayed_place(order, *, before_send):
+        now[0] += 1
+        snipe_book(engine, side, bid=bid, ask=ask, size=size)
+        return await place(order, before_send=before_send)
+
+    async def workflow():
+        sdk.place = delayed_place
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"snipe"})
+        snipe_book(engine, side, bid=".66", ask=".68")
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert len(sdk.previews) == 1 and D(order["limit"]) == D(".68")
+        assert sdk.sent == ([order["id"]] if allowed else [])
+        assert order["state"] == ("submitted" if allowed else "rejected")
+        assert order.get("dispatch_block") == (None if allowed else "snipe_quote")
+        assert bool(engine.metrics("live")["reserved"]) is allowed
+        assert engine.funded_attempts(engine.automation) == 1
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("cause", ["deadline", "rate_limit", "local_check"])
+def test_funded_snipe_reversal_keeps_half_size_and_labels_local_blocks(rig, cause):
+    engine, sdk, now = rig
+    slug = "btc-15-test"
+    state = engine.state("live")
+    state["account"] = "account"
+    sdk.remote_net = D(10)
+    position = slow_position(engine, engine.markets[slug], now[0])
+    position.update(source="snipe", exits={"take": ".85"})
+    state["positions"][slug] = engine.state("paper")["positions"].pop(slug)
+    slow_readings(engine, now[0])
+    snipe_book(engine, bid=".39", ask=".41")
+
+    async def block(order, *, before_send):
+        raise SendBlocked("private detail", status=429 if cause == "rate_limit" else 0,
+                          reasons={"LOCAL_DEADLINE_PASSED"} if cause == "deadline" else ())
+
+    sdk.place = block
+    asyncio.run(engine.maintain())
+    [sale] = state["orders"].values()
+    assert sale["source"] == "Snipe reversal" and D(sale["qty"]) == 5
+    assert sale["state"] == "rejected" and sale["dispatch_block"] == cause
+    assert D(position["qty"]) == 10 and "snipe_first_exit" not in position
 
 
 def test_order_lookup_404_blocks_its_round_but_allows_other_markets(rig):

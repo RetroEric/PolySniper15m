@@ -1151,21 +1151,7 @@ class Engine:
                 if "decision" in order:
                     order["decision"]["edge_check"] = {"confidence": confidence, "break_even": break_even, "edge": edge}
         elif order["action"] == "buy" and order["source"] == SNIPE:
-            session = self.automation if mode == "live" else None
-            spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
-            price, exits = self.snipe_quote(market, book, order["side"], spread)
-            if (order["kind"] != "immediate" or not price <= num(order["limit"]) < num(exits["take"])
-                    or order["exits"] != exits):
-                raise TradeError("Snipe entry no longer matches the approved price or exit")
-            price, target = num(order["limit"]), num(exits["take"])
-            quantity = num(order["qty"])
-            if quantity > 0:
-                entry_fee = max(fee(quantity, price), num(order.get("funded_preview_fee", 0)))
-                if (target - price) * quantity - entry_fee - fee(quantity, target) < SNIPE_MIN_NET * quantity:
-                    raise TradeError("Snipe target leaves less than 5¢ estimated net per contract")
-            depth = self.paper_depth(order, book) if mode == "paper" else levels_for(book, order["side"], "buy")
-            if sum(size for px, size in depth if px <= num(order["limit"])) < num(market["minimum"]):
-                raise TradeError("Executable offer depth at the Snipe limit is below the market minimum")
+            self.validate_snipe_entry(order, market, book)
         if order["expiry"] <= now or order["expiry"] > market["end"]:
             raise TradeError("The order has expired")
         quantity, limit = num(order["qty"]), num(order["limit"])
@@ -1208,7 +1194,7 @@ class Engine:
                 plan = self.snipe_exit_plan(mode, position, market, book, now)
                 if order["kind"] != "immediate" or not plan or plan[:2] != (order["source"], limit):
                     raise TradeError("Snipe exit needs a fresh qualifying signal and executable bid at the sell limit")
-                if order["source"] in SNIPE_TRIMS and quantity != snipe_trim_size(position, market):
+                if order["source"] in SNIPE_TRIMS and quantity != self.snipe_reversal_size(position, market):
                     raise TradeError("Snipe reversal size changed")
                 if order["source"] == SNIPE_RECOVER and quantity != snipe_recovery_size(position, market, limit):
                     raise TradeError("Snipe cost recovery size changed")
@@ -1455,7 +1441,15 @@ class Engine:
                     log.warning("Funded submission requires reconciliation (%s)", type(exc).__name__)
                     return order
                 order.update(state="rejected", message=str(exc))
-                if session is not None and not isinstance(exc, SendBlocked) and "POST_ONLY_WOULD_CROSS" not in exc.reasons:
+                if isinstance(exc, SendBlocked):
+                    # Export only bounded local causes, never free-form venue messages.
+                    if "LOCAL_DEADLINE_PASSED" in exc.reasons:
+                        order["dispatch_block"] = "deadline"
+                    elif "SNIPE_QUOTE_CHANGED" in exc.reasons:
+                        order["dispatch_block"] = "snipe_quote"
+                    else:
+                        order["dispatch_block"] = "rate_limit" if exc.status == 429 else "local_check"
+                elif session is not None and "POST_ONLY_WOULD_CROSS" not in exc.reasons:
                     self.stop_funded_automation("Exchange rejected an automated order")
             self.ledger.save(mode)
             if order["state"] == "submitted" and placement.final_report is not None:
@@ -1485,7 +1479,13 @@ class Engine:
             raise SendBlocked("Funded session changed before submission")
         if market["end"] - self.clock() <= 10:
             raise SendBlocked("Round too close to expiry before submission")
-        if order["kind"] == "immediate":
+        if session is not None and order["source"] == SNIPE:
+            # A lower offer can also mean the midpoint or executable depth collapsed during throttling.
+            try:
+                self.validate_snipe_entry(order, market, book)
+            except TradeError as exc:
+                raise SendBlocked(str(exc), reasons={"SNIPE_QUOTE_CHANGED"}) from None
+        elif order["kind"] == "immediate":
             offers = levels_for(book, order["side"], "buy")
             if not offers or offers[0][0] > num(order["limit"]):
                 raise SendBlocked("Offer outside the approved limit before submission")
@@ -2191,6 +2191,24 @@ class Engine:
                 side = "UP" if midpoint > D(".5") else "DOWN"
         return side, confidence
 
+    def validate_snipe_entry(self, order, market, book):
+        mode = order["mode"]
+        session = self.automation if mode == "live" else None
+        spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
+        price, exits = self.snipe_quote(market, book, order["side"], spread)
+        if (order["kind"] != "immediate" or not price <= num(order["limit"]) < num(exits["take"])
+                or order["exits"] != exits):
+            raise TradeError("Snipe entry no longer matches the approved price or exit")
+        price, target = num(order["limit"]), num(exits["take"])
+        quantity = num(order["qty"])
+        if quantity > 0:
+            entry_fee = max(fee(quantity, price), num(order.get("funded_preview_fee", 0)))
+            if (target - price) * quantity - entry_fee - fee(quantity, target) < SNIPE_MIN_NET * quantity:
+                raise TradeError("Snipe target leaves less than 5¢ estimated net per contract")
+        depth = self.paper_depth(order, book) if mode == "paper" else levels_for(book, order["side"], "buy")
+        if sum(size for px, size in depth if px <= num(order["limit"])) < num(market["minimum"]):
+            raise TradeError("Executable offer depth at the Snipe limit is below the market minimum")
+
     def snipe_quote(self, market, book, side, spread):
         now = self.clock()
         if now < market["start"] + SNIPE_ENTRY_DELAY:
@@ -2706,6 +2724,8 @@ class Engine:
                 return {**exits, "take": str(ceil_step(SNIPE_TAKE_PRICE, tick))}
         return exits
 
+    snipe_reversal_size = staticmethod(snipe_trim_size)
+
     def snipe_exit_plan(self, mode, position, market, book, now):
         if position["source"] != SNIPE or not -1 <= now - book["time"] < 5:
             return None
@@ -2731,7 +2751,8 @@ class Engine:
                     return SNIPE_RECOVER, limit, deadline
                 return SNIPE_TAKE_PROFIT, limit, deadline
         first = position.get("snipe_first_exit")
-        if first is not None:
+        # The first fill anchors continued declines, but only a completed trim enables a retest.
+        if first is not None and num(position.get("snipe_trim_left", "0")) == 0:
             qty, basis = num(position["qty"]), num(position["basis"])
             limit = ceil_step(basis / qty, tick)
             while limit < 1 and qty * limit - fee(qty, limit) < basis:
@@ -2753,7 +2774,7 @@ class Engine:
                     and (late_trend_slow_detected(market, position, history, now, bid)
                          or late_trend_rug_detected(market, position, history, now, bid))):
                 return SNIPE_CONTINUE, floor, deadline
-            if not snipe_trim_size(position, market):
+            if not self.snipe_reversal_size(position, market):
                 return None
         limit = ceil_step(SNIPE_FAST_PRICE, tick)
         if executable(limit) and late_trend_rug_detected(market, position, history, now, bid):
@@ -2976,7 +2997,7 @@ class Engine:
                 draft["limit"] = position["exits"]["take"]
             sell_qty = hedge[1] if hedge else slow_qty
             if trigger in SNIPE_TRIMS:
-                sell_qty = snipe_trim_size(position, market)
+                sell_qty = self.snipe_reversal_size(position, market)
             elif trigger == SNIPE_RECOVER:
                 sell_qty = snipe_recovery_size(position, market, snipe_limit)
             order = self.draft(draft, source=trigger, sell_quantity=sell_qty)
