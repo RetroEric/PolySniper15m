@@ -46,6 +46,30 @@ def test_samples_retention_and_authenticated_api(tmp_path):
     engine.ledger.conn.close()
 
 
+def test_rebate_audit_counts_completed_usd_credits_once():
+    import asyncio
+
+    from research.reconcile import REBATE, rebate_credits
+
+    def row(ref, value, currency="USD", status="COMPLETED"):
+        return dict(type=REBATE, accountBalanceChange={
+            "transactionId": ref, "status": f"ACCOUNT_BALANCE_CHANGE_STATUS_{status}",
+            "amount": {"currency": currency, "value": value}, "createTime": "2026-12-15T12:00:00Z",
+        })
+
+    class Account:
+        async def request(self, method, path, *, signed, params):
+            assert method == "GET" and signed and path == "/v1/portfolio/activities"
+            posted = row("one", "2.50")
+            if params.get("cursor") == "second":
+                return dict(activities=[posted, row("other-currency", "10", "CAD")], eof=True)
+            return dict(activities=[posted, row("pending", "7.25", status="PENDING")], nextCursor="second", eof=False)
+
+    result = asyncio.run(rebate_credits(Account(), 1797280000, 1797390000))
+    assert str(result["posted_usd"]) == "2.50"
+    assert result["statuses"]["ACCOUNT_BALANCE_CHANGE_STATUS_PENDING"] == 1
+
+
 def test_context_export_from_existing_ledger(tmp_path):
     import io
     import json

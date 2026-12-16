@@ -436,6 +436,15 @@ Record the budget, spread, Late Trend start, exit toggles and session pause befo
 
 The new comparisons require at least 30 scored date buckets and 95% window and aligned-depth coverage. They require complete settlement and simulated reconciliation, positive net before rebates, a positive lower 95% bound on paired daily improvement, improvement after dropping the two strongest rounds, and no deterioration in drawdown or worst day in either execution scenario. A passing holdout still requires a forward Paper or shadow run and operator review before any funded trial.
 
+### Read-only funded reconciliation
+
+```sh
+.venv/bin/python -m research.reconcile /path/to/terminal.sqlite --summary
+.venv/bin/python -m research.reconcile /path/to/terminal.sqlite --verify-account
+```
+
+Use `--verify-account` as the instance owner with the existing saved credentials. The report matches recorded orders against signed order and trade activity, checks current holdings and working orders, and runs the existing verification for settlement turnover and cash credits. Posted USD taker rebates are reported at account level for the journal period. The report retains unresolved holdings in the ledger and flags cases needing operator review.
+
 ## Daily strategy schedule
 
 In Paper, open **Daily schedule**, check **Daily entry schedule (ET)** and save. Then enable the individual bots. In Funded, open **Funded schedule** beside the entry controls. Enable the schedule and choose **Save for funded setup**. The saved times and matching strategies appear in the next automation setup for review. Changes inside setup apply only to that session. The default times give Late Trend the 8:15 AM to 4:30 PM window and Snipe the 4:30 PM to 8:15 AM window, in New York local time.
