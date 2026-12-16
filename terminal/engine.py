@@ -97,7 +97,6 @@ STRATEGY_PROFILES = {
     "range_scalp": StrategyProfile(D(".25"), D(".45"), entry_window=90, order_lifetime=8),
 }
 STRATEGIES = (*STRATEGY_PROFILES, LATE_TREND, SNIPE)
-MARKET_CHAOS_PAUSE_SECONDS = 45 * 60
 MARKET_CHAOS_LOOKBACK = 5
 MARKET_CHAOS_SWING_BPS = 8
 
@@ -1043,11 +1042,12 @@ class Engine:
     def market_chaos_reason(self, mode, market, now):
         if not self.market_chaos_enabled(mode):
             return None
-        transition, _ = stock_sessions.adjacent_events(now)
+        # Shift the lookup so the next event takes effect at its lead-in.
+        transition, _ = stock_sessions.adjacent_events(now + stock_sessions.PAUSE_LEAD, pause_only=True)
         if transition is None:
             return None
         stamp, exchange, phase = transition
-        settles_after = stamp + MARKET_CHAOS_PAUSE_SECONDS
+        settles_after = stamp + stock_sessions.PAUSE_AFTER[phase]
         if now < settles_after:
             return f"Market chaos pause: {exchange} {phase}"
 
@@ -1291,9 +1291,9 @@ class Engine:
             order["entry_max"] = str(profile.max_price)
             order["expiry"] = min(order["expiry"], int(now + profile.order_lifetime))
         if action == "buy" and source in STRATEGIES and self.market_chaos_enabled(mode):
-            _, upcoming = stock_sessions.adjacent_events(now)
+            _, upcoming = stock_sessions.adjacent_events(now + stock_sessions.PAUSE_LEAD, pause_only=True)
             if upcoming:
-                order["expiry"] = min(order["expiry"], upcoming[0])
+                order["expiry"] = min(order["expiry"], upcoming[0] - stock_sessions.PAUSE_LEAD)
         self.validate(order)
         return order
 

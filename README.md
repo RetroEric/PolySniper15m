@@ -190,7 +190,15 @@ PolySniper15m attempts to cash out managed Paper and Funded positions when their
 
 ### Pause during market chaos
 
-This setting is on by default in Paper and Funded and can be changed independently under **Strategy signals**. New automated entries pause for 45 minutes after each scheduled regular-session open or close in the supported global stock exchanges. Overlapping windows extend to 45 minutes after the latest event. If fresh reference-price swings persist at the end of that window, the pause continues until the observed swing settles. Outside those windows and their settling period, normal entry rules apply. Position exits remain active.
+This setting is on by default in Paper and Funded and can be changed independently under **Strategy signals**. Only NYSE (XNYS), Tokyo (XTKS) and London (XLON) trigger entry pauses. The following times use each exchange’s local clock on normal full trading days.
+
+| Venue | Opening pause | Closing pause |
+| --- | --- | --- |
+| NYSE | 09:15 to 10:00 | 15:45 to 16:15 |
+| Tokyo | 08:45 to 09:30 | 15:15 to 15:45 |
+| London | 07:45 to 08:30 | 16:15 to 16:45 |
+
+The rule skips one 15-minute round going into each auction, two rounds for opening price discovery and one after the close. These are precautionary windows, not measured peaks in BTC or ETH losses. Automated buy orders expire by the next pause start. Manual trading and position exits remain available. At the scheduled end, the pause continues while each consecutive five-second reference close range is at least 8 basis points of its low. A quiet or incomplete window ends the extension. Adjacent pauses have no gap. Late Trend’s historical timing comparisons still use the broader calendar.
 
 The installed [Exchange Calendars](https://pypi.org/project/exchange-calendars/) package supplies the schedules, including its recorded holidays, early closes, and daylight-saving changes. Venues and dates without calendar coverage do not generate pause windows. Intraday breaks and unscheduled halts are outside this feature.
 

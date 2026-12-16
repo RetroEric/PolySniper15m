@@ -2,7 +2,7 @@ import asyncio
 import base64
 import json
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal as D
 
 import httpx
@@ -1206,7 +1206,7 @@ def funded_signal(engine, *, slug="btc-15-test", bid=".94", ask=".96"):
 def test_market_chaos_pauses_and_resumes_paper_entries(rig, monkeypatch):
     engine, sdk, now = rig
     opening = (START, "XNYS", "open")
-    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _: (opening, None))
+    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _, **kwargs: (opening, None))
     assert all(engine.market_chaos_enabled(mode) for mode in ("paper", "live"))
     engine.running["scalp"] = True
     funded_signal(engine, bid=".84", ask=".86")
@@ -1214,7 +1214,7 @@ def test_market_chaos_pauses_and_resumes_paper_entries(rig, monkeypatch):
     assert not engine.state("paper")["orders"]
     assert "XNYS open" in engine.signals["BTC-15", "scalp"]["status"]
 
-    now[0] = START + 45 * 60
+    now[0] = START + 30 * 60
     market = engine.markets["btc-15-test"]
     market.update(start=now[0], end=now[0] + 900)
     funded_signal(engine, bid=".84", ask=".86")
@@ -1236,9 +1236,9 @@ def test_market_chaos_funded_close_and_override(rig, monkeypatch):
     engine, _, now = rig
     market = engine.markets["btc-15-test"]
     next_hour = (START // 3600 + 1) * 3600
-    closing = (next_hour, "XHKG", "close")
+    closing = (next_hour + 900, "XLON", "close")
     monkeypatch.setattr(stock_sessions, "adjacent_events",
-                        lambda stamp: (None, closing) if stamp < next_hour else (closing, None))
+                        lambda stamp, **kwargs: (None, closing) if stamp < closing[0] else (closing, None))
     market.update(start=next_hour - 60, end=next_hour + 840)
     now[0] = next_hour - 1
     book(engine)
@@ -1250,7 +1250,7 @@ def test_market_chaos_funded_close_and_override(rig, monkeypatch):
 
     now[0] += 1
     book(engine)
-    with pytest.raises(TradeError, match="XHKG close"):
+    with pytest.raises(TradeError, match="XLON close"):
         engine.validate(order)
     engine.state("live")["pause_during_market_chaos"] = False
     assert engine.draft(body, source="scalp", scalp_profile=True)["expiry"] > now[0]
@@ -1261,8 +1261,8 @@ def test_market_chaos_funded_close_and_override(rig, monkeypatch):
 def test_funded_automation_resumes_and_ignores_off_market_swings(rig, monkeypatch):
     engine, sdk, now = rig
 
-    opening = (START, "XHKG", "open")
-    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _: (opening, None))
+    opening = (START, "XLON", "open")
+    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _, **kwargs: (opening, None))
 
     async def workflow():
         await connect_and_arm_manual(engine)
@@ -1270,9 +1270,9 @@ def test_funded_automation_resumes_and_ignores_off_market_swings(rig, monkeypatc
         funded_signal(engine, bid=".84", ask=".86")
         await engine.maintain()
         assert not sdk.sent
-        assert "XHKG open" in engine.funded_signals["BTC-15", "scalp"]["status"]
+        assert "XLON open" in engine.funded_signals["BTC-15", "scalp"]["status"]
 
-        now[0] = START + 45 * 60
+        now[0] = START + 30 * 60
         market = engine.markets["btc-15-test"]
         market.update(start=now[0], end=now[0] + 900)
         funded_signal(engine, bid=".84", ask=".86")
@@ -1287,6 +1287,38 @@ def test_funded_automation_resumes_and_ignores_off_market_swings(rig, monkeypatc
         assert engine.automation is not None
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("rig", ["market_chaos_default"], indirect=True)
+@pytest.mark.parametrize("event, label, minutes", [
+    ("2026-07-01T00:00Z", "XTKS open", 30),
+    ("2026-07-01T06:30Z", "XTKS close", 15),
+    ("2026-07-01T07:00Z", "XLON open", 30),
+    ("2026-12-16T16:30Z", "XLON close", 15),
+    ("2026-03-16T13:30Z", "XNYS open", 30),
+    ("2026-11-27T18:00Z", "XNYS close", 15),
+])
+def test_pause_calendar_boundaries(rig, event, label, minutes):
+    engine, _, _ = rig
+    market = engine.markets["btc-15-test"]
+    stamp = datetime.fromisoformat(event).timestamp()
+    start, end = stamp - 900, stamp + minutes * 60
+
+    def reason(now):
+        return engine.market_chaos_reason("paper", market, now) or ""
+
+    assert label not in reason(start - .1)
+    assert label in reason(start)
+    assert label in reason(end - .1)
+    # In summer Tokyo's close window runs straight into London's open window.
+    assert reason(end) == ("Market chaos pause: XLON open" if label == "XTKS close" else "")
+
+
+def test_pause_calendar_scope():
+    events = stock_sessions.pause_events(2026, 11)
+    assert {code for _, code, _ in events} == {"XNYS", "XTKS", "XLON"}
+    assert not any(code == "XNYS" and datetime.fromtimestamp(t, tz=UTC).day == 26
+                   for t, code, _ in events)
 
 
 def test_global_stock_calendar_uses_early_closes_holidays_and_off_market_hours():

@@ -28,7 +28,7 @@ Likelihood estimates refer to the failure conditions in the baseline. They are e
 | 7 | High | Medium | Medium | Serving setup could hide a stalled trading loop. Health and readiness are separate, maintenance errors are logged by exception type, and the signed-in dashboard lists readiness issues. External alert delivery remains unverified. |
 | 8 | High | Low | Medium | An invalid saved release could silently launch the checkout. Invalid markers and launch failures now stop startup. Managed builds check a synthetic worker and verify the SQLite backup. See `tests/test_updates.py`. A missing marker still selects the checkout, so verify the actual revision. |
 | 9 | High | Medium | Small | Mispaired environment credentials and inconsistent HTTPS origins could leave the account disconnected or the UI unusable. Startup rejects these settings. First-run npm builds drop trading and provider secrets from the build environment. See `tests/test_onboarding.py`. |
-| 10 | High | High for affected dates | Requires review | The locked calendar package reported unavailable January 2027 coverage for XBOM, XDFM, XSES and XSHG during the demo. Missing sessions generate no calendar pause in `terminal/stock_sessions.py`. Verify the supported dates and review any dependency or schedule change separately. |
+| 10 | High | High for affected dates | Requires review | The locked calendar package reported unavailable January 2027 coverage for XBOM, XDFM, XSES and XSHG during the demo. Those venues affect only the broader Late Trend timing context. January 2027 schedules loaded locally for all three pause venues (XNYS, XTKS, XLON). Verify coverage on the target host because missing sessions generate no pause. |
 
 ## Release and monitoring checklist
 
