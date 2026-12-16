@@ -100,6 +100,59 @@ def test_compressed_capture_publishes_only_closed_stream(tmp_path):
     assert not list(tmp_path.glob("*.partial"))
 
 
+def test_snipe_exit_study_mirrors_entry_and_holds_past_the_target(tmp_path):
+    start = 1797350400
+    mkt = dict(slug="round", asset="BTC", minutes=15, start=start, end=start + 900,
+               tick=".01", step=".01", minimum="1", target="95000")
+    events = [(0, "market", mkt)]
+    for when, bid, ask in ((21, ".65", ".66"), (24, ".65", ".66"), (30, ".86", ".87"), (33, ".86", ".87")):
+        book = dict(slug="round", time=start + when, observed=start + when, open=True, source="REST",
+                    bid=[[bid, "50"]], ask=[[ask, "50"]])
+        events.append((when, "book", book))
+    events.append((905, "settlement", {"slug": "round", "payout": "0"}))
+    path = tmp_path / "snipe.jsonl"
+    path.write_text("".join(json.dumps(dict(received=start + t, kind=k, data=d)) + "\n" for t, k, d in events))
+    output = io.StringIO()
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
+                                profile=Profile("snipe", session_pause=False)))
+    partition = result["partitions"]["holdout"]
+    for scenario in ("ordinary", "stress"):
+        arms = partition["scenarios"][scenario]["arms"]
+        assert arms["baseline"]["filled_entries"] == arms["no_target"]["filled_entries"] == 1
+        assert arms["baseline"]["deployed_usd"] == arms["settlement_only"]["deployed_usd"]
+        assert arms["baseline"]["net"] > 0 > arms["no_target"]["net"] == arms["settlement_only"]["net"]
+        assert all(arms[name]["reconciled"] for name in ("baseline", "no_target", "settlement_only"))
+    assert partition["status"]["no_target"] == "insufficient_evidence"
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert sum(row["kind"] == "shared_entry" for row in rows) == 4
+    assert not any(row.get("arm") == "settlement_only" and row.get("action") == "sell" for row in rows)
+
+
+def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):
+    start = 1797350400
+    market = dict(slug="eth-round", asset="ETH", minutes=15, start=start, end=start + 900,
+                  tick=".01", step=".01", minimum="1", target="2900")
+    path = tmp_path / "late.jsonl"
+    with path.open("w") as stream:
+        def write(t, kind, data):
+            stream.write(json.dumps(dict(received=t, kind=kind, data=data)) + "\n")
+
+        write(start, "market", market)
+        for elapsed in range(540, 631):
+            t = start + elapsed
+            write(t, "reference", dict(asset="ETH", time=t, close=3000 + elapsed / 100))
+            write(t, "book", dict(slug=market["slug"], time=t, observed=t, open=True, source="REST",
+                                  bid=[[".95", "50"]], ask=[[".97", "50"]]))
+        write(start + 903, "settlement", dict(slug=market["slug"], payout="1"))
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("late-trend-edge", session_pause=False)))
+    arms = report["partitions"]["holdout"]["by_asset"]["ETH"]["scenarios"]["ordinary"]["arms"]
+    assert arms["baseline"]["filled_entries"] == 1
+    assert arms["fee_edge"]["filled_entries"] == 0
+    assert arms["fee_edge"]["entry_skip_events"]["fee_or_depth_edge"] > 0
+    assert arms["baseline"]["calibration"]["samples"] == arms["fee_edge"]["calibration"]["samples"] == 1
+
+
 @pytest.mark.parametrize("model_reply", [
     "not json",
     '{"observations":[{"statement":"Unsupported","evidence":["unknown"]}]}',

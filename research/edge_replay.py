@@ -1,4 +1,5 @@
-"""Replay the current paper Late Trend strategy with conservative execution."""
+"""Replay strategies against receipt-ordered market data with delayed execution."""
+import gzip
 import heapq
 import json
 import math
@@ -11,13 +12,23 @@ from itertools import groupby
 from zoneinfo import ZoneInfo
 
 from research.score_funded_guard import drawdown, lower_bound
-from terminal import knn_exit
+from terminal import knn_exit, late_trend
 from terminal.engine import (
+    ACTIVE,
+    DEFAULT_LATE_TREND_START,
+    DEFAULT_STRATEGY_SPREAD,
     LATE_TREND,
+    LATE_TREND_CLOSE_BUFFER,
+    SNIPE,
+    SNIPE_CLOSE_BUFFER,
+    SNIPE_ENTRY_DELAY,
+    SNIPE_FAST_PRICE,
+    SNIPE_REVERSAL_PRICE,
     D,
     Engine,
     Ledger,
     TradeError,
+    ceil_step,
     et_date,
     fee_total,
     floor_step,
@@ -31,6 +42,14 @@ from terminal.engine import (
 from terminal.venue import levels_for, num
 
 ARMS = ("baseline", "risk", "liquidity", "spot", "combined")
+PROFILES = {
+    "late-trend": ARMS,
+    "late-trend-edge": ("baseline", "fee_edge"),
+    "snipe": ("baseline", "no_target", "settlement_only"),
+    "snipe-hypervisor": ("baseline", "hypervisor_stop"),
+    "schedule": ("baseline", LATE_TREND, SNIPE),
+}
+DAILY_SCHEDULE = {LATE_TREND: "08:15", SNIPE: "16:30"}
 SCENARIOS = {"ordinary": (1, D(1)), "stress": (3, D(".5"))}
 ARRIVAL_WAIT = 5
 START_CASH = D(100)
@@ -46,10 +65,33 @@ class Limits:
     spot_return: Decimal = D(".0002")
 
 
+@dataclass(frozen=True)
+class Profile:
+    name: str = "late-trend"
+    budget: Decimal = D(3)
+    spread: Decimal = DEFAULT_STRATEGY_SPREAD
+    late_start: int = DEFAULT_LATE_TREND_START
+    rug: bool = False
+    slow: bool = False
+    session_pause: bool = True
+
+    @property
+    def strategies(self):
+        if self.name == "schedule":
+            return LATE_TREND, SNIPE
+        return (SNIPE,) if self.name.startswith("snipe") else (LATE_TREND,)
+
+    def window(self, strategy):
+        if strategy == SNIPE:
+            return SNIPE_ENTRY_DELAY, 900 - SNIPE_CLOSE_BUFFER
+        return self.late_start, 900 - LATE_TREND_CLOSE_BUFFER
+
+
 def frames(path):
     """Accept unversioned Roundline recordings and dated ETH-15 audit ticks."""
     last = -math.inf
-    with path.open(encoding="utf-8") as stream:
+    reader = gzip.open(path, "rt", encoding="utf-8") if path.suffix == ".gz" else path.open(encoding="utf-8")
+    with reader as stream:
         for index, line in enumerate(stream, 1):
             if not line.strip():
                 continue
@@ -103,11 +145,27 @@ class ReplayVenue:
         return self.payouts.get(slug)
 
 
+class ReplayLedger(Ledger):
+    def save(self, mode):
+        # The engine reads the in-memory journal. The audit stream records the replay results.
+        pass
+
+
 class StudyEngine(Engine):
-    def __init__(self, clock, payouts, spot, log, partition, scenario, arm, limits):
-        super().__init__(Ledger(":memory:"), ReplayVenue(payouts), clock=clock,
+    def __init__(self, clock, payouts, spot, log, partition, scenario, arm, limits, profile=Profile()):
+        super().__init__(ReplayLedger(":memory:"), ReplayVenue(payouts), clock=clock,
                          late_trend_journal=False)
-        self.running[LATE_TREND] = True
+        self.profile = profile
+        strategies = (arm,) if profile.name == "schedule" and arm != "baseline" else profile.strategies
+        self.running.update(dict.fromkeys(strategies, True))
+        if profile.name != "late-trend":
+            self.spread = profile.spread
+            self.state("paper").update(late_trend_start_after=profile.late_start, late_trend_rug_test=profile.rug,
+                                       late_trend_slow_reversal=profile.slow,
+                                       pause_during_market_chaos=profile.session_pause,
+                                       per_buy_limit=profile.budget, daily_loss_limit=limits.session)
+        if profile.name == "schedule" and arm == "baseline":
+            self.state("paper")["schedule"] = DAILY_SCHEDULE
         self.spot = spot
         self.events = log
         self.partition = partition
@@ -122,9 +180,48 @@ class StudyEngine(Engine):
         self.missing = set()
         self.spot_observed = set()
         self.exit_followers = []
+        self.forecasts = {}
+        self.floor_seen = set()
+        self.floor_crossings = set()
+        self.skip_counts = Counter()
         self.paused = set()
         self.loss_date = None
         self.loss_net = D(0)
+        self.archived_orders = []
+        self.archived_exits = []
+        self.archive_day = None
+        self.next_archive = 0
+
+    def sample_late_trend_confidence(self, slug, *, now=None):
+        if self.running[LATE_TREND]:
+            super().sample_late_trend_confidence(slug, now=now)
+
+    def archive(self):
+        now = self.clock()
+        if now < self.next_archive:
+            return
+        self.next_archive = now + 60
+        state = self.state("paper")
+        expired_books = [slug for slug in self.books if self.markets[slug]["end"] <= now]
+        for slug in expired_books:
+            self.books.pop(slug, None)
+            self.midpoints.pop(slug, None)
+            self.range_midpoints.pop(slug, None)
+            self.signal_keys.difference_update((slug, name) for name in self.running)
+            state["spent_depth"].pop(slug, None)
+        orders = state["orders"]
+        expired = [key for key, o in orders.items() if o["end"] <= now and o["state"] not in ACTIVE]
+        self.archived_orders.extend(orders.pop(key) for key in expired)
+        day = et_date(now)
+        if self.archive_day != day:
+            rows = state["blotter"]
+            self.archived_exits.extend(r for r in rows if et_date(r["time"]) < day)
+            state["blotter"] = [r for r in rows if et_date(r["time"]) >= day]
+            self.archive_day = day
+
+    def report_rows(self):
+        state = self.state("paper")
+        return self.archived_orders + list(state["orders"].values()), self.archived_exits + state["blotter"]
 
     def log(self, kind, slug, **data):
         self.events.write(kind, self.clock(), partition=self.partition, scenario=self.scenario,
@@ -137,16 +234,51 @@ class StudyEngine(Engine):
         return ident
 
     async def evaluate(self, slug):
-        key = (f"{self.markets[slug]['asset']}-15", LATE_TREND)
-        previous = self.signals.get(key, {}).copy()
+        key = f"{self.markets[slug]['asset']}-15"
+        strategies = [name for name in self.profile.strategies if self.running[name]]
+        previous = {name: self.signals.get((key, name), {}).copy() for name in strategies}
         await super().evaluate(slug)
-        signal = self.signals.get(key, {})
-        status = signal.get("status", "")
-        if (signal.get("time") == self.clock() and status.startswith(("Skipped", "Waiting"))
-                and (signal.get("slug"), status) != (previous.get("slug"), previous.get("status"))
-                and not status.startswith("Skipped · research:")):
-            self.log("skip", slug, decision_id=self.decision_id(slug), reason="strategy_gate",
-                     detail=status, side=signal.get("side"), confidence=signal.get("confidence"))
+        for name in strategies:
+            signal = self.signals.get((key, name), {})
+            status = signal.get("status", "")
+            old = previous[name]
+            if (signal.get("time") == self.clock() and status.startswith(("Skipped", "Waiting", "Outside schedule"))
+                    and (signal.get("slug"), status) != (old.get("slug"), old.get("status"))
+                    and not status.startswith("Skipped · research:")):
+                self.skip_counts[slug, "strategy_gate"] += 1
+                self.log("skip", slug, decision_id=self.decision_id(slug), reason="strategy_gate",
+                         strategy=name, detail=status, side=signal.get("side"), confidence=signal.get("confidence"))
+
+    def paper_late_trend_sizing(self, confidence, threshold):
+        if self.profile.name == "late-trend":
+            return super().paper_late_trend_sizing(confidence, threshold)
+        return self.late_trend_sizing(self.profile.budget, confidence, threshold, False)
+
+    def exposure_limit(self, mode):
+        if mode == "paper" and self.profile.name != "late-trend":
+            return self.limits.combined
+        return super().exposure_limit(mode)
+
+    def draft_strategy_entry(self, mode, slug, name, side, budget, price, exits, *, risk_plan=None):
+        if self.profile.name != "late-trend" and name == SNIPE:
+            budget = self.profile.budget
+        return super().draft_strategy_entry(mode, slug, name, side, budget, price, exits, risk_plan=risk_plan)
+
+    def primary_exit(self, mode, position, market, book, bid, now, cash_out, rug_test):
+        if position["source"] == SNIPE:
+            probe = {"slug": position["slug"], "side": position["side"], "action": "sell"}
+            depth = self.paper_depth(probe, book)
+            for floor in (SNIPE_FAST_PRICE, SNIPE_REVERSAL_PRICE):
+                limit = ceil_step(floor, num(market["tick"]))
+                key = position["slug"], floor
+                if bid >= limit:
+                    self.floor_seen.add(key)
+                elif key in self.floor_seen and key not in self.floor_crossings and not any(
+                    price >= limit and size > 0 for price, size in depth
+                ):
+                    self.floor_crossings.add(key)
+                    self.log("bid_crossed_exit_floor", position["slug"], floor=limit, bid=bid, side=position["side"])
+        return super().primary_exit(mode, position, market, book, bid, now, cash_out, rug_test)
 
     def exposure(self, slug):
         state = self.state("paper")
@@ -217,18 +349,40 @@ class StudyEngine(Engine):
             realized = self.loss_net if self.loss_date == today else D(0)
             projected_loss = max(D(0), -realized) + total + spend
             reason = self.check_entry(order, book, local + spend, total + spend, projected_loss, move)
+            if self.profile.name != "late-trend":
+                if local + spend > self.limits.market:
+                    reason = "market_exposure_limit"
+                elif total + spend > self.limits.combined:
+                    reason = "combined_exposure_limit"
+                elif projected_loss > self.limits.session or today in self.paused:
+                    self.paused.add(today)
+                    reason = "session_loss_pause"
             history = self.reference[self.markets[slug]["asset"]]
+            edge = None
+            if self.profile.name == "late-trend-edge":
+                market = self.markets[slug]
+                forecast = self.late_trend_confidence(market, book, "UP", now)
+                midpoint = late_trend.market_midpoint(book)
+                if forecast is not None and midpoint is not None:
+                    self.forecasts.setdefault(slug, (forecast, midpoint))
+                if reason == "accepted" and self.arm == "fee_edge":
+                    edge = self.late_trend_edge(book, order, late_trend.side_probability(forecast, order["side"]))
+                    if edge["reason"]:
+                        reason = "fee_or_depth_edge"
             self.log("risk_decision", slug, decision_id=ident, reason=reason, side=order["side"],
                      price=order["limit"], quantity=order["qty"], worst_cost=spend,
                      projected_market=local + spend, projected_total=total + spend,
                      projected_session_loss=projected_loss, decision_book_age=now - book["time"],
                      book_receipt_age=quote_age(book, now), spot_age=spot_age, spot_return=move,
-                     reference_age=now - max(history) if history else None)
+                     reference_age=now - max(history) if history else None, fee_edge=edge,
+                     strategy=order["source"])
             if reason != "accepted":
+                self.skip_counts[slug, reason] += 1
                 raise TradeError(f"research: {reason}")
         try:
             await super().submit(order, **kwargs)
         except TradeError as exc:
+            self.skip_counts[slug, "order_validation"] += 1
             self.log("skip", slug, decision_id=ident, reason="order_validation", detail=str(exc))
             raise
         self.probes.append((slug, now + self.delay, min(order["expiry"], order["end"])))
@@ -285,6 +439,8 @@ class StudyEngine(Engine):
             self.log("fill", slug, decision_id=order["study_id"], action=order["action"],
                      quantity=quantity, gross=gross, fees=fees, book_time=book["time"], arrival_time=arrival)
         order["state"] = "filled" if num(order["filled"]) == num(order["qty"]) else "canceled"
+        if order["action"] == "buy" and order["source"] == SNIPE and not num(order["filled"]):
+            self.signal_keys.discard((slug, SNIPE))
         self.log("order_terminal", slug, decision_id=order["study_id"], action=order["action"],
                  state=order["state"], reason="depth_matched" if ready else "missing_arrival_depth",
                  filled=order["filled"])
@@ -300,8 +456,8 @@ class StudyEngine(Engine):
                 follower.log("shared_entry", order["slug"], decision_id=order["study_id"],
                              quantity=quantity, gross=gross, fees=fees, side=order["side"])
 
-    def dispose(self, mode, slug, quantity, gross, fees, reason):
-        super().dispose(mode, slug, quantity, gross, fees, reason)
+    def dispose(self, mode, slug, quantity, gross, fees, reason, *, closed_at=None):
+        super().dispose(mode, slug, quantity, gross, fees, reason, closed_at=closed_at)
         row = self.state(mode)["blotter"][-1]
         today = et_date(self.clock())
         if self.loss_date != today:
@@ -319,35 +475,60 @@ class ExitFollower(StudyEngine):
     def late_trend_hold(self, position, market, now):
         return self.arm != "cashout_99" and super().late_trend_hold(position, market, now)
 
+    def position_exits(self, position):
+        exits = super().position_exits(position)
+        return {k: v for k, v in exits.items() if k != "take"} if self.arm == "no_target" else exits
+
+    async def manage_position(self, mode, position):
+        if self.arm != "settlement_only" or self.clock() >= position["end"]:
+            await super().manage_position(mode, position)
+
+    def apply_fill(self, order, quantity, gross, fees):
+        super().apply_fill(order, quantity, gross, fees)
+        if self.arm == "hypervisor_stop" and order["action"] == "buy":
+            state = self.state("paper")
+            state["hypervisor_enabled"] = True
+            state["positions"][order["slug"]]["hypervisor"] = True
+
 
 class Study:
-    def __init__(self, cutoff, limits, events, stack, compare_exits=False):
+    def __init__(self, cutoff, limits, events, stack, compare_exits=False, profile=Profile(), end_date=None):
         self.now = 0
         self.cutoff = cutoff
+        self.end_date = end_date
         self.events = events
         self.markets = {}
         self.payouts = {}
         self.spot = {asset: deque() for asset in ("BTC", "ETH")}
         self.gaps = Counter()
         self.observed = set()
+        self.window_seconds = {}
+        self.profile = profile
+        self.arms = PROFILES[profile.name]
         self.engines = {}
+        follower_arms = {
+            "snipe": ("no_target", "settlement_only"),
+            "snipe-hypervisor": ("hypervisor_stop",),
+        }.get(profile.name, ())
         for partition in ("development", "holdout"):
             for scenario in SCENARIOS:
-                for arm in ARMS:
+                for arm in self.arms:
+                    if arm in follower_arms:
+                        continue
                     engine = StudyEngine(lambda: self.now, self.payouts, self.spot, events,
-                                         partition, scenario, arm, limits)
+                                         partition, scenario, arm, limits, profile)
                     stack.callback(engine.ledger.conn.close)
                     self.engines[partition, scenario, arm] = engine
 
-        if compare_exits:
+        if compare_exits or follower_arms:
             boundary = datetime.combine(cutoff, time.min, ZoneInfo("America/New_York")).timestamp()
             for scenario in SCENARIOS:
                 model = None
                 for partition in ("development", "holdout"):
                     baseline = self.engines[partition, scenario, "baseline"]
-                    for arm in ("cashout_99", "knn"):
+                    for arm in follower_arms or ("cashout_99", "knn"):
                         follower = ExitFollower(lambda: self.now, self.payouts, self.spot, events,
-                                                partition, scenario, arm, limits)
+                                                partition, scenario, arm, limits, profile)
                         stack.callback(follower.ledger.conn.close)
                         if arm == "knn":
                             if model is None:
@@ -388,6 +569,8 @@ class Study:
         if kind == "market":
             if data["asset"] not in self.spot or data["minutes"] != 15 or data["end"] - data["start"] != 900:
                 return False
+            if self.end_date is not None and et_date(data["start"]) >= self.end_date:
+                return False
             old = self.markets.get(slug)
             if old:
                 if data != old:
@@ -408,6 +591,8 @@ class Study:
                     engine.active[key] = slug
             return True
         if kind == "book":
+            if data["time"] >= market["end"] or now >= market["end"]:
+                return False
             if max(data["time"], data.get("observed", data["time"])) > now:
                 return False
             book = {**data, **{side: [(num(p), num(q)) for p, q in data[side]] for side in ("bid", "ask")}}
@@ -434,12 +619,45 @@ class Study:
         return False
 
     async def tick(self):
+        if self.profile.name != "late-trend":
+            for partition in ("development", "holdout"):
+                engine = self.engines[partition, "ordinary", "baseline"]
+                for slug in engine.active.values():
+                    market = self.markets[slug]
+                    history = engine.reference[market["asset"]]
+                    # Historical candles seeded at startup count only after their actual receipt.
+                    if not depth_ready(engine.books.get(slug), self.now) or not history:
+                        continue
+                    second = int(self.now)
+                    if second - max(history) > 2:
+                        continue
+                    for strategy in self.profile.strategies:
+                        start, end = self.profile.window(strategy)
+                        if market["start"] + start <= second < market["start"] + end:
+                            key = slug, strategy
+                            last, count = self.window_seconds.get(key, (None, 0))
+                            if last != second:
+                                self.window_seconds[key] = second, count + 1
         for engine in self.engines.values():
             engine.check_probes()
             for key, slug in list(engine.active.items()):
                 if engine.markets[slug]["end"] <= self.now:
                     del engine.active[key]
             await engine.maintain()
+            engine.archive()
+
+    def window_coverage(self, markets, expected=None):
+        if self.profile.name == "late-trend":
+            return len(markets & self.observed) / max(1, len(markets))
+        covered = set()
+        for slug in markets:
+            for strategy in self.profile.strategies:
+                start, end = self.profile.window(strategy)
+                if self.window_seconds.get((slug, strategy), (None, 0))[1] < .95 * (end - start):
+                    break
+            else:
+                covered.add(slug)
+        return len(covered) / max(1, len(markets), expected or 0)
 
     def report(self, limits):
         report = dict(
@@ -451,13 +669,18 @@ class Study:
             reconciliation_scope="simulated ledger and public settlements",
         )
 
-        if self.engines["holdout", "ordinary", "baseline"].exit_followers:
+        if self.profile.name == "late-trend" and self.engines["holdout", "ordinary", "baseline"].exit_followers:
             report["exit_comparison"] = {scenario: self.exit_report(scenario) for scenario in SCENARIOS}
+        report["profile"] = asdict(self.profile)
+        report["holdout_end_exclusive"] = self.end_date.isoformat() if self.end_date else None
+        report["fees"] = "API taker fees with no rebates"
+        if self.profile.name == "schedule":
+            report["schedule_et"] = DAILY_SCHEDULE
         return report
 
     def exit_report(self, scenario):
         baseline = self.engines["holdout", scenario, "baseline"]
-        buys = [o for o in baseline.state("paper")["orders"].values()
+        buys = [o for o in baseline.report_rows()[0]
                 if o["action"] == "buy" and num(o["filled"])]
         entered = {o["slug"] for o in buys}
         paired = entered & self.payouts.keys()
@@ -465,7 +688,7 @@ class Study:
         arms = {}
         for engine in (baseline, *baseline.exit_followers):
             metrics = self.arm_report(engine, paired, days)
-            sells = [o for o in engine.state("paper")["orders"].values() if o["action"] == "sell"]
+            sells = [o for o in engine.report_rows()[0] if o["action"] == "sell"]
             filled = [o for o in sells if o["slug"] in paired and num(o["filled"])]
             advantage = D(0)
             for order in filled:
@@ -494,31 +717,40 @@ class Study:
             "minimum_dates": 30, "date_gate_passed": len(days) >= 30,
         }
 
-    def partition_report(self, partition):
-        markets = {slug for slug, market in self.markets.items() if self.partition(market) == partition}
-        engines = [e for e in self.engines.values() if e.partition == partition and e.arm in ARMS]
-        eligible = set.union(*(e.eligible for e in engines))
+    def partition_report(self, partition, asset=None):
+        markets = {slug for slug, market in self.markets.items()
+                   if self.partition(market) == partition and (asset is None or market["asset"] == asset)}
+        engines = [e for e in self.engines.values() if e.partition == partition and e.arm in self.arms]
+        eligible = set.union(*(e.eligible for e in engines)) & markets
         paired = eligible & self.payouts.keys()
+        expected = None
+        if partition == "holdout" and self.end_date is not None:
+            et = ZoneInfo("America/New_York")
+            start = datetime.combine(self.cutoff, time.min, et).timestamp()
+            end = datetime.combine(self.end_date, time.min, et).timestamp()
+            expected = int((end - start) / 900) * (1 if asset else len(self.spot))
+        window_coverage = self.window_coverage(markets, expected)
         days = sorted({et_date(self.markets[slug]["start"]).isoformat() for slug in paired})
         scenarios = {}
         for scenario in SCENARIOS:
-            arms = {arm: self.arm_report(self.engines[partition, scenario, arm], paired, days) for arm in ARMS}
+            arms = {arm: self.arm_report(self.engines[partition, scenario, arm], paired, days, markets)
+                    for arm in self.arms}
             arms["no_trade"] = dict(net=D(0), net_per_eligible_round=D(0) if paired else None,
                                     fees=D(0), max_realized_drawdown=D(0), worst_session=D(0) if days else None)
             comparisons = {}
-            for arm in ARMS[1:]:
+            for arm in self.arms[1:]:
                 pair = [self.engines[partition, scenario, k] for k in ("baseline", arm)]
                 missing = set.union(*(e.missing | {slug for slug, _, _ in e.probes} for e in pair))
-                pair_eligible = pair[0].eligible | pair[1].eligible
+                pair_eligible = (pair[0].eligible | pair[1].eligible) & markets
                 coverage = len(pair_eligible - missing) / len(pair_eligible) if pair_eligible else 0
                 spot_coverage = len(pair[0].spot_observed & pair[0].eligible) / max(1, len(pair[0].eligible))
                 comparisons[arm] = compare(arms["baseline"], arms[arm], coverage, len(days),
                                            bool(eligible) and eligible == paired,
-                                           len(markets & self.observed) / max(1, len(markets)),
+                                           window_coverage,
                                            spot_coverage if arm in {"spot", "combined"} else None)
             scenarios[scenario] = dict(arms=arms, comparisons=comparisons)
         status = {}
-        for arm in ARMS[1:]:
+        for arm in self.arms[1:]:
             gates = [s["comparisons"][arm]["gates"] for s in scenarios.values()]
             evidence = ("depth_coverage", "decision_windows_observed", "minimum_dates",
                         "settlement_coverage", "simulated_reconciliation", "spot_coverage")
@@ -528,14 +760,20 @@ class Study:
                 status[arm] = "qualified_for_review" if partition == "holdout" else "development_only"
             else:
                 status[arm] = "did_not_pass"
-        return dict(observed_rounds=len(markets), eligible_rounds=len(eligible), scored_rounds=len(paired),
+        result = dict(observed_rounds=len(markets), eligible_rounds=len(eligible), scored_rounds=len(paired),
                     missing_settlements=sorted(eligible - paired),
-                    missing_decision_window_depth=sorted(markets - self.observed),
+                    expected_rounds=expected, decision_window_coverage=window_coverage,
                     session_dates=days, scenarios=scenarios, status=status)
+        if self.profile.name == "late-trend":
+            result["missing_decision_window_depth"] = sorted(markets - self.observed)
+        elif asset is None:
+            result["by_asset"] = {name: self.partition_report(partition, name) for name in ("BTC", "ETH")}
+        return result
 
-    def arm_report(self, engine, paired, days):
+    def arm_report(self, engine, paired, days, markets=None):
         state = engine.state("paper")
-        closed = [row for row in state["blotter"] if row["slug"] in paired]
+        all_orders, all_exits = engine.report_rows()
+        closed = [row for row in all_exits if row["slug"] in paired]
         net_round = defaultdict(lambda: D(0))
         net_session = {day: D(0) for day in days}
         net_asset = {"BTC": D(0), "ETH": D(0)}
@@ -545,20 +783,56 @@ class Study:
             net_round[row["slug"]] += pnl
             net_session[et_date(market["start"]).isoformat()] += pnl
             net_asset[market["asset"]] += pnl
-        orders = [o for o in state["orders"].values() if o["slug"] in paired and o["action"] == "buy"]
+        orders = [o for o in all_orders if o["slug"] in paired and o["action"] == "buy"]
         fills = sum(num(o["filled"]) > 0 for o in orders)
+        deployed = sum((num(o["gross"]) + num(o["fees"]) for o in orders), D(0))
         net = sum(net_round.values(), D(0))
-        all_net = sum((num(row["pnl"]) for row in state["blotter"]), D(0))
+        all_net = sum((num(row["pnl"]) for row in all_exits), D(0))
         cash_difference = num(state["cash"]) - START_CASH - all_net
         reconciled = not state["positions"] and not engine.active_orders("paper") and abs(cash_difference) <= D(".01")
-        return dict(net=net, net_per_eligible_round=net / len(paired) if paired else None,
+        positions = [p for slug, p in state["positions"].items() if markets is None or slug in markets]
+        arm = dict(net=net, net_per_eligible_round=net / len(paired) if paired else None,
+                    deployed_usd=deployed, net_per_dollar_deployed=net / deployed if deployed else None,
                     fees=sum((num(row["fees"]) for row in closed), D(0)), entry_orders=len(orders),
                     filled_entries=fills, fill_rate=fills / len(orders) if orders else None,
                     max_realized_drawdown=drawdown([(r["slug"], num(r["pnl"])) for r in closed]),
                     worst_session=min(net_session.values(), default=None), net_by_market=dict(net_round),
                     net_by_asset=net_asset, net_by_session=net_session,
-                    open_positions=len(state["positions"]), working_orders=len(engine.active_orders("paper")),
+                    open_positions=len(positions), unresolved_basis_usd=sum((num(p["basis"]) for p in positions), D(0)),
+                    working_orders=len(engine.active_orders("paper")),
                     cash_difference=cash_difference, reconciled=reconciled)
+        if markets is not None:
+            skips = Counter()
+            for (slug, reason), count in engine.skip_counts.items():
+                if slug in markets:
+                    skips[reason] += count
+            arm["entry_skip_events"] = dict(skips)
+        if self.profile.name.startswith("snipe"):
+            arm["round_floor_crossings_without_bid"] = dict(Counter(
+                str(floor) for slug, floor in engine.floor_crossings if markets is None or slug in markets))
+            filled_by_exit = Counter()
+            short_by_exit = Counter()
+            advantage = D(0)
+            for order in all_orders:
+                if order["slug"] not in paired or order["action"] != "sell":
+                    continue
+                filled = num(order["filled"])
+                if filled < num(order["qty"]):
+                    short_by_exit[order["source"]] += 1
+                if filled:
+                    filled_by_exit[order["source"]] += 1
+                    payout = self.payouts[order["slug"]]
+                    held = payout if order["side"] == "UP" else 1 - payout
+                    advantage += num(order["gross"]) - num(order["fees"]) - held * filled
+            arm.update(filled_sell_orders_by_exit=dict(filled_by_exit), short_sell_orders_by_exit=dict(short_by_exit),
+                       early_sale_minus_settlement_usd=advantage)
+        if markets is not None and self.profile.name == "late-trend-edge":
+            samples = [(win, mid, self.payouts[slug]) for slug, (win, mid) in engine.forecasts.items()
+                       if slug in markets and self.payouts.get(slug) in (0, 1)]
+            arm["calibration"] = dict(samples=len(samples),
+                                      forecast_brier=sum((p - y)**2 for p, _, y in samples) / len(samples) if samples else None,
+                                      midpoint_brier=sum((p - y)**2 for _, p, y in samples) / len(samples) if samples else None)
+        return arm
 
 
 def compare(base, candidate, coverage, dates, settled, windows_observed, spot_coverage):
@@ -575,17 +849,18 @@ def compare(base, candidate, coverage, dates, settled, windows_observed, spot_co
                            spot_coverage=spot_coverage is None or spot_coverage >= .95,
                            decision_windows_observed=windows_observed >= .95, settlement_coverage=settled,
                            simulated_reconciliation=base["reconciled"] and candidate["reconciled"],
+                           positive_net=candidate["net"] > 0,
                            positive_lower_bound=bound is not None and bound > 0, concentration=trimmed > 0,
                            drawdown=candidate["max_realized_drawdown"] <= base["max_realized_drawdown"],
                            worst_session=bool(dates) and candidate["worst_session"] >= base["worst_session"]))
 
 
-async def replay(paths, cutoff, limits, output, run_id, compare_exits=False):
+async def replay(paths, cutoff, limits, output, run_id, compare_exits=False, profile=Profile(), end_date=None):
     paths = sorted({path.resolve() for path in paths})
     with ExitStack() as stack:
         inputs = [stack.enter_context(closing(frames(path))) for path in paths]
         events = Events(output, run_id)
-        study = Study(cutoff, limits, events, stack, compare_exits)
+        study = Study(cutoff, limits, events, stack, compare_exits, profile, end_date)
         for receipt, group in groupby(heapq.merge(*inputs, key=lambda row: row[0]), key=lambda row: row[0]):
             study.now = receipt
             changed = False

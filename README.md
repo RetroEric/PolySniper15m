@@ -415,6 +415,26 @@ Ollama is optional. The default local model is `qwen3.5:4b`, with another instal
 
 Add `--compare-exits` to the edge-study replay command to compare default exits, unconditional qualifying 99¢ cash-out, and a $0.01 KNN take-profit. Each execution scenario mirrors baseline paper entry fills. The holdout exit_comparison reports net P&L differences, realized drawdown, filled exits, early-sale proceeds less settlement value, unmatched sells, and capture coverage. Training uses labels received before midnight New York time on the cutoff date. The 30-date gate measures coverage only.
 
+### Profitability studies
+
+```sh
+.venv/bin/python -m research.edge_study capture --output ./captures/profitability \
+  --seconds 86400 --gzip --no-spot --min-free-gib 5
+
+.venv/bin/python -m research.edge_study replay ./captures/profitability/*.jsonl.gz \
+  --study snipe --output ./reports/snipe-01 --holdout-start YYYY-MM-DD \
+  --holdout-end YYYY-MM-DD --fixed-budget 3 --market-limit 3 --combined-limit 6 --session-limit 10
+```
+
+- `snipe` mirrors baseline fills into two exit variants. The first removes the 85¢ target and keeps the other exits, including 99¢ cash-out. The second holds every position to official settlement. The audit counts rounds where the held bid crossed below each reversal floor and displayed size at that floor disappeared.
+- `snipe-hypervisor` adds the Paper Hypervisor stop while mirroring the same entries. The study keeps sizing, reinvestment, and re-entry outside this stop comparison.
+- `late-trend-edge` compares the existing 1¢ fee-adjusted edge and full displayed size check with baseline entries at the same fixed budget. The research implementation runs separately on BTC and ETH and reports Brier scores for both the forecast and decision-time midpoint on a common pool of paired observations.
+- `schedule` compares the default Eastern-time Late Trend and Snipe schedule with each strategy independently and with no trade. Run this study after evaluating the individual strategies.
+
+Record the budget, spread, Late Trend start, exit toggles and session pause before examining the holdout. Replay uses Paper execution rules and one- or three-second simulated latency. Use `--holdout-end` as the exclusive New York date and continue capture afterward until all evaluated rounds have published payouts. Gzip files are published on UTC date rollover or graceful stop. Each report fingerprints its source, settings and input files. Use fresh output directories and keep raw captures and reports outside version control.
+
+The new comparisons require at least 30 scored date buckets and 95% window and aligned-depth coverage. They require complete settlement and simulated reconciliation, positive net before rebates, a positive lower 95% bound on paired daily improvement, improvement after dropping the two strongest rounds, and no deterioration in drawdown or worst day in either execution scenario. A passing holdout still requires a forward Paper or shadow run and operator review before any funded trial.
+
 ## Daily strategy schedule
 
 In Paper, open **Daily schedule**, check **Daily entry schedule (ET)** and save. Then enable the individual bots. In Funded, open **Funded schedule** beside the entry controls. Enable the schedule and choose **Save for funded setup**. The saved times and matching strategies appear in the next automation setup for review. Changes inside setup apply only to that session. The default times give Late Trend the 8:15 AM to 4:30 PM window and Snipe the 4:30 PM to 8:15 AM window, in New York local time.

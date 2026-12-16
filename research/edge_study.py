@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import subprocess
 import sys
 from collections import deque
 from datetime import date
@@ -107,15 +108,39 @@ def positive(text):
     raise argparse.ArgumentTypeError("Expected a finite positive number")
 
 
-def input_identity(paths, cutoff, limits, compare_exits=False):
+def source_identity():
+    root = Path(__file__).resolve().parent.parent
+    digest = hashlib.sha256()
+    for path in sorted([*(root / "terminal").glob("*.py"), *(root / "research").glob("*.py")]):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    try:
+        result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True,
+                                timeout=2, check=True)
+        revision = result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        revision = None
+    return dict(checkout_revision=revision, source_sha256=digest.hexdigest())
+
+
+def input_identity(paths, cutoff, limits, compare_exits=False, profile=Profile(), end_date=None, source=None):
     digests = []
     for path in sorted({p.resolve() for p in paths}):
         with path.open("rb") as stream:
             digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
-    identity = [1, sorted(digests), cutoff.isoformat(), vars(limits)]
-    if compare_exits:
-        identity.append("compare_exits")
-    return hashlib.sha256(jsonify(identity).encode()).hexdigest()[:20]
+    identity = dict(version=2, inputs_sha256=sorted(digests), holdout_start=cutoff.isoformat(),
+                    holdout_end_exclusive=end_date.isoformat() if end_date else None, limits=vars(limits),
+                    compare_exits=compare_exits, profile=vars(profile), source=source or source_identity())
+    run_id = hashlib.sha256(jsonify(identity).encode()).hexdigest()[:20]
+    return run_id, identity
+
+
+def input_stamps(paths):
+    stamps = {}
+    for path in paths:
+        info = path.stat()
+        stamps[path] = info.st_ino, info.st_size, info.st_mtime_ns
+    return stamps
 
 
 def main():
@@ -131,7 +156,15 @@ def main():
     replay_parser.add_argument("captures", type=Path, nargs="+")
     replay_parser.add_argument("--output", type=Path, required=True, help="New run directory")
     replay_parser.add_argument("--holdout-start", type=date.fromisoformat, required=True, help="NY date, YYYY-MM-DD")
+    replay_parser.add_argument("--holdout-end", type=date.fromisoformat, help="Exclusive NY date, YYYY-MM-DD")
     replay_parser.add_argument("--compare-exits", action="store_true")
+    replay_parser.add_argument("--study", choices=PROFILES, default="late-trend")
+    replay_parser.add_argument("--fixed-budget", type=positive, default=Profile.budget)
+    replay_parser.add_argument("--spread", type=positive, default=Profile.spread)
+    replay_parser.add_argument("--late-start", type=int, default=Profile.late_start, help="Seconds elapsed")
+    replay_parser.add_argument("--rug-exit", action="store_true")
+    replay_parser.add_argument("--slow-exit", action="store_true")
+    replay_parser.add_argument("--session-pause", action=argparse.BooleanOptionalAction, default=True)
     for name in ("market", "combined", "session"):
         replay_parser.add_argument(f"--{name}-limit", type=positive, required=True, help="Dollar limit")
     report_parser = commands.add_parser("summarize", help="Read the deterministic report with optional local notes")
@@ -143,12 +176,32 @@ def main():
             result = asyncio.run(capture_public(args.output, float(args.seconds), compress=args.gzip,
                                                 min_free_bytes=int((args.min_free_gib or 0) * 2**30), spot=args.spot))
         elif args.command == "replay":
+            if args.holdout_end and args.holdout_end <= args.holdout_start:
+                raise ValueError("Holdout end must be after the start")
+            if args.compare_exits and args.study != "late-trend":
+                raise ValueError("--compare-exits is for the original late-trend study")
+            if not (Decimal(".01") <= args.fixed_budget <= 50 and args.fixed_budget % Decimal(".01") == 0
+                    and Decimal(".01") <= args.spread <= MAX_STRATEGY_SPREAD and args.spread % Decimal(".01") == 0
+                    and 0 <= args.late_start <= MAX_LATE_TREND_START):
+                raise ValueError("Budget, spread, or Late Trend start is outside supported bounds")
+            profile = Profile(args.study, args.fixed_budget, args.spread, args.late_start,
+                              args.rug_exit, args.slow_exit, args.session_pause)
+            if args.study == "late-trend" and profile != Profile():
+                raise ValueError("Use the fixed-budget settings with a new study profile")
             limits = Limits(args.market_limit, args.combined_limit, args.session_limit)
-            paths = args.captures
-            run_id = input_identity(paths, args.holdout_start, limits, args.compare_exits)
+            paths = sorted({p.resolve() for p in args.captures})
+            if any(p.suffix == ".partial" for p in paths):
+                raise ValueError("Use finalized captures")
+            stamps = input_stamps(paths)
+            run_id, manifest = input_identity(paths, args.holdout_start, limits, args.compare_exits,
+                                              profile, args.holdout_end)
             args.output.mkdir(parents=True)
             with (args.output / "events.jsonl").open("x", encoding="utf-8") as output:
-                report = asyncio.run(replay(paths, args.holdout_start, limits, output, run_id, args.compare_exits))
+                report = asyncio.run(replay(paths, args.holdout_start, limits, output, run_id,
+                                            args.compare_exits, profile, args.holdout_end))
+            if input_stamps(paths) != stamps:
+                raise ValueError("An input capture changed during replay. Use a frozen copy")
+            report["manifest"] = manifest
             (args.output / "report.json").write_text(json.dumps(report, default=str, indent=2) + "\n", encoding="utf-8")
             result = summary(args.output)
         else:
