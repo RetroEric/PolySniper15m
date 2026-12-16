@@ -31,7 +31,8 @@ def local(timestamp):
 
 
 def diagnostic(sample):
-    result = select(sample, "time version demo worker_age_seconds private_stream_online funded_armed")
+    result = select(sample, "time version demo worker_age_seconds private_stream_online funded_armed "
+                            "installed_revision reference_age_seconds ledger_save_ms")
     result["markets"] = {key: select(market, "slug book_age_seconds book_usable")
                          for key, market in sample["markets"].items()}
     result["modes"] = {}

@@ -538,7 +538,7 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             engine = supplied_engine or Engine(Ledger(db), venue, demo=demo, recording=recording, knn_margin=knn_margin)
             app.state.engine = engine
             app.state.status_history = status.StatusHistory(engine.ledger.conn)
-            app.state.stats_log = stats_log.StatsLog(engine.ledger.conn)
+            app.state.stats_log = stats_log.StatsLog(engine.ledger.conn, getattr(update_service, "installed", None))
             app.state.status_context = StatusContext(engine.ledger.conn, engine.clock, demo=engine.demo)
             engine.sentiment_feed = lambda: app.state.status_context.cached("sentiment", SENTIMENT_MAX_AGE)
             if not demo and (credentials is not None or not login_required):

@@ -271,6 +271,7 @@ class Ledger:
 
     def __init__(self, path):
         self.conn = sqlite3.connect(path)
+        self.save_ms = deque(maxlen=2048)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.execute("CREATE TABLE IF NOT EXISTS ledger (mode TEXT PRIMARY KEY, journal TEXT NOT NULL)")
@@ -299,8 +300,10 @@ class Ledger:
             self.save(mode)
 
     def save(self, mode):
+        started = time.perf_counter()
         with self.conn:
             self.conn.execute("INSERT OR REPLACE INTO ledger VALUES (?, ?)", (mode, jsonify(self.data[mode])))
+        self.save_ms.append((time.perf_counter() - started) * 1000)
 
     def alerts(self):
         return [json.loads(row[0]) for row in self.conn.execute("SELECT payload FROM alerts ORDER BY ts DESC LIMIT 100")]

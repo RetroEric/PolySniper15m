@@ -12,6 +12,15 @@ RETENTION = 7 * 24 * 3600
 log = logging.getLogger("roundline")
 
 
+def timing_summary(milliseconds):
+    values = sorted(v for v in milliseconds if v is not None and v >= 0)
+    if not values:
+        return {"samples": 0, "p50": None, "p95": None, "p99": None}
+    return {"samples": len(values), **{
+        f"p{p}": round(values[(len(values) * p + 99) // 100 - 1], 3) for p in (50, 95, 99)
+    }}
+
+
 def snapshot(engine):
     now = engine.clock()
     markets = {}
@@ -35,10 +44,19 @@ def snapshot(engine):
                         "schedule": schedule, "scheduled": scheduled_strategy(schedule, now),
                         "max_spread": engine.spread, "late_trend_percent": engine.paper_late_trend_percent(),
                         "late_trend_start_auto": engine.late_trend_start_auto(mode),
-                        "late_trend_start_after": engine.late_trend_start_after(mode)}
+                        "late_trend_start_after": engine.late_trend_start_after(mode),
+                        "late_trend_edge_filter": engine.paper_late_trend_filter(),
+                        "late_trend_dynamic_sizing": state.get("late_trend_dynamic_sizing", False),
+                        "late_trend_rug_test": engine.late_trend_rug_test(mode),
+                        "late_trend_slow_reversal": state.get("late_trend_slow_reversal", False),
+                        "late_trend_momentum": engine.paper_late_trend_momentum(),
+                        "late_trend_hedge": state.get("late_trend_hedge", False),
+                        "hypervisor_enabled": state.get("hypervisor_enabled", False),
+                        "hypervisor_reference_balance": engine.paper_hypervisor_reference_balance()}
         else:
             settings = engine.funded_automation_status()
             settings.pop("reason", None)
+        settings["pause_during_market_chaos"] = engine.market_chaos_enabled(mode)
         modes[mode] = {
             "settings": settings, "per_buy_limit": engine.per_buy_limit(mode),
             "exposure_limit": engine.exposure_limit(mode),
@@ -65,13 +83,16 @@ def snapshot(engine):
 
 
 class StatsLog:
-    def __init__(self, conn):
+    def __init__(self, conn, revision=None):
         self.conn = conn
+        self.revision = revision
         with conn:
             conn.execute("CREATE TABLE IF NOT EXISTS diagnostic_stats (bucket INTEGER PRIMARY KEY, time REAL NOT NULL, payload TEXT NOT NULL)")
 
     def sample(self, engine):
         data = snapshot(engine)
+        data["installed_revision"] = self.revision
+        data["ledger_save_ms"] = timing_summary(engine.ledger.save_ms)
         now = data["time"]
         with self.conn:
             self.conn.execute("INSERT OR REPLACE INTO diagnostic_stats VALUES (?, ?, ?)",
