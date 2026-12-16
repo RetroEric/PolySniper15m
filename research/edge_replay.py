@@ -19,6 +19,7 @@ from terminal.engine import (
     DEFAULT_STRATEGY_SPREAD,
     LATE_TREND,
     LATE_TREND_CLOSE_BUFFER,
+    RANGE_LOOKBACK,
     SNIPE,
     SNIPE_CLOSE_BUFFER,
     SNIPE_ENTRY_DELAY,
@@ -28,6 +29,7 @@ from terminal.engine import (
     Engine,
     Ledger,
     TradeError,
+    aligned_late_trend,
     ceil_step,
     et_date,
     fee_total,
@@ -36,6 +38,7 @@ from terminal.engine import (
     late_trend_window_open,
     paper_liquidity_key,
     quote_age,
+    reference_window,
     reserve,
     usable_book,
 )
@@ -46,6 +49,7 @@ PROFILES = {
     "late-trend": ARMS,
     "late-trend-edge": ("baseline", "fee_edge"),
     "snipe": ("baseline", "no_target", "settlement_only"),
+    "snipe-chop": ("baseline", "trend_filter"),
     "snipe-hypervisor": ("baseline", "hypervisor_stop"),
     "schedule": ("baseline", LATE_TREND, SNIPE),
 }
@@ -263,6 +267,16 @@ class StudyEngine(Engine):
         if self.profile.name != "late-trend" and name == SNIPE:
             budget = self.profile.budget
         return super().draft_strategy_entry(mode, slug, name, side, budget, price, exits, risk_plan=risk_plan)
+
+    def snipe_quote(self, market, book, side, spread):
+        quote = super().snipe_quote(market, book, side, spread)
+        if self.arm == "trend_filter":
+            now = self.clock()
+            history = self.reference[market["asset"]]
+            latest = max(history, default=0)
+            if not 0 <= now - latest <= 5 or aligned_late_trend(market, history, latest) != side:
+                raise TradeError("Snipe needs a fresh 30-second in-round index trend aligned with the quote")
+        return quote
 
     def primary_exit(self, mode, position, market, book, bid, now, cash_out, rug_test):
         if position["source"] == SNIPE:
@@ -629,7 +643,11 @@ class Study:
                     if not depth_ready(engine.books.get(slug), self.now) or not history:
                         continue
                     second = int(self.now)
-                    if second - max(history) > 2:
+                    latest = max(history)
+                    if second - latest > 2:
+                        continue
+                    if (self.profile.name == "snipe-chop" and second >= market["start"] + RANGE_LOOKBACK
+                            and (latest - RANGE_LOOKBACK < market["start"] or not reference_window(history, latest))):
                         continue
                     for strategy in self.profile.strategies:
                         start, end = self.profile.window(strategy)

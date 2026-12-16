@@ -128,6 +128,54 @@ def test_snipe_exit_study_mirrors_entry_and_holds_past_the_target(tmp_path):
     assert not any(row.get("arm") == "settlement_only" and row.get("action") == "sell" for row in rows)
 
 
+def test_snipe_chop_study_only_enters_on_fresh_aligned_index_trends(tmp_path):
+    start = 1797350400
+    path = tmp_path / "snipe-chop.jsonl"
+    index_paths = {
+        "up": lambda sec: 100 + sec / 10,
+        "down": lambda sec: 100 - sec / 10,
+        "range": lambda sec: 100 + (-1) ** sec,
+        "opposes_quote": lambda sec: 100 - sec / 10,
+        "losing_side": lambda sec: 90 + sec / 10,
+        "gap": lambda sec: 100 + sec / 10,
+        "stale": lambda sec: 100 + sec / 10,
+    }
+    with path.open("w") as stream:
+        def write(t, kind, data):
+            stream.write(json.dumps(dict(received=t, kind=kind, data=data)) + "\n")
+
+        for slug, close_at in index_paths.items():
+            market = dict(slug=slug, asset="BTC", minutes=15, start=start, end=start + 900,
+                          tick=".01", step=".01", minimum="1", target="100")
+            write(start, "market", market)
+            bid, ask = (".34", ".35") if slug == "down" else (".65", ".66")
+            for elapsed in range(46):
+                t = start + elapsed
+                if not (slug == "gap" and elapsed == 20 or slug == "stale" and elapsed > 30):
+                    write(t, "reference", dict(asset="BTC", time=t, close=close_at(elapsed)))
+                if elapsed >= (38 if slug == "stale" else 20):
+                    write(t, "book", dict(slug=slug, time=t, observed=t, open=True, source="REST",
+                                          bid=[[bid, "50"]], ask=[[ask, "50"]]))
+            write(start + 900, "settlement", dict(slug=slug, payout="1" if slug == "up" else "0"))
+            start += 900
+
+    output = io.StringIO()
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(20)), output, "test",
+                                profile=Profile("snipe-chop", session_pause=False)))
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    holdout = result["partitions"]["holdout"]
+    assert holdout["status"]["trend_filter"] == "insufficient_evidence"
+    for scenario, report in holdout["scenarios"].items():
+        arms = report["arms"]
+        assert arms["baseline"]["filled_entries"] == len(index_paths)
+        assert arms["trend_filter"]["filled_entries"] == 2
+        assert set(arms["trend_filter"]["net_by_market"]) == {"up", "down"}
+        assert arms["baseline"]["reconciled"] and arms["trend_filter"]["reconciled"]
+        filtered = [r for r in rows if r.get("scenario") == scenario and r.get("arm") == "trend_filter"
+                    and r["kind"] == "submitted" and r["action"] == "buy"]
+        assert {(r["side"], int(r["time"]) % 900) for r in filtered} == {("UP", 30), ("DOWN", 30)}
+
+
 def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):
     start = 1797350400
     market = dict(slug="eth-round", asset="ETH", minutes=15, start=start, end=start + 900,

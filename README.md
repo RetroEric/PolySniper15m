@@ -428,6 +428,7 @@ Add `--compare-exits` to the edge-study replay command to compare default exits,
 ```
 
 - `snipe` mirrors baseline fills into two exit variants. The first removes the 85¢ target and keeps the other exits, including 99¢ cash-out. The second holds every position to official settlement. The audit counts rounds where the held bid crossed below each reversal floor and displayed size at that floor disappeared.
+- `snipe-chop` compares baseline entry with the same entry gated by a 30-second index trend. The filter needs every one-second close in the current round, the latest close no more than five seconds old, a directional efficiency ratio of at least 0.55, and the latest index on the chosen side of the price to beat. Both arms use the same sizing, risk limits, and exits.
 - `snipe-hypervisor` adds the Paper Hypervisor stop while mirroring the same entries. The study keeps sizing, reinvestment, and re-entry outside this stop comparison.
 - `late-trend-edge` compares the existing 1¢ fee-adjusted edge and full displayed size check with baseline entries at the same fixed budget. The research implementation runs separately on BTC and ETH and reports Brier scores for both the forecast and decision-time midpoint on a common pool of paired observations.
 - `schedule` compares the default Eastern-time Late Trend and Snipe schedule with each strategy independently and with no trade. Run this study after evaluating the individual strategies.
