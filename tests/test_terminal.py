@@ -1317,6 +1317,306 @@ def snipe_book(engine, side="UP", *, bid=".64", ask=".66", **kwargs):
     return book(engine, bid=bid, ask=ask, **kwargs)
 
 
+def test_snipe_budget_reserves_open_basis_and_remaining_orders_across_resets(rig, tmp_path):
+    engine, sdk, now = rig
+    live = engine.state("live")
+    engine.set_daily_loss_limit("live", D(20))
+    live["blotter"] = [{"time": now[0] - 5, "pnl": "12"}, {"time": now[0] - 2, "pnl": "-7"}]
+    live["positions"]["expired"] = dict(slug="expired", end=now[0] - 1, basis="2.25", hidden_pending=True)
+    live["orders"]["buy"] = dict(slug="other", action="buy", qty="5", filled="2", limit=".66",
+                                  state="partial", lookup_missing=True)
+    engine.reset_funded_daily_pnl()
+    expected = D(20) - 7 - D("2.25") - reserve(D(3), D(".66"))
+    assert engine.metrics("live")["day"] == 0
+    assert engine.metrics("live")["snipe_risk_remaining"] == expected
+    assert engine.metrics("paper")["snipe_risk_remaining"] == 10
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.metrics("live")["snipe_risk_remaining"] == expected
+        now[0] += 86400
+        assert restored.metrics("live")["snipe_risk_remaining"] == expected + 7
+        assert not restored.live_armed and restored.automation is None
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_paper_snipe_sizes_second_market_from_shared_downside_and_leaves_exits_open(rig):
+    engine, _, now = rig
+    state = engine.state("paper")
+    engine.set_daily_loss_limit("paper", D(5))
+    engine.set_paper_strategy("snipe", True)
+    btc, eth = "btc-15-test", "eth-15-test"
+    engine.markets[eth] = {**engine.markets[btc], "asset": "ETH", "slug": eth}
+    engine.active["ETH-15"] = eth
+
+    async def workflow():
+        snipe_book(engine, slug=btc)
+        await engine.evaluate(btc)
+        first_cost = D(state["positions"][btc]["basis"])
+        # Even an unrealized gain must not fund the second entry.
+        now[0] += 1
+        snipe_book(engine, slug=btc, bid=".81", ask=".82")
+        snipe_book(engine, slug=eth)
+        await engine.evaluate(eth)
+        first, second = state["orders"].values()
+        assert D(first["snipe_budget"]) == 3
+        assert D(second["snipe_budget"]) == (5 - first_cost).quantize(D(".01"), rounding="ROUND_DOWN")
+        assert D(second["qty"]) < D(first["qty"])
+        assert first_cost + reserve(D(second["qty"]), D(second["limit"])) <= 5
+        assert D("4.90") < engine.metrics("paper")["exposure"] <= 5
+        engine.set_daily_loss_limit("paper", D(1))
+        assert engine.metrics("paper")["snipe_risk_remaining"] == 0
+        snipe_book(engine, slug=btc, bid=".85", ask=".86")
+        await engine.maintain()
+        assert btc not in state["positions"] and eth in state["positions"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("remaining", ["0.00", "0.60"])
+def test_snipe_depleted_budget_skips_dust_orders(rig, remaining):
+    engine, _, now = rig
+    state = engine.state("paper")
+    state["blotter"] = [{"time": now[0], "pnl": "15"}, {"time": now[0], "pnl": str(D(remaining) - 10)}]
+    engine.set_paper_strategy("snipe", True)
+    snipe_book(engine)
+    asyncio.run(engine.maintain())
+    assert not state["orders"] and not engine.metrics("paper")["daily_loss_reached"]
+    assert "full contract" in engine.signals["BTC-15", "snipe"]["status"]
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_funded_snipe_rechecks_daily_drawdown_after_preview(rig, change):
+    engine, sdk, now = rig
+    live = engine.state("live")
+    live["blotter"] = [{"time": now[0] - 3, "pnl": "12"}, {"time": now[0] - 2, "pnl": "-8.75"}]
+
+    async def preview(order, *, manual):
+        assert not manual
+        sdk.previews.append(order["id"])
+        assert D(order["decision"]["budget"]) == D("1.25")
+        assert reserve(D(order["qty"]), D(order["limit"])) <= D("1.25")
+        if change:
+            live["blotter"].append({"time": now[0], "pnl": "-0.50"})
+        return D(".02")
+
+    async def workflow():
+        sdk.preview = preview
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"snipe"})
+        snipe_book(engine)
+        await engine.maintain()
+        assert len(sdk.previews) == 1
+        if change:
+            assert not live["orders"] and not sdk.sent
+            assert "risk budget" in engine.funded_signals["BTC-15", "snipe"]["status"]
+        else:
+            assert len(sdk.sent) == 1
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("case", ["aligned", "opposed", "missing", "thin", "custom", "small", "partial"])
+def test_paper_snipe_runner_requires_alignment_and_actual_cost_recovery(rig, side, case, monkeypatch):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state["snipe_runner"] = True
+    slug = "btc-15-test"
+    engine.set_paper_strategy("snipe", True)
+
+    async def workflow():
+        snipe_book(engine, side)
+        await engine.maintain()
+        entry = next(iter(state["orders"].values()))
+        position = state["positions"][slug]
+        cost = D(position["basis"])
+        assert position["snipe_runner"] and 4 < cost <= 5
+        state["snipe_runner"] = False  # Existing positions retain their entry setting.
+        if case == "custom":
+            position["snipe_custom_exits"] = True
+        if case == "small":
+            engine.markets[slug]["minimum"] = "2"
+        now[0] += 10
+        if case != "missing":
+            direction = 1 if side == "UP" else -1
+            move = -5 if case == "opposed" else 5
+            engine.reference["BTC"] = {now[0] - 11: {"close": 60000 + 10 * direction},
+                                       now[0] - 1: {"close": 60000 + (10 + move) * direction}}
+        snipe_book(engine, side, bid=".85", ask=".87", size="1" if case == "thin" else "20")
+        if case == "partial":
+            match = engine.paper_match
+
+            def reduced_depth(order, *, immediate_only=False):
+                snipe_book(engine, side, bid=".85", ask=".87", size="1")
+                match(order, immediate_only=immediate_only)
+
+            monkeypatch.setattr(engine, "paper_match", reduced_depth)
+        await engine.maintain()
+        _, sale = state["orders"].values()
+        assert D(entry["exits"]["take"]) == D(".85")
+        if case in {"aligned", "partial"}:
+            assert sale["source"] == "Snipe cost recovery"
+            assert 0 < D(sale["qty"]) < D(entry["filled"])
+            assert "snipe_runner" not in position
+            if case == "partial":
+                assert D(sale["filled"]) == 1 and D(position["exits"]["take"]) == D(".85")
+                monkeypatch.setattr(engine, "paper_match", match)
+            else:
+                assert D(sale["gross"]) - D(sale["fees"]) >= cost
+                assert D(state["cash"]) >= 100 and D(position["exits"]["take"]) == D(".99")
+        else:
+            assert sale["source"] == "Snipe take profit" and D(sale["qty"]) == D(entry["filled"])
+        now[0] += 6
+        snipe_book(engine, side, bid=".87", ask=".88")
+        await engine.maintain()
+        if case == "aligned":
+            assert slug in state["positions"] and len(state["orders"]) == 2
+            now[0] += 6
+            snipe_book(engine, side, bid=".99", ask=".999")
+            await engine.maintain()
+            assert state["blotter"][-1]["reason"] == "99¢ cash-out"
+        assert not state["positions"] and not sdk.sent
+        assert sum(D(row["qty"]) for row in state["blotter"]) == D(entry["filled"])
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("test,other", [("runner", "scale"), ("scale", "runner")])
+def test_snipe_tests_are_exclusive_opt_ins_and_persist_only_in_paper(rig, tmp_path, test, other):
+    engine, sdk, now = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+    path = f"/api/paper-snipe-{test}"
+    setting = f"snipe_{test}"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            assert (await client.get("/api/state")).json()[f"paper_{setting}"] is False
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            assert (await client.post(path, json={"enabled": True})).status_code == 403
+            assert (await client.post(path, headers=headers, json={"enabled": True, "mode": "live"})).status_code == 422
+            assert (await client.post(path, headers=headers, json={"enabled": True})).status_code == 200
+            assert (await client.get("/api/state")).json()[f"paper_{setting}"] is True
+            assert (await client.post(f"/api/paper-snipe-{other}", headers=headers,
+                                      json={"enabled": True})).status_code == 409
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.state("paper")[setting] and setting not in restored.state("live")
+        assert not any(restored.running.values()) and not restored.live_armed and not sdk.sent
+    finally:
+        restored.ledger.conn.close()
+
+
+def aligned_snipe_book(engine, now, side="UP", *, bid=".64", ask=".66", size="20", weak=False):
+    direction = 1 if side == "UP" else -1
+    snipe_book(engine, side, bid=".60", ask=".62", stamp=now[0] - 10)
+    engine.reference["BTC"] = {now[0] - 11: {"close": 60000 + 20 * direction},
+                               now[0] - 1: {"close": 60000 + (21 if weak else 40) * direction}}
+    snipe_book(engine, side, bid=bid, ask=ask, size=size)
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("case", ["full", "partial", "missed_add", "retry", "smaller_limit"])
+def test_paper_snipe_allows_only_one_add_to_a_winner_then_closes_both(rig, monkeypatch, side, case):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state.update(snipe_scale=True, daily_loss_limit="60", per_buy_limit="2" if case == "smaller_limit" else "10")
+    engine.running["snipe"] = True
+    slug = "btc-15-test"
+    match = engine.paper_match
+
+    def expire_once(order, *, immediate_only=False):
+        if immediate_only and ((case == "retry" and len(state["orders"]) == 1)
+                               or (case == "missed_add" and order.get("snipe_stage") == "scale")):
+            order["state"] = "expired"
+            return
+        match(order, immediate_only=immediate_only)
+
+    monkeypatch.setattr(engine, "paper_match", expire_once)
+
+    async def workflow():
+        assert engine.metrics("paper")["snipe_risk_remaining"] == 20
+        now[0] += 10
+        aligned_snipe_book(engine, now, side, size="3" if case == "partial" else "20")
+        await engine.maintain()
+        if case == "retry":
+            assert not state["positions"]
+            now[0] += 1
+            aligned_snipe_book(engine, now, side)
+            await engine.maintain()
+        first = list(state["orders"].values())[-1]
+        position = state["positions"][slug]
+        cost = D(position["basis"])
+        assert first["snipe_stage"] == "entry"
+        assert D(first["snipe_budget"]) == (2 if case == "smaller_limit" else 5)
+        assert D(position["exits"]["take"]) == D(".85") and "snipe_runner" not in position
+        now[0] += 15
+        aligned_snipe_book(engine, now, side, bid=".72", ask=".73")
+        await engine.maintain()
+        add = list(state["orders"].values())[-1]
+        assert add["snipe_stage"] == "scale" and add["side"] == side
+        assert reserve(D(add["qty"]), D(add["limit"])) <= D(add["snipe_budget"]) <= cost / 2
+        assert (D(add["filled"]) == 0) == (case == "missed_add")
+        assert D(position["basis"]) <= min(D("7.50"), cost * D("1.5"))
+        for bid, ask in [(".75", ".76"), (".85", ".86"), (".72", ".73")]:
+            now[0] += 60
+            aligned_snipe_book(engine, now, side, bid=bid, ask=ask)
+            await engine.maintain()
+        buys = [o for o in state["orders"].values() if o["action"] == "buy"]
+        assert len(buys) == 2 + (case == "retry")
+        assert not state["positions"] and not sdk.sent
+        [sale] = state["blotter"]
+        assert sale["reason"] == "Snipe take profit"
+        assert D(sale["qty"]) == D(first["filled"]) + D(add["filled"])
+        assert D(state["cash"]) == D(100) + D(sale["pnl"])
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("case", ["early", "weak", "opposite", "thin", "fees", "trim", "wide", "near_close",
+                                   "stale", "custom", "disabled", "loss", "busy"])
+def test_paper_snipe_rejects_unsafe_or_ineligible_adds(rig, case):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state["snipe_scale"] = True
+    engine.running["snipe"] = True
+    engine.spread = D(".05")
+    slug = "btc-15-test"
+
+    async def workflow():
+        now[0] += 10
+        aligned_snipe_book(engine, now)
+        await engine.evaluate(slug)
+        [first] = state["orders"].values()
+        now[0] += 14 if case == "early" else 20
+        if case == "near_close":
+            now[0] = START + 870
+        if case == "trim":
+            state["blotter"].append(dict(slug=slug, time=now[0], pnl="0"))
+        if case == "custom":
+            state["positions"][slug]["snipe_custom_exits"] = True
+        if case == "disabled":
+            state.update(snipe_scale=False, hypervisor_enabled=True)
+        if case == "loss":
+            state["blotter"].append(dict(slug="other", time=now[0], pnl="-5"))
+        if case == "busy":
+            first["state"] = "partial"
+        bid, ask = (".68", ".69") if case == "fees" else (".72", ".76" if case == "wide" else ".73")
+        aligned_snipe_book(engine, now, "DOWN" if case == "opposite" else "UP", bid=bid, ask=ask,
+                           size="1" if case == "thin" else "20", weak=case == "weak")
+        if case == "stale":
+            now[0] += 4
+        await engine.evaluate(slug)
+        assert list(state["orders"].values()) == [first]
+        assert not sdk.sent
+
+    asyncio.run(workflow())
+
+
 @pytest.mark.parametrize("asset,side", [("BTC", "UP"), ("ETH", "DOWN")])
 def test_paper_snipe_enters_on_enable_and_sells_remaining_at_target_or_better(rig, asset, side):
     engine, sdk, now = rig

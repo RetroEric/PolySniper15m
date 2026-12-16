@@ -128,6 +128,33 @@ def test_snipe_exit_study_mirrors_entry_and_holds_past_the_target(tmp_path):
     assert not any(row.get("arm") == "settlement_only" and row.get("action") == "sell" for row in rows)
 
 
+@pytest.mark.parametrize("payout", [0, 1])
+def test_snipe_runner_replay_leaves_only_paid_for_quantity_to_settle(tmp_path, payout):
+    start = 1797350400
+    market = dict(slug="btc", asset="BTC", minutes=15, start=start, end=start + 900,
+                  tick=".01", step=".01", minimum=".01", target="100")
+    frames = [(start, "market", market)]
+    for second in range(36):
+        now = start + second
+        frames.append((now, "reference", dict(asset="BTC", time=now, close=100 + second / 10)))
+        bid, ask = (".64", ".66") if second < 30 else (".85", ".86")
+        frames.append((now, "book", dict(slug="btc", time=now, observed=now, open=True, source="REST",
+                                         bid=[[bid, "100"]], ask=[[ask, "100"]])))
+    frames.append((start + 905, "settlement", dict(slug="btc", payout=payout)))
+    path = tmp_path / "runner.jsonl"
+    path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in frames))
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(5), D(10), D(20)), io.StringIO(), "test",
+                                profile=Profile("snipe-runner", budget=D(5), session_pause=False)))
+    for scenario in result["partitions"]["holdout"]["scenarios"].values():
+        base, runner = (scenario["arms"][name] for name in ("baseline", "runner"))
+        assert base["deployed_usd"] == runner["deployed_usd"]
+        assert base["reconciled"] and runner["reconciled"]
+        assert base["filled_sell_orders_by_exit"] == {"Snipe take profit": 1}
+        assert runner["filled_sell_orders_by_exit"] == {"Snipe cost recovery": 1}
+        assert runner["net"] >= 0
+        assert (runner["net"] > base["net"]) == bool(payout)
+
+
 def test_snipe_chop_study_only_enters_on_fresh_aligned_index_trends(tmp_path):
     start = 1797350400
     path = tmp_path / "snipe-chop.jsonl"

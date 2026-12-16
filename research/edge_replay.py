@@ -24,7 +24,10 @@ from terminal.engine import (
     SNIPE_CLOSE_BUFFER,
     SNIPE_ENTRY_DELAY,
     SNIPE_FAST_PRICE,
+    SNIPE_PAPER_TEST_BUDGET,
     SNIPE_REVERSAL_PRICE,
+    SNIPE_SCALE_LOSS_LIMIT,
+    SNIPE_SCALE_SPREAD,
     D,
     Engine,
     Ledger,
@@ -49,6 +52,8 @@ PROFILES = {
     "late-trend": ARMS,
     "late-trend-edge": ("baseline", "fee_edge"),
     "snipe": ("baseline", "no_target", "settlement_only"),
+    "snipe-runner": ("baseline", "runner"),
+    "snipe-scale": ("baseline", "larger_entry", "scale_in"),
     "snipe-chop": ("baseline", "trend_filter"),
     "snipe-hypervisor": ("baseline", "hypervisor_stop"),
     "schedule": ("baseline", LATE_TREND, SNIPE),
@@ -170,6 +175,16 @@ class StudyEngine(Engine):
                                        per_buy_limit=profile.budget, daily_loss_limit=limits.session)
         if profile.name == "schedule" and arm == "baseline":
             self.state("paper")["schedule"] = DAILY_SCHEDULE
+        if arm == "runner":
+            # A retained position consumes risk capacity. Let each arm size its own entries.
+            self.state("paper")["snipe_runner"] = True
+        if profile.name == "snipe-scale":
+            # The larger single entry and staged buys have the same maximum round cost.
+            first = min(profile.budget, SNIPE_PAPER_TEST_BUDGET)
+            self.spread = min(profile.spread, SNIPE_SCALE_SPREAD)
+            self.state("paper").update(snipe_scale=arm == "scale_in",
+                                       per_buy_limit=first * D("1.5") if arm == "larger_entry" else first,
+                                       daily_loss_limit=min(limits.session, SNIPE_SCALE_LOSS_LIMIT))
         self.spot = spot
         self.events = log
         self.partition = partition
@@ -264,8 +279,14 @@ class StudyEngine(Engine):
         return super().exposure_limit(mode)
 
     def draft_strategy_entry(self, mode, slug, name, side, budget, price, exits, *, risk_plan=None):
-        if self.profile.name != "late-trend" and name == SNIPE:
+        if self.profile.name != "late-trend" and name == SNIPE and risk_plan is None:
             budget = self.profile.budget
+            if self.profile.name == "snipe-scale":
+                # The single-entry controls use the same alignment gate without enabling
+                # the general Paper hypervisor's stop, follow-up buys or re-entries.
+                cap = self.hypervisor_allowance(mode, self.markets[slug], side, "entry",
+                                                self.per_buy_limit(mode), price, reference=START_CASH)
+                budget = num(cap["budget"])
         return super().draft_strategy_entry(mode, slug, name, side, budget, price, exits, risk_plan=risk_plan)
 
     def snipe_quote(self, market, book, side, spread):
@@ -389,7 +410,7 @@ class StudyEngine(Engine):
                      projected_session_loss=projected_loss, decision_book_age=now - book["time"],
                      book_receipt_age=quote_age(book, now), spot_age=spot_age, spot_return=move,
                      reference_age=now - max(history) if history else None, fee_edge=edge,
-                     strategy=order["source"])
+                     strategy=order["source"], stage=order.get("hypervisor", {}).get("stage", "entry"))
             if reason != "accepted":
                 self.skip_counts[slug, reason] += 1
                 raise TradeError(f"research: {reason}")
@@ -826,6 +847,10 @@ class Study:
                     skips[reason] += count
             arm["entry_skip_events"] = dict(skips)
         if self.profile.name.startswith("snipe"):
+            if self.profile.name == "snipe-scale":
+                adds = [o for o in orders if o.get("hypervisor", {}).get("stage") == "scale"]
+                arm.update(scale_orders=len(adds), filled_scale_orders=sum(num(o["filled"]) > 0 for o in adds),
+                           scale_cost_usd=sum((num(o["gross"]) + num(o["fees"]) for o in adds), D(0)))
             arm["round_floor_crossings_without_bid"] = dict(Counter(
                 str(floor) for slug, floor in engine.floor_crossings if markets is None or slug in markets))
             filled_by_exit = Counter()

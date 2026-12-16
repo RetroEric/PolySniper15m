@@ -391,6 +391,8 @@ def snapshot(engine, mode, key):
         "max_per_buy_setting": MAX_FUNDED_PER_BUY if mode == "live" else EXPOSURE,
         "exposure_limit": engine.exposure_limit(mode),
         "can_edit_paper_equity": mode == "paper",
+        "paper_snipe_runner": engine.state("paper").get("snipe_runner", False),
+        "paper_snipe_scale": engine.state("paper").get("snipe_scale", False),
         "paper_late_trend_percent": engine.paper_late_trend_percent(),
         "paper_late_trend_rug_test": engine.late_trend_rug_test("paper"),
         "paper_late_trend_slow_reversal": engine.paper_slow_reversal(),
@@ -1142,6 +1144,26 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with mutate(engine):
             engine.state("paper")["hypervisor_enabled"] = body.enabled
             engine.event("paper", f"Trade hypervisor {'enabled' if body.enabled else 'disabled'} for BTC and ETH paper strategies")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/paper-snipe-runner")
+    async def paper_snipe_runner(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            if body.enabled and engine.state("paper").get("snipe_scale"):
+                raise TradeError("Turn off the Snipe scale-in test before testing the runner")
+            engine.state("paper")["snipe_runner"] = body.enabled
+            engine.event("paper", f"Snipe runner {'enabled' if body.enabled else 'disabled'} for new Paper positions")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/paper-snipe-scale")
+    async def paper_snipe_scale(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            if body.enabled and engine.state("paper").get("snipe_runner"):
+                raise TradeError("Turn off the Snipe runner before testing scale-ins")
+            engine.state("paper")["snipe_scale"] = body.enabled
+            engine.event("paper", f"Snipe scale-in test {'enabled' if body.enabled else 'disabled'} for Paper")
             engine.ledger.save("paper")
         return {"ok": True}
 

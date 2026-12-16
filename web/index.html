@@ -194,6 +194,10 @@
             <button type="button" class="secondary" id="save-cycle">Save schedule</button>
           </details>
           <div id="paper-strategy-control" class="signal-settings"><label for="spread-limit">Maximum spread</label><div class="field"><input id="spread-limit" type="number" min="1" max="5" step="1" value="2" required><i>¢</i></div></div>
+          <div id="paper-snipe-scale-control" class="signal-settings" hidden><label for="paper-snipe-scale">Snipe scale-in test</label><input id="paper-snipe-scale" type="checkbox" aria-describedby="paper-snipe-scale-help"></div>
+          <p id="paper-snipe-scale-help" class="signal-settings" hidden>Up to $5 on aligned prices. After 15s, add once up to half the filled cost ($2.50 max) if the position can sell for a profit and momentum strengthens. Keeps the 85¢ target. Daily risk up to $20 within your limits. Use one Snipe test at a time.</p>
+          <div id="paper-snipe-runner-control" class="signal-settings" hidden><label for="paper-snipe-runner">Snipe runner test</label><input id="paper-snipe-runner" type="checkbox" aria-describedby="paper-snipe-runner-help"></div>
+          <p id="paper-snipe-runner-help" class="signal-settings" hidden>New Paper entries can use up to $5 within your limits. With aligned prices at 85¢, try to recover the full entry cost after fees and target 99¢ with the rest. Reversals can still exit earlier.</p>
           <form id="paper-late-trend-control" class="signal-settings">
             <label for="paper-late-trend-percent">Late Trend size</label>
             <div class="late-trend-size"><div class="field"><input id="paper-late-trend-percent" type="number" min=".01" max="100" step=".01" value="1" required><i>%</i></div><button id="save-late-trend-percent" type="submit" class="secondary" disabled>Save</button></div>
@@ -380,7 +384,7 @@
           <label><input id="automation-eth-15" type="checkbox" name="market" value="ETH-15"> ETH 15m</label>
         </div></fieldset>
         <fieldset><legend>Strategies</legend><div class="automation-options strategy-options">
-          <label id="automation-snipe-control" hidden><input id="automation-snipe" type="checkbox" name="strategy" value="snipe" checked disabled><span>Snipe (experimental)<small>From 20 seconds after open, a fresh midpoint of 65% or higher qualifies immediately for entry checks.</small></span></label>
+          <label id="automation-snipe-control" hidden><input id="automation-snipe" type="checkbox" name="strategy" value="snipe" checked disabled><span>Snipe (experimental)<small>From 20 seconds after open, a fresh midpoint of 65% or higher qualifies for entry checks. Drawdown from today’s realized peak, open costs and pending buys reduce the daily risk budget.</small></span></label>
           <label><input id="automation-late-trend" type="checkbox" name="strategy" value="late_trend"><span>Late Trend (experimental)<small>Waits for a sustained directional signal later in the round before buying.</small></span></label>
           <label><input id="automation-scalp" type="checkbox" name="strategy" value="scalp"><span>Scalping (experimental)<small>Posts maker bids at 85–97¢ on the favored side for a small gain.</small></span></label>
           <label><input id="automation-range-scalp" type="checkbox" name="strategy" value="range_scalp"><span>Range Scalping (experimental)<small>Posts maker bids at 25–45¢ near the round threshold to catch a rebound.</small></span></label>

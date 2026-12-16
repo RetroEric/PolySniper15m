@@ -16,12 +16,13 @@ from .venue import num
 
 EXIT = "time slug key side qty entry exit fees pnl source reason held_seconds"
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
-         "submitted_at acknowledged_at")
+         "submitted_at acknowledged_at snipe_budget snipe_stage")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
             "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal late_trend_momentum "
-            "late_trend_hedge hypervisor_cap hypervisor_enabled hypervisor_reference_balance pause_during_market_chaos")
+            "late_trend_hedge hypervisor_cap hypervisor_enabled hypervisor_reference_balance pause_during_market_chaos "
+            "snipe_runner snipe_scale")
 
 
 def select(record, fields):
@@ -40,7 +41,8 @@ def diagnostic(sample):
     result["modes"] = {}
     for mode, data in sample["modes"].items():
         row = select(data, "halted positions active_orders uncertain_orders closed_trades wins per_buy_limit exposure_limit")
-        row["metrics"] = select(data["metrics"], "realized day exposure reserved daily_loss_limit daily_loss_reached")
+        row["metrics"] = select(data["metrics"], "realized day exposure reserved daily_loss_limit daily_loss_reached "
+                                "snipe_risk_remaining")
         if "settings" in data:
             row["settings"] = select(data["settings"], SETTINGS)
         elif mode == "paper":
@@ -94,7 +96,7 @@ def read_snapshot(path, now, *, diagnostics=False):
 def round_scorecard(rows, orders, positions):
     rounds = {}
     buys = defaultdict(lambda: [Decimal(0), Decimal(0)])
-    open_slugs = {p["slug"] for p in positions}
+    open_rounds = {(p["slug"], p.get("source")) for p in positions}
     for order in orders:
         if order["action"] == "buy" and num(order.get("filled", 0)) > 0:
             buy = buys[order["slug"], order.get("source")]
@@ -108,7 +110,9 @@ def round_scorecard(rows, orders, positions):
         entry["time"] = max(entry["time"], row["time"])
     groups = defaultdict(list)
     for (slug, source, market), row in sorted(rounds.items(), key=lambda item: (item[1]["time"], item[0])):
-        if slug not in open_slugs:
+        # A later manual entry can still be open after the strategy sold out.
+        # Keep legacy holdings with no source conservative across all strategies.
+        if (slug, source) not in open_rounds and (slug, None) not in open_rounds:
             qty, cost = buys[slug, source]
             row["deployed"] = cost if qty > 0 and qty == row["qty"] and cost > 0 else None
             for key in (("overall", "all"), ("source", source), ("market", market),
@@ -223,7 +227,7 @@ def build(path, now, demo, revision):
         archive.writestr("stats.json", json.dumps(info, default=str, indent=2, allow_nan=False))
         lines.extend(["## Reading the files", "",
                       "stats.json covers all retained ledger exits, including settlements. Partial exits count separately.",
-                      "round_scorecard combines exit legs by strategy and round, excluding rounds with remaining holdings.",
+                      "round_scorecard combines exit legs by strategy and round, excluding that strategy's open holdings.",
                       "Capital uses reconciled entry quantities, including buy fees. Rebate credits are unverified in this export.",
                       "Expired positions retain their original basis while funded settlement is pending.",
                       "Net already includes fees. Drawdown uses cumulative net by exit time from zero, excluding open risk.",

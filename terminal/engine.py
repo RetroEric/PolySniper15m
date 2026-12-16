@@ -46,12 +46,16 @@ SCALP_STOP_GRACE, SCALP_STOP_CONFIRM, SCALP_HARD_STOP_GAP = 8, 3, D(".04")
 RANGE_LOOKBACK, RANGE_MAX_HOLD, RANGE_CLOSE_BUFFER = 30, 45, 40
 RANGE_MIN_MOVE, RANGE_MAX_TARGET = D(".08"), D(".55")
 SNIPE, SNIPE_TAKE_PROFIT = "snipe", "Snipe take profit"
+SNIPE_RECOVER = "Snipe cost recovery"
 SNIPE_REVERSAL, SNIPE_FAST_REVERSAL = "Snipe reversal", "Snipe high-velocity reversal"
 SNIPE_TRIMS = {SNIPE_REVERSAL, SNIPE_FAST_REVERSAL}
 SNIPE_RETEST, SNIPE_CONTINUE = "Snipe retest", "Snipe continued decline"
-SNIPE_EXIT_SOURCES = {SNIPE_TAKE_PROFIT, *SNIPE_TRIMS, SNIPE_RETEST, SNIPE_CONTINUE}
+SNIPE_EXIT_SOURCES = {SNIPE_TAKE_PROFIT, SNIPE_RECOVER, *SNIPE_TRIMS, SNIPE_RETEST, SNIPE_CONTINUE}
 SNIPE_CONTINUATION_DROP = D(".03")
 SNIPE_MIN_CHANCE, SNIPE_TAKE_PRICE, SNIPE_MIN_NET = D(".65"), D(".85"), D(".05")
+SNIPE_PAPER_TEST_BUDGET = D(5)
+SNIPE_SCALE_LOSS_LIMIT = D(20)
+SNIPE_SCALE_SPREAD = D(".03")
 SNIPE_REVERSAL_PRICE, SNIPE_FAST_PRICE = D(".35"), D(".50")
 SNIPE_CLOSE_BUFFER = 10
 SNIPE_ENTRY_DELAY = 20
@@ -109,6 +113,15 @@ def snipe_trim_size(position, market):
         return left if minimum <= left <= qty - minimum else D(0)
     half = floor_step(qty / 2, step)
     return half if min(half, qty - half) >= minimum else floor_step(qty, step)
+
+
+def snipe_recovery_size(position, market, limit):
+    """Cover the full fee-inclusive entry cost at the target, leaving a tradable remainder."""
+    step, minimum = num(market["step"]), num(market["minimum"])
+    # Above 50¢ a better fill also lowers the fee. Allow half a cent for fee rounding.
+    net_price = limit - FEE * limit * (1 - limit)
+    quantity = ceil_step((num(position["basis"]) + CENT / 2) / net_price, step)
+    return quantity if minimum <= quantity <= num(position["qty"]) - minimum else D(0)
 
 
 def fee(quantity, price):
@@ -429,12 +442,18 @@ class Engine:
         self.state("paper")["hypervisor_reference_balance"] = str(balance) if balance is not None else None
         self.ledger.save("paper")
 
+    def paper_snipe_scale(self, strategy):
+        return strategy == SNIPE and self.state("paper").get("snipe_scale", False)
+
     def hypervisor_plan(self, market, strategy, side, budget, price):
         state = self.state("paper")
         slug = market["slug"]
+        scale_test = self.paper_snipe_scale(strategy)
         orders = [o for o in state["orders"].values() if o["slug"] == slug and o["action"] == "buy"]
         if any(o["source"] != strategy or not o.get("hypervisor") for o in orders):
             raise TradeError("Another entry already owns this round")
+        if any(o["hypervisor"].get("snipe_scale", False) != scale_test for o in orders):
+            raise TradeError("Wait for the next round after changing the Snipe scale-in test")
         if self.active_orders("paper", slug):
             raise TradeError("Waiting for the current round order")
         position = state["positions"].get(slug)
@@ -447,6 +466,15 @@ class Engine:
                 orders = orders[1:]
         stage = "entry"
         reference = self.paper_hypervisor_reference_balance()
+        if scale_test:
+            if not hypervisor.supported(market) or market["minutes"] != 15 or state.get("snipe_runner"):
+                raise TradeError("Snipe scale-in needs a 15-minute market and the standard exit")
+            # The cap-only test uses a $100 sizing reference. Keep tighter configured
+            # allowances and the separate Paper hypervisor's sizing and stop if enabled.
+            if not state.get("hypervisor_enabled"):
+                reference = CAPITAL if reference is None else min(CAPITAL, reference)
+            first_cap = min(SNIPE_PAPER_TEST_BUDGET, self.per_buy_limit("paper"))
+            budget = min(budget, first_cap * D("1.5"))
         if reference is not None:
             budget = min(budget, reference)
         if orders:
@@ -466,15 +494,32 @@ class Engine:
                         or bid <= num(position["basis"]) / num(position["qty"])
                         or any(row["slug"] == slug for row in state["blotter"])):
                     raise TradeError("Scale-in needs an improving untrimmed position after 15 seconds")
+                if scale_test:
+                    held = num(position["qty"])
+                    if (len(orders) != 1 or position.get("snipe_custom_exits")
+                            or sum(size for px, size in bids if px >= bid) < held
+                            or held * bid - fee(held, bid) <= num(position["basis"])):
+                        raise TradeError("Snipe needs a profitable full exit at the bid before adding")
             else:
+                if scale_test:
+                    raise TradeError("Snipe scale-in cannot reopen a closed position")
                 stage = "re-entry"
                 last_exit = next((row for row in reversed(state["blotter"]) if row["slug"] == slug), None)
                 if (any(o["hypervisor"]["stage"] == stage for o in orders) or not last_exit
                         or last_exit["reason"] == "manual" or self.clock() - last_exit["time"] < 45):
                     raise TradeError("Re-entry unavailable or in its 45-second cooldown")
         spent = sum((num(o["gross"]) + num(o["fees"]) for o in orders), D(0))
-        return self.hypervisor_allowance("paper", market, side, stage, budget, price, spent, reference=reference,
-                                        require_full_size=strategy == LATE_TREND)
+        plan = self.hypervisor_allowance("paper", market, side, stage, budget, price, spent, reference=reference,
+                                         require_full_size=strategy == LATE_TREND)
+        if scale_test:
+            if plan["sample"]["spread"] > float(SNIPE_SCALE_SPREAD):
+                raise TradeError("Snipe scale-in test requires a spread of 3¢ or less")
+            cap = first_cap if stage == "entry" else min(first_cap, spent) / 2
+            allowed = floor_step(min(cap, num(plan["budget"])), CENT)
+            if estimate_size(allowed, price, num(market["step"])) < num(market["minimum"]):
+                raise TradeError("Snipe scale-in budget is below market minimum")
+            plan.update(snipe_scale=True, budget=str(allowed))
+        return plan
 
     def hypervisor_allowance(self, mode, market, side, stage, budget, price, spent=0, *, reference=None,
                             require_full_size=False):
@@ -935,7 +980,7 @@ class Engine:
         marks = [self.mark(p) for p in positions]
         pending = any(mark is None for mark in marks)
         rows = state["blotter"]
-        pnl = daily = reported_day = D(0)
+        pnl = daily = daily_peak = reported_day = D(0)
         today = et_date(self.clock())
         reset = state.get("daily_pnl_reset")
         reset_at = None
@@ -948,6 +993,7 @@ class Engine:
             pnl += trade_pnl
             if et_date(row["time"]) == today:
                 daily += trade_pnl
+                daily_peak = max(daily_peak, daily)
                 if index >= report_from:
                     reported_day += trade_pnl
         # Value unavailable open positions at zero for the entry risk check.
@@ -957,6 +1003,10 @@ class Engine:
             loss_check -= sum((reserve(num(o["qty"]) - num(o["filled"]), num(o["limit"]))
                                for o in active_orders if o["action"] == "buy" and (o.get("lookup_missing") or self.acknowledged_uncertain(o))), D(0))
         loss_limit = num(state.get("daily_loss_limit", DEFAULT_DAILY_LOSS_LIMIT))
+        # Snipe reserves the full downside of every holding and working buy once.
+        # The display reset must not erase losses or the day's high-water mark.
+        snipe_limit = min(loss_limit, SNIPE_SCALE_LOSS_LIMIT) if mode == "paper" and state.get("snipe_scale") else loss_limit
+        snipe_remaining = floor_step(max(D(0), snipe_limit - (daily_peak - daily) - basis - caps), CENT)
         allocation = self.funded_allocation() if mode == "live" else None
         cash = num(state["cash"]) if allocation is None else allocation + pnl - basis
         equity = None if pending else cash + sum(marks, D(0))
@@ -966,6 +1016,7 @@ class Engine:
         return {"cash": cash, "available": budget_free, "equity": equity, "exposure": basis + caps, "reserved": caps,
                 "realized": pnl, "day": daily if reset_at is None else reported_day,
                 "day_pnl_reset_at": reset_at, "loss_check": loss_check,
+                "snipe_risk_remaining": snipe_remaining,
                 "daily_loss_limit": loss_limit, "daily_loss_reached": loss_check <= -loss_limit}
 
     def market_chaos_enabled(self, mode):
@@ -1141,6 +1192,8 @@ class Engine:
                     raise TradeError("Snipe exit needs a fresh qualifying signal and executable bid at the sell limit")
                 if order["source"] in SNIPE_TRIMS and quantity != snipe_trim_size(position, market):
                     raise TradeError("Snipe reversal size changed")
+                if order["source"] == SNIPE_RECOVER and quantity != snipe_recovery_size(position, market, limit):
+                    raise TradeError("Snipe cost recovery size changed")
                 order["send_by"] = min(order["expiry"], plan[2])
             elif order["source"] == volatility.SOURCE:
                 self.validate_volatility_exit(order, position, market, book)
@@ -1151,9 +1204,13 @@ class Engine:
                 raise TradeError("Late Trend partial hedge conditions changed")
             return
         plan = order.get("hypervisor")
+        if mode == "paper" and order["source"] == SNIPE and (
+            self.paper_snipe_scale(SNIPE) != bool(plan and plan.get("snipe_scale"))
+        ):
+            raise TradeError("Snipe scale-in setting changed")
         if plan and mode == "paper":
-            if (not self.state("paper").get("hypervisor_enabled")
-                    or order["source"] not in STRATEGIES):
+            if (order["source"] not in STRATEGIES or not (
+                    self.state("paper").get("hypervisor_enabled") or self.paper_snipe_scale(order["source"]))):
                 raise TradeError("Paper hypervisor is off")
             current = self.hypervisor_plan(market, order["source"], order["side"], num(plan["round_budget"]), limit)
             if current["stage"] != plan["stage"] or reserve(quantity, limit) > num(current["budget"]):
@@ -1168,6 +1225,8 @@ class Engine:
         totals = self.metrics(mode)
         if totals["daily_loss_reached"]:
             raise TradeError("Daily loss limit reached")
+        if order["source"] == SNIPE and needed > totals["snipe_risk_remaining"]:
+            raise TradeError("Snipe order exceeds remaining daily risk budget")
         headroom = self.buying_headroom(mode, totals)
         execution = order.get("late_trend_execution")
         if execution and reserve(num(execution["budget_quantity"]), limit) > headroom:
@@ -1541,6 +1600,8 @@ class Engine:
                     position["fgi_observation"] = order["fgi_observation"]
                 if mode == "paper" and order.get("hypervisor"):
                     position["hypervisor"] = True
+                if mode == "paper" and order["source"] == SNIPE and state.get("snipe_runner"):
+                    position["snipe_runner"] = True
                 if order.get("scalp_profile"):
                     position["scalp_opened_at"] = self.clock()
                 if order.get("late_trend_rug_test"):
@@ -1557,6 +1618,10 @@ class Engine:
             position["entry_gross"] = str(num(position["entry_gross"]) + gross)
             state["cash"] = str(num(state["cash"]) - gross - fees)
         else:
+            if mode == "paper" and position and quantity > 0 and position.pop("snipe_runner", False):
+                # A short fill or any other sale leaves the ordinary exit plan in place.
+                if order["source"] == SNIPE_RECOVER and gross - fees >= num(position["basis"]):
+                    position["exits"] = {**position["exits"], "take": str(AUTO_CASH_OUT_PRICE)}
             if order["source"] in SNIPE_TRIMS and position and quantity > 0:
                 left = num(position.get("snipe_trim_left", order["qty"]))
                 position["snipe_trim_left"] = str(max(D(0), left - quantity))
@@ -2132,6 +2197,14 @@ class Engine:
         if late and budget < CENT:
             raise TradeError("Balance-based order budget is under 1¢")
         depth = requested = None
+        if name == SNIPE:
+            remaining = self.metrics(mode)["snipe_risk_remaining"]
+            if remaining < budget:
+                market = self.markets[slug]
+                # Don't turn a depleted risk budget into repeated penny-sized orders.
+                if estimate_size(remaining, price, num(market["step"])) < max(D(1), num(market["minimum"])):
+                    raise TradeError("Snipe daily risk budget cannot cover a full contract")
+                budget = remaining
         if late:
             market, book = self.market_orderable(slug)
             requested = estimate_size(budget, price, num(market["step"]))
@@ -2154,8 +2227,12 @@ class Engine:
             boundary = (int(now) // 60 + 1) * 60
             if scheduled_strategy(schedule, boundary) != name:
                 order["expiry"] = min(order["expiry"], boundary)
-        if name == SNIPE and mode == "paper":
-            order["snipe_book_time"] = self.books[slug]["time"]
+        if name == SNIPE:
+            order["snipe_budget"] = str(budget)
+            if mode == "paper":
+                order["snipe_book_time"] = self.books[slug]["time"]
+                if risk_plan and risk_plan.get("snipe_scale"):
+                    order["snipe_stage"] = risk_plan["stage"]
         if late:
             order["late_trend_execution"] = {"displayed_depth": str(depth),
                                              "budget_quantity": str(requested)}
@@ -2349,7 +2426,7 @@ class Engine:
                         order["decision"] = {
                             "time": candidate["time"], "book_time": book["time"],
                             "book_observed": book.get("observed"), "confidence": candidate.get("confidence"),
-                            "budget": str(budget), "session_budget": str(session.budget),
+                            "budget": order.get("snipe_budget", str(budget)), "session_budget": str(session.budget),
                             "start_after": starts_after, "fee_coefficient": str(FEE),
                             "max_spread": str(session.max_spread),
                         }
@@ -2514,6 +2591,12 @@ class Engine:
         if target:
             limit = ceil_step(num(target), tick)
             if executable(limit):
+                if (mode == "paper" and position.get("snipe_runner") and not position.get("snipe_custom_exits")
+                        and limit == ceil_step(SNIPE_TAKE_PRICE, tick)
+                        and (size := snipe_recovery_size(position, market, limit))
+                        and sum(q for px, q in bids if px >= limit) >= size
+                        and hypervisor.entry(self.hypervisor_sample(market), position["side"], "entry")[0]):
+                    return SNIPE_RECOVER, limit, deadline
                 return SNIPE_TAKE_PROFIT, limit, deadline
         first = position.get("snipe_first_exit")
         if first is not None:
@@ -2762,6 +2845,8 @@ class Engine:
             sell_qty = hedge[1] if hedge else slow_qty
             if trigger in SNIPE_TRIMS:
                 sell_qty = snipe_trim_size(position, market)
+            elif trigger == SNIPE_RECOVER:
+                sell_qty = snipe_recovery_size(position, market, snipe_limit)
             order = self.draft(draft, source=trigger, sell_quantity=sell_qty)
             if trigger == hypervisor.STOP:
                 order.update(trigger=trigger, trigger_bid=risk_bid, hypervisor_reason=risk_stop)
@@ -2913,7 +2998,8 @@ class Engine:
             if not self.running[name] and name != LATE_TREND:
                 self.signals[key, name] = candidate
                 continue
-            managed = self.state("paper").get("hypervisor_enabled", False) and hypervisor.supported(market)
+            scale_test = self.paper_snipe_scale(name)
+            managed = scale_test or (self.state("paper").get("hypervisor_enabled", False) and hypervisor.supported(market))
             checking_quote = name == SNIPE
             if ident in self.signal_keys and not managed:
                 continue
@@ -2957,6 +3043,10 @@ class Engine:
                     budget = sizing["budget"]
                     if sizing["enabled"] and estimate_size(budget, price, num(market["step"])) < num(market["minimum"]):
                         raise TradeError("Dynamic paper size is below the market minimum")
+                elif scale_test:
+                    budget = min(SNIPE_PAPER_TEST_BUDGET, self.per_buy_limit("paper")) * D("1.5")
+                elif name == SNIPE and self.state("paper").get("snipe_runner"):
+                    budget = min(SNIPE_PAPER_TEST_BUDGET, self.per_buy_limit("paper"))
                 else:
                     budget = min(D(3), self.per_buy_limit("paper"))
                 plan = self.hypervisor_plan(market, name, side, budget, price) if managed else None
@@ -2978,6 +3068,8 @@ class Engine:
                 if name != SNIPE or not unfilled_ioc(order):
                     self.signal_keys.add(ident)
                 candidate["status"] = f"Paper {order['state']}"
+                if scale_test and plan["stage"] == "scale":
+                    candidate["status"] = f"Paper scale-in {order['state']}"
             except EntryPriceOutsideBand as exc:
                 candidate.update(status=str(exc), maker_bid=str(exc.price))
             except TradeError as exc:

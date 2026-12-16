@@ -7,6 +7,21 @@ from terminal import stats_log
 from terminal.app import create_app
 from terminal.auth import password_hash
 from terminal.engine import Engine, Ledger
+from terminal.trade_context import round_scorecard
+
+
+def test_round_scorecard_keeps_closed_snipe_before_manual_reentry():
+    exit_leg = dict(slug="round", key="BTC-15", source="snipe", qty="2", time=1800000000, pnl="-0.50")
+    buy = dict(slug="round", action="buy", source="snipe", filled="2", gross="1.30", fees="0.03")
+
+    def scores(**holding):
+        return round_scorecard([exit_leg], [buy], [dict(slug="round", **holding)])["overall"]
+
+    closed = scores(source="manual_desk")
+    assert closed["losses"] == closed["rounds_with_matched_entry_cost"] == 1
+    assert str(closed["net_usd"]) == "-0.50"
+    assert scores(source="snipe")["rounds"] == 0
+    assert scores()["rounds"] == 0
 
 
 def test_samples_retention_and_authenticated_api(tmp_path):

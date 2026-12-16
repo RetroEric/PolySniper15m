@@ -31,7 +31,7 @@ type Preview = { token: string; deadline: number; order: Order; estimated_gross:
 type Alert = { id: string; asset: string; minutes: number; side: Side; timestamp: number; label: string };
 type Signal = { side: Side; name: Strategy; status: string; time: number; maker_bid?: Cash; confidence?: Cash; late_trend_sizing?: LateTrendSizing };
 type ClosedTrade = { time: number; key: string; side: Side; entry: Cash; exit: Cash; qty: Cash; fees: Cash; pnl: Cash; source: string; reason: string; held_seconds?: number | null };
-type Stats = { equity: Cash; cash: Cash; exposure: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null; loss_check: Cash; daily_loss_limit: Cash; daily_loss_reached: boolean; fees: Cash; count: number; wins: number; started: number; groups: { key: string; source: string; count: number; pnl: Cash }[] };
+type Stats = { equity: Cash; cash: Cash; exposure: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null; loss_check: Cash; snipe_risk_remaining?: Cash; daily_loss_limit: Cash; daily_loss_reached: boolean; fees: Cash; count: number; wins: number; started: number; groups: { key: string; source: string; count: number; pnl: Cash }[] };
 type Level = [Cash, Cash];
 type Regime = { regime: string; efficiency: number | null };
 type MreaTrend = Regime & { symbol: string; macro: string; trend_tf: string; range_tf: string; timestamp: number; stale: boolean };
@@ -87,6 +87,8 @@ type State = {
   paper_late_trend_early_test?: boolean;
   paper_late_trend_rug_test?: boolean;
   paper_late_trend_slow_reversal?: boolean;
+  paper_snipe_runner?: boolean;
+  paper_snipe_scale?: boolean;
   paper_late_trend_momentum?: boolean;
   paper_late_trend_hedge?: boolean;
   pause_during_market_chaos: boolean;
@@ -173,11 +175,13 @@ let savingPaperLateTrend = false;
 let savingPaperLateTrendStart = false;
 let savingPaperRugTest = false;
 let savingPaperSlowReversal = false;
-const lateTrendTests = [
+const paperStrategyTests = [
+  { id: 'paper-snipe-scale', field: 'paper_snipe_scale', label: 'Snipe scale-in test' },
+  { id: 'paper-snipe-runner', field: 'paper_snipe_runner', label: 'Snipe runner test' },
   { id: 'paper-late-trend-momentum', field: 'paper_late_trend_momentum', label: 'Late Trend momentum test' },
   { id: 'paper-late-trend-hedge', field: 'paper_late_trend_hedge', label: 'Late Trend partial hedge' },
 ] as const;
-const savingLateTrendTests = new Set<string>();
+const savingPaperStrategyTests = new Set<string>();
 let savingPaperLateTrendFilter = false;
 let savingPaperLateTrendSizing = false;
 let savingVolatility = false;
@@ -755,14 +759,16 @@ function renderSignals() {
   const slow = input('paper-slow-reversal');
   if (!savingPaperSlowReversal) slow.checked = state?.paper_late_trend_slow_reversal === true;
   slow.disabled = !canSlow || savingPaperSlowReversal;
-  for (const { id, field } of lateTrendTests) {
+  for (const { id, field } of paperStrategyTests) {
     const available = mode === 'paper' && key.endsWith('-15') && state?.[field] != null;
-    const saving = savingLateTrendTests.has(id);
+    const saving = savingPaperStrategyTests.has(id);
     $(`${id}-control`).hidden = !available;
     $(`${id}-help`).hidden = !available;
     const checkbox = input(id);
     if (!saving) checkbox.checked = state?.[field] === true;
-    checkbox.disabled = !available || saving;
+    const conflict = field === 'paper_snipe_scale' && state?.paper_snipe_runner
+      || field === 'paper_snipe_runner' && state?.paper_snipe_scale;
+    checkbox.disabled = !available || saving || !!conflict;
   }
   const rugTest = input('paper-late-trend-rug-test');
   if (!savingPaperRugTest) rugTest.checked = state?.paper_late_trend_rug_test === true;
@@ -826,7 +832,7 @@ function renderSignals() {
   const marketModel = state?.late_trend_model;
   const stability = state?.late_trend_stability;
   const fingerprint = JSON.stringify([mode, key, legacyLateTrend, earlyTest, lateTrendCeiling, lateTrendMinimum,
-    marketModel, stability, scheduled, state?.strategies,
+    marketModel, stability, scheduled, state?.strategies, state?.stats.snipe_risk_remaining,
     automation?.active ? automation.strategies : [],
     state?.signals?.map(({ time: _stamp, ...signal }) => signal)]);
   if (fingerprint !== signalFingerprint) {
@@ -853,8 +859,10 @@ function renderSignals() {
           ? `9:00 to 3:00 left · ${percent(lateTrendMinimum)}+ estimated win chance · Up to ${cents(lateTrendCeiling ?? null)}`
           : legacyLateTrend ? `${earlyTest ? 'Test opens at 7:00' : 'Opens at 5:00'} · Closes at 3:00 left · Below 98¢`
             : `9:00 to 3:00 left · 99% estimate · ${dip}`;
+      const snipeRisk = state?.stats.snipe_risk_remaining;
+      const riskDetail = snipeRisk == null ? '' : `<small>Snipe risk budget remaining · ${money(snipeRisk)}</small>`;
       const timing = name === 'late_trend' ? `<small>${window}</small>`
-        : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' : '';
+        : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' + riskDetail : '';
       const sizing = signal?.late_trend_sizing;
       const signalText = signal && (!scheduled || scheduled === name)
         ? [signal.side, signal.confidence == null ? ''
@@ -1787,13 +1795,13 @@ input('paper-slow-reversal').addEventListener('change', () => {
   run(command('/api/paper-late-trend-slow-reversal', { enabled }, enabled ? 'Slow-reversal exit enabled' : 'Slow-reversal exit disabled')
     .finally(() => { savingPaperSlowReversal = false; renderSignals(); }));
 });
-for (const { id, label } of lateTrendTests) {
+for (const { id, label } of paperStrategyTests) {
   input(id).addEventListener('change', () => {
-    if (savingLateTrendTests.has(id)) return;
+    if (savingPaperStrategyTests.has(id)) return;
     const enabled = input(id).checked;
-    savingLateTrendTests.add(id);
+    savingPaperStrategyTests.add(id);
     renderSignals();
     run(command(`/api/${id}`, { enabled }, `${label} ${enabled ? 'enabled' : 'disabled'}`)
-      .finally(() => { savingLateTrendTests.delete(id); renderSignals(); }));
+      .finally(() => { savingPaperStrategyTests.delete(id); renderSignals(); }));
   });
 }
