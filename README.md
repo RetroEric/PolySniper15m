@@ -22,6 +22,10 @@ Open the project's `index.html` or visit [PolySniper15m](http://127.0.0.1:8787).
 
 For the offline walkthrough, run `./run.sh --demo` and open [Demo](http://127.0.0.1:8786). Demo quotes and fills are synthetic and use their own database. The live-data paper account uses public Polymarket US data and starts at $100. State defaults to `~/Library/Application Support/Roundline` on macOS and `${XDG_DATA_HOME:-~/.local/share}/roundline` on Linux (XDG paths must be absolute). Use `--data-dir /absolute/path` consistently for login setup and startup to override it.
 
+### Independent worker notifications
+
+Run the [standalone monitor](OPERATIONS.md#independent-worker-monitor) on another always-on host to receive outage and recovery messages through an HTTPS webhook. It needs no trading credentials. It is opt-in and runs independently of the browser and worker.
+
 ### Web upgrades
 
 Run PolySniper15m from a Git clone with `origin` set to the PolySniper15m GitHub repository. The server account needs write access to the clone's Git directory and the instance data directory, network access to GitHub, and `git`, `uv`, and `npm` on its PATH. The public HTTPS clone can fetch updates without a GitHub login. If your origin uses SSH, configure a key or agent for the server account. For a source-archive installation, launch a clone with the same `--data-dir` and credential settings to enable web upgrades.
@@ -466,7 +470,14 @@ The new comparisons require at least 30 scored date buckets and 95% window and a
 .venv/bin/python -m research.reconcile /path/to/terminal.sqlite --verify-account
 ```
 
-Use `--verify-account` as the instance owner with the existing saved credentials. The report matches recorded orders against signed order and trade activity, checks current holdings and working orders, and runs the existing verification for settlement turnover and cash credits. Posted USD taker rebates are reported at account level for the journal period. The report retains unresolved holdings in the ledger and flags cases needing operator review.
+The default report reads the local journal only. Run with `--verify-account` as the instance owner to compare it with signed exchange responses using the existing saved credentials. Neither mode changes the ledger or sends orders.
+
+- `current_markets` covers unexpired holdings and markets with active orders, including unfilled entries and unresolved submissions. A market with an expired holding appears only under `pending`.
+- Signed checks compare net quantity, the set of open order IDs, and individual active or filled orders against recorded state, quantity, fees and gross amount. The report shows counts without exposing order IDs. For expired holdings it also checks trade activity, turnover and settlement credits. `flat_after_expiry` means the exchange reports zero contracts. Check the settlement outcome separately.
+- Add `--summary` to see aggregate quantity, open-order and individual order checks across both groups. Settlement and trade activity counts cover pending holdings only. Posted USD taker rebates are account-wide for the journal period.
+
+The report cannot discover unrelated markets absent from both groups. Exchange reads happen after the journal snapshot, so a fill or cancellation during the check can cause a temporary difference. Repeat the check when activity settles and investigate persistent mismatches or unverified results before resuming entries.
+
 
 ## Daily strategy schedule
 

@@ -170,3 +170,89 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert stats["modes"]["live"]["verified_rebate_credits_usd"] is None
         assert samples[-1]["ledger_save_ms"]["samples"] >= 2
     engine.ledger.conn.close()
+
+
+def test_reconciliation_covers_active_markets_and_pending_once(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    from unittest.mock import AsyncMock
+
+    from research import reconcile
+
+    now = 1_800_000_000
+    path = tmp_path / "ledger.sqlite"
+    ledger = Ledger(path)
+    live = ledger.data["live"]
+    live["positions"] = {
+        "held": dict(slug="held", side="DOWN", qty="2", basis="1", end=now + 10),
+        "expired": dict(slug="expired", side="UP", qty="1", basis=".5", end=now),
+    }
+    live["orders"] = {
+        "entry": dict(slug="entry", state="working", venue_id="private-entry"),
+        "held": dict(slug="held", state="partial", venue_id="private-held", filled="2", gross="1"),
+        "expired": dict(slug="expired", state="uncertain"),
+        "closed": dict(slug="closed", state="canceled"),
+    }
+    ledger.save("live")
+    before = ledger.conn.execute("SELECT journal FROM ledger WHERE mode='live'").fetchone()
+    offline = asyncio.run(reconcile.report(path, now))
+    assert offline["current_market_count"] == 2
+    assert offline["pending_count"] == 1
+    assert "quantity_check" not in offline["current_markets"][0]
+
+    class Account:
+        http = SimpleNamespace(aclose=AsyncMock())
+
+        async def net(self, slug):
+            return {"entry": 0, "held": -2, "expired": 0}[slug]
+
+        async def open_ids(self, slug):
+            return {"entry": {"private-other"}, "held": {"private-held"}, "expired": set()}[slug]
+
+        async def get(self, order, venue_id):
+            return ("partial", 2, reconcile.D(".5"), 0) if venue_id == "private-held" else ("canceled", 0, 0, 0)
+
+        async def settlement(self, slug):
+            assert slug == "expired"
+            return None
+
+        async def request(self, method, path, *, signed, params):
+            assert method == "GET" and signed
+            return dict(activities=[], eof=True)
+
+    account = Account()
+    monkeypatch.setattr(reconcile, "account_signer", lambda path, journal: object())
+    monkeypatch.setattr(reconcile, "Venue", lambda signer: account)
+    result = asyncio.run(reconcile.report(path, now, verify=True))
+    account.http.aclose.assert_awaited_once()
+    entry, held = result["current_markets"]
+    assert entry["missing_open_ids"] == entry["unexpected_open_ids"] == 1
+    assert held["journal_signed_quantity"] == -2
+    assert "private-" not in json.dumps(result, default=str)
+    monkeypatch.setattr(reconcile, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(sys, "argv", ["reconcile", str(path), "--summary", "--verify-account"])
+    reconcile.main()
+    summary = json.loads(capsys.readouterr().out)
+    assert "pending" not in summary and "current_markets" not in summary
+    assert summary["quantity_checks"] == {"matched": 2, "flat_after_expiry": 1}
+    assert summary["open_orders_checks"] == {"matched": 1, "mismatch": 1, "unidentified_or_duplicate": 1}
+    assert summary["signed_order_outcomes"] == {
+        "matched": 1, "state_quantity_or_fee_mismatch": 1, "unidentified_or_duplicate": 1,
+    }
+    assert ledger.conn.execute("SELECT journal FROM ledger WHERE mode='live'").fetchone() == before
+    ledger.conn.close()
+
+
+def test_reconciliation_preserves_independent_lookup_results():
+    from unittest.mock import AsyncMock
+
+    from research.reconcile import check_market
+
+    venue = SimpleNamespace(net=AsyncMock(side_effect=TimeoutError), open_ids=AsyncMock(return_value=set()))
+    row = asyncio.run(check_market(venue, "market", [], 1))
+    assert row["quantity_check"] == "unverified"
+    assert row["open_orders_check"] == "matched"
+    venue = SimpleNamespace(net=AsyncMock(return_value=0), open_ids=AsyncMock(side_effect=ValueError))
+    row = asyncio.run(check_market(venue, "market", [], 1))
+    assert row["quantity_check"] == "mismatch"
+    assert row["open_orders_check"] == "unverified"

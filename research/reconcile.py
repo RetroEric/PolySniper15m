@@ -1,4 +1,4 @@
-"""Compare expired funded holdings with the journal and signed exchange records."""
+"""Compare funded holdings and active orders with the journal and signed exchange records."""
 
 import argparse
 import asyncio
@@ -47,7 +47,7 @@ async def check_orders(venue, orders):
         except LOOKUP_ERRORS:
             counts["unverified"] += 1
             continue
-        if state in ACTIVE or quantity != filled or fees != num(order.get("fees", 0)):
+        if state != order["state"] or quantity != filled or fees != num(order.get("fees", 0)):
             counts["state_quantity_or_fee_mismatch"] += 1
         elif abs(quantity * price - num(order.get("gross", 0))) > D(".01"):
             counts["gross_difference_over_one_cent"] += 1
@@ -98,22 +98,51 @@ async def trade_turnover(venue, slug, orders):
     return {"matched_order_turnover": dict(matched), "turnover_without_journal_order_id": dict(outside)}
 
 
+def signed_quantity(position):
+    qty = num(position["qty"])
+    return qty if position["side"] == "UP" else -qty
+
+
+async def check_market(venue, slug, orders, signed_qty, *, expired=False):
+    working = [o for o in orders if o["state"] in ACTIVE]
+    known = {o["venue_id"] for o in working if o.get("venue_id")}
+    result = dict(journal_signed_quantity=signed_qty)
+    try:
+        actual = await venue.net(slug)
+        result["exchange_signed_quantity"] = actual
+        # A settled market can already be flat while the journal awaits credit verification.
+        if expired and actual == 0:
+            result["quantity_check"] = "flat_after_expiry"
+        else:
+            result["quantity_check"] = "matched" if actual == signed_qty else "mismatch"
+    except LOOKUP_ERRORS:
+        result["exchange_holdings_status"] = result["quantity_check"] = "unverified"
+    try:
+        open_ids = await venue.open_ids(slug)
+        result.update(exchange_open_orders=len(open_ids), missing_open_ids=len(known - open_ids),
+                      unexpected_open_ids=len(open_ids - known))
+        if len(known) != len(working):
+            result["open_orders_check"] = "unidentified_or_duplicate"
+        else:
+            result["open_orders_check"] = "matched" if open_ids == known else "mismatch"
+    except LOOKUP_ERRORS:
+        result["open_orders_check"] = "unverified"
+        result["exchange_holdings_status"] = "unverified"
+    result["signed_order_checks"] = await check_orders(venue, orders)
+    return result
+
+
 async def verify_position(venue, position, orders):
     slug = position["slug"]
-    qty = num(position["qty"])
-    signed_qty = qty if position["side"] == "UP" else -qty
+    signed_qty = signed_quantity(position)
+    qty = abs(signed_qty)
     turnover = Counter()
     for order in orders:
         filled = num(order.get("filled", 0))
         if filled > 0:
             turnover[yes_side(order)] += filled
-    result = dict(journal_signed_quantity=signed_qty, journal_turnover=dict(turnover),
-                  signed_order_checks=await check_orders(venue, orders))
-    try:
-        result["exchange_signed_quantity"] = await venue.net(slug)
-        result["exchange_open_orders"] = len(await venue.open_ids(slug))
-    except LOOKUP_ERRORS:
-        result["exchange_holdings_status"] = "unverified"
+    result = await check_market(venue, slug, orders, signed_qty, expired=True)
+    result["journal_turnover"] = dict(turnover)
     try:
         result["signed_trade_activity"] = await trade_turnover(venue, slug, orders)
     except LOOKUP_ERRORS:
@@ -158,15 +187,28 @@ async def report(path, now, *, verify=False):
     journals, samples = read_snapshot(path, now, diagnostics=True)
     journal = journals["live"]
     orders = list(journal["orders"].values())
-    pending = pending_positions(orders, journal["positions"].values(), now)
+    positions = journal["positions"]
+    pending = pending_positions(orders, positions.values(), now)
+    market_orders = defaultdict(list)
+    current_slugs = set(positions)
+    for order in orders:
+        market_orders[order["slug"]].append(order)
+        if order["state"] in ACTIVE:
+            current_slugs.add(order["slug"])
+    current_slugs.difference_update(p["slug"] for p in pending)
+    current = [
+        dict(slug=slug, journal_signed_quantity=signed_quantity(positions[slug]) if slug in positions else D(0),
+             working_orders=sum(o["state"] in ACTIVE for o in market_orders[slug]))
+        for slug in sorted(current_slugs)
+    ]
     latest = json.loads(samples[-1][1]) if samples else {}
     signed = {"scope": "journal_only", "account_taker_rebates": None}
     if verify:
         venue = Venue(account_signer(path, journal))
-        market_orders = defaultdict(list)
-        for order in orders:
-            market_orders[order["slug"]].append(order)
         try:
+            for row in current:
+                slug = row["slug"]
+                row.update(await check_market(venue, slug, market_orders[slug], row["journal_signed_quantity"]))
             for p in pending:
                 p.update(await verify_position(venue, p, market_orders[p["slug"]]))
             try:
@@ -182,6 +224,7 @@ async def report(path, now, *, verify=False):
                 unresolved_orders=sum(o["state"] in {"submitting", "uncertain"} or bool(o.get("lookup_missing"))
                                       for o in orders),
                 pending_count=len(pending), pending_basis_usd=sum((num(p["basis"]) for p in pending), D(0)),
+                current_market_count=len(current), current_markets=current,
                 pending=pending, execution_profile=execution_profile(orders), **signed)
 
 
@@ -198,10 +241,17 @@ def main():
         parser.exit(1, f"Reconciliation report unavailable ({type(exc).__name__}).\n")
     if args.summary:
         pending = result.pop("pending")
+        current = result.pop("current_markets")
         result["journal_reasons"] = dict(Counter(r.get("settlement_issue", "unknown") for r in pending))
         if args.verify_account:
             result["signed_outcomes"] = dict(Counter(r["signed_settlement"] for r in pending))
-            result["signed_order_outcomes"] = dict(sum((Counter(r["signed_order_checks"]) for r in pending), Counter()))
+            markets = current + pending
+            result["quantity_checks"] = dict(Counter(r["quantity_check"] for r in markets))
+            result["open_orders_checks"] = dict(Counter(r["open_orders_check"] for r in markets))
+            outcomes = Counter()
+            for row in markets:
+                outcomes.update(row["signed_order_checks"])
+            result["signed_order_outcomes"] = dict(outcomes)
             result["trade_activity_unavailable"] = sum(r["signed_trade_activity"] is None for r in pending)
             result["rounds_with_unmatched_trade_turnover"] = sum(
                 bool(r["signed_trade_activity"] and r["signed_trade_activity"]["turnover_without_journal_order_id"])

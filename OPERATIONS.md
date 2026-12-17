@@ -30,6 +30,18 @@ Likelihood estimates refer to the failure conditions in the baseline. They are e
 | 9 | High | Medium | Small | Mispaired environment credentials and inconsistent HTTPS origins could leave the account disconnected or the UI unusable. Startup rejects these settings. First-run npm builds drop trading and provider secrets from the build environment. See `tests/test_onboarding.py`. |
 | 10 | High | High for affected dates | Requires review | The locked calendar package reported unavailable January 2027 coverage for XBOM, XDFM, XSES and XSHG during the demo. Those venues affect only the broader Late Trend timing context. January 2027 schedules loaded locally for all three pause venues (XNYS, XTKS, XLON). Verify coverage on the target host because missing sessions generate no pause. |
 
+## Feature review, December 16, 2026
+
+The review prioritized gaps that can hide outstanding exposure or leave operators unaware of a worker failure. Existing controls include entry pauses, order recovery, settlement retries, readiness probes and upgrade backups.
+
+| Priority | Gap and evidence | Decision and verification |
+|---|---|---|
+| High | The signed report iterated only expired holdings. A working entry with no position could be counted locally and skipped entirely during verification. | Extended [reconciliation](README.md#read-only-funded-reconciliation) to every market with a journal holding or active order. Check each market once, compare order identities even when counts agree, preserve independent lookup failures and keep settlement checks separate. See the reconciliation tests in `tests/test_stats_log.py`. |
+| High | `terminal/status.py` and `/readyz` expose failures. Someone must still notice them if the worker or host stops. | The standalone monitor below supports HTTPS webhooks. Verify delivery on the intended host. Simulate loss of readiness and process failure in staging and confirm notification and recovery delivery. The repository cannot establish which external monitors are installed. |
+| Medium | `terminal/stock_sessions.py` logs unavailable calendars and skips those events. Operators cannot distinguish that gap from a quiet period using the pause schedule alone. | Consider a coverage warning for affected dates and venues. Test missing data separately from a scheduled closure and distinguish the three pause venues from broader timing inputs before changing any pause policy. |
+
+The signed report covers journal-tracked exposure only. An account-wide inventory would need complete paginated exchange data and a way to distinguish unrelated trades. Keep manual review for those cases. A discrepancy alone cannot establish which fills or credits belong to this worker.
+
 ## Release and monitoring checklist
 
 1. Record the intended Git commit and running revision. Check **Check for Updates** or the signed-in `/api/updates` response. A managed release can differ from the clone. Confirm the service user, HOME, data directory, credential directory and login file. Keep instance data and private exports outside the checkout. Protect directories with mode 700 and secret files with mode 600.
@@ -43,6 +55,29 @@ Likelihood estimates refer to the failure conditions in the baseline. They are e
 | `/readyz` | 204 after successful maintenance within 15 seconds, current two-sided BTC and ETH books and references within five seconds, and no listed worker or account blockers | 503 during startup, restart, stale data, a journal failure, active venue cooldown, expected account disconnection, uncertain or missing order lookups, pending entry cancellations or flagged settlements. Open **Status & Account** for details. |
 
 Readiness is a diagnostic. It does not authorize a trade, require a funded account for a fresh Paper instance, verify every account holding or change strategy eligibility. Round changes can briefly interrupt market coverage. A 503 alone is a poor restart trigger because restarting also interrupts exits. The authenticated `/api/status/live` response includes `readiness_issues`. Use **Orders**, **Positions & exits**, the stats log and worker logs together. Redact account information and keep logs and exports private.
+
+## Independent worker monitor
+
+Use a separate always-on machine with private network access to the configured worker origin. A monitor on the worker machine can detect a process crash but cannot report loss of that host. Keep the probes private. Use a dedicated account without trading credentials, a separate checkout and the locked Python dependencies. No frontend build or worker startup is needed.
+
+1. Set `POLYSNIPER_MONITOR_ORIGIN` to the exact trusted HTTPS origin, for example `https://terminal.example.org`. Plain HTTP is allowed only on loopback. Probes must return 204 directly for HEAD. The client bypasses environment proxies and does not follow redirects.
+2. Supply `POLYSNIPER_MONITOR_WEBHOOK` through the monitor service's private environment, for example a mode 600 environment file outside the checkout. Use an HTTPS endpoint accepting JSON with a single `text` field. Treat the URL as a secret. Never pass it as an argument or put it in the worker environment.
+3. From the monitor checkout, install dependencies and run the delivery test when ready to send one real message.
+
+```sh
+uv sync --locked --python 3.11 --no-dev
+.venv/bin/python -m terminal.monitor --test
+```
+
+Confirm the probe prints `ready` and the message arrives. Test exit status reflects webhook acceptance only. Configure an independent process supervisor to start the following command at boot with the checkout as working directory and restart it on failure.
+
+```sh
+.venv/bin/python -m terminal.monitor
+```
+
+Checks run 15 seconds after each cycle, with a five-second timeout per request. Three consecutive failed cycles trigger one alert. Loss of health during an ongoing readiness incident escalates the alert. Two consecutive healthy cycles trigger recovery. Failed notifications retry each cycle, so an outage message can arrive after service returns. A 2xx response acknowledges delivery to the webhook. Timeouts can cause duplicates. Incident state is in memory and resets on monitor restart.
+
+Rehearse an outage with a disposable demo worker. Stop the demo, confirm the alert, restart it and confirm recovery. Monitor the supervisor separately. This process cannot report its own host failure, restart a worker, place orders or rearm trading.
 
 ## Incident response
 
