@@ -1516,8 +1516,10 @@ def test_paper_snipe_runner_requires_alignment_and_actual_cost_recovery(rig, sid
     asyncio.run(workflow())
 
 
-@pytest.mark.parametrize("test,other", [("runner", "scale"), ("scale", "runner")])
-def test_snipe_tests_are_exclusive_opt_ins_and_persist_only_in_paper(rig, tmp_path, test, other):
+@pytest.mark.parametrize("test,other", [("runner", "scale"), ("scale", "runner"), ("trend", "runner"),
+                                         ("recovery", "scale"), ("recovery", "runner"),
+                                         ("scale", "recovery"), ("runner", "recovery")])
+def test_snipe_settings_persist_only_in_paper(rig, tmp_path, test, other):
     engine, sdk, now = rig
     app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
     base = "http://127.0.0.1:8787"
@@ -1534,7 +1536,7 @@ def test_snipe_tests_are_exclusive_opt_ins_and_persist_only_in_paper(rig, tmp_pa
             assert (await client.post(path, headers=headers, json={"enabled": True})).status_code == 200
             assert (await client.get("/api/state")).json()[f"paper_{setting}"] is True
             assert (await client.post(f"/api/paper-snipe-{other}", headers=headers,
-                                      json={"enabled": True})).status_code == 409
+                                      json={"enabled": True})).status_code == (200 if test == "trend" else 409)
 
     asyncio.run(workflow())
     restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
@@ -1543,6 +1545,109 @@ def test_snipe_tests_are_exclusive_opt_ins_and_persist_only_in_paper(rig, tmp_pa
         assert not any(restored.running.values()) and not restored.live_armed and not sdk.sent
     finally:
         restored.ledger.conn.close()
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_recovery_sizing_and_stop_persist_on_new_paper_entries(rig, side):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state["snipe_recovery"] = True
+    engine.set_paper_strategy("snipe", True)
+    snipe_book(engine, side)
+    asyncio.run(engine.maintain())
+    [order] = state["orders"].values()
+    assert D(order["snipe_budget"]) == D("1.50")
+    assert order["exits"] == {"stop": "0.61", "take": "0.85"}
+    plan = order["snipe_recovery"]
+    assert D(plan["target_gain"]) >= D("1.5") * D(plan["stressed_loss"])
+    state["snipe_recovery"] = False
+    now[0] += 1
+    snipe_book(engine, side, bid=".61", ask=".63")
+    asyncio.run(engine.maintain())
+    assert not state["positions"] and not sdk.sent
+    [exit_row] = state["blotter"]
+    assert exit_row["reason"] == "Stop loss"
+    assert engine.snipe_recovery_deficit("BTC-15") == -D(exit_row["pnl"]) > 0
+
+
+def test_recovery_scales_only_to_cap_and_resets_after_net_recovery(rig):
+    engine, _, now = rig
+    state = engine.state("paper")
+    state["snipe_recovery"] = True
+    market = engine.markets["btc-15-test"]
+    snipe_book(engine)
+    price, exits = engine.snipe_quote(market, engine.books[market["slug"]], "UP", D(".03"), mode="paper")
+
+    def draft():
+        return engine.draft_strategy_entry("paper", market["slug"], "snipe", "UP", D(3), price, exits)
+
+    def record(pnl, key="BTC-15", source="snipe", age=0):
+        state["blotter"].append(dict(time=now[0] - age, pnl=pnl, key=key, source=source))
+
+    record("-2", age=86400)
+    record("-1", key="ETH-15")
+    record("-1", source="manual")
+    record("3")
+    record("-.25")
+    record(".10")
+    order = draft()
+    assert D(order["snipe_recovery"]["deficit"]) == D(".15")
+    assert D("1.50") < D(order["snipe_budget"]) < 3
+    record("-2")
+    assert D(draft()["snipe_budget"]) == 3
+    state["daily_loss_limit"] = "4"
+    assert D(draft()["snipe_budget"]) == D("1.85")
+    record("2.15")
+    assert D(draft()["snipe_budget"]) == D("1.50")
+    assert engine.snipe_recovery_deficit("BTC-15") == 0
+    state["daily_loss_limit"] = "1"
+    with pytest.raises(TradeError, match="full contract"):
+        draft()
+
+
+def test_recovery_skips_poor_payoff_and_leaves_funded_quote_unchanged(rig):
+    engine, _, _ = rig
+    engine.state("paper")["snipe_recovery"] = True
+    engine.set_paper_strategy("snipe", True)
+    snipe_book(engine, bid=".73", ask=".75")
+    asyncio.run(engine.maintain())
+    assert not engine.state("paper")["orders"]
+    assert "1.5 times" in engine.signals["BTC-15", "snipe"]["status"]
+    slug = "btc-15-test"
+    _, exits = engine.snipe_quote(engine.markets[slug], engine.books[slug], "UP", D(".03"), mode="live")
+    assert exits == {"take": "0.85"}
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_paper_snipe_trend_waits_for_confirmation_and_never_blocks_exits(rig, side):
+    engine, _, now = rig
+    now[0] = START + 60
+    state = engine.state("paper")
+    state["snipe_trend"] = True
+    engine.set_paper_strategy("snipe", True)
+
+    async def workflow():
+        direction = 1 if side == "UP" else -1
+        history = engine.reference["BTC"] = {
+            now[0] - i: {"close": 60000 + direction * (31 - i)} for i in range(31)
+        }
+        snipe_book(engine, side)
+        history[now[0] + 1] = {"close": 60000 + direction * 32}
+        await engine.maintain()
+        assert not state["orders"]
+        now[0] += 1
+        snipe_book(engine, side)
+        await engine.maintain()
+        [entry] = state["orders"].values()
+        assert entry["snipe_trend"] and entry["side"] == side and entry["state"] == "filled"
+        assert entry["snipe_budget"] == "3"
+        history.clear()
+        now[0] += 1
+        snipe_book(engine, side, bid=".85", ask=".87")
+        await engine.maintain()
+        assert not state["positions"] and len(state["orders"]) == 2
+
+    asyncio.run(workflow())
 
 
 def aligned_snipe_book(engine, now, side="UP", *, bid=".64", ask=".66", size="20", weak=False):
@@ -2015,6 +2120,7 @@ def test_funded_snipe_rechecks_the_book_after_preview(rig, change):
 ])
 def test_funded_snipe_rechecks_quote_after_throttle(rig, side, bid, ask, size, allowed):
     engine, sdk, now = rig
+    engine.state("paper")["snipe_trend"] = True  # No index confirmation required in Funded.
     place = sdk.place
 
     async def delayed_place(order, *, before_send):

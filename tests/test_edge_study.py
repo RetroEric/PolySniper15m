@@ -365,3 +365,30 @@ def test_exit_study_knn_freezes_labels_at_cutoff():
         model.observe({**market, "slug": "extra"}, "UP", 0, vector, .85, cutoff - 200)
         model.settle("extra", 0, cutoff - 1)
         assert heldout.observe(test_market, "UP", 2, vector, .85, cutoff + 120)
+
+
+def test_snipe_recovery_replay_two_stops_then_one_target(tmp_path):
+    events = []
+    for i in range(3):
+        start = 1797350400 + 900 * i
+        slug = f"eth-{i}"
+        market = dict(slug=slug, asset="ETH", minutes=15, start=start, end=start + 900,
+                      tick=".01", step=".01", minimum=".01", target="100")
+        events.append((start, "market", market))
+        for second in range(50):
+            now = start + second
+            bid, ask = (".64", ".66") if second < 35 else ((".85", ".86") if i == 2 else (".61", ".63"))
+            events.append((now, "book", dict(slug=slug, time=now, observed=now, open=True, source="REST",
+                                             bid=[[bid, "100"]], ask=[[ask, "100"]])))
+        events.append((start + 905, "settlement", dict(slug=slug, payout=int(i == 2))))
+    path = tmp_path / "recovery.jsonl"
+    path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in sorted(events)))
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("snipe-recovery", session_pause=False)))
+    for scenario in result["partitions"]["holdout"]["scenarios"].values():
+        fixed, recovery = (scenario["arms"][name] for name in ("fixed_stop", "recovery"))
+        assert fixed["reconciled"] and recovery["reconciled"]
+        assert recovery["filled_sell_orders_by_exit"] == {"Stop loss": 2, "Snipe take profit": 1}
+        assert recovery["deployed_usd"] > fixed["deployed_usd"]
+        assert recovery["max_realized_drawdown"] > fixed["max_realized_drawdown"]
+        assert recovery["net"] > max(0, fixed["net"])

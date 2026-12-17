@@ -43,6 +43,8 @@ def snapshot(engine):
             settings = {"strategies": [name for name, enabled in engine.running.items() if enabled],
                         "schedule": schedule, "scheduled": scheduled_strategy(schedule, now),
                         "max_spread": engine.spread, "late_trend_percent": engine.paper_late_trend_percent(),
+                        "snipe_recovery": state.get("snipe_recovery", False),
+                        "snipe_trend": state.get("snipe_trend", False),
                         "snipe_runner": state.get("snipe_runner", False),
                         "snipe_scale": state.get("snipe_scale", False),
                         "late_trend_start_auto": engine.late_trend_start_auto(mode),

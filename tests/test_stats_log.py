@@ -102,6 +102,10 @@ def test_context_export_from_existing_ledger(tmp_path):
          "held_seconds": 100, "private": secret}
         for age, amount in [(1, "-0.50"), (10, "-2.00"), (900000, "1.25"), (5, "0")]
     ]
+    paper["snipe_recovery"] = True
+    paper["snipe_trend"] = True
+    paper["orders"]["trend"] = dict(slug="other-round", action="buy", state="expired", filled="0",
+                                    source="snipe", snipe_trend=True, snipe_recovery=dict(deficit=".15", private=secret), private=secret)
     paper["win_rate_reset_index"] = 4
     ledger.save("paper")
     live = ledger.data["live"]
@@ -152,6 +156,10 @@ def test_context_export_from_existing_ledger(tmp_path):
         stats = json.loads(archive.read("stats.json"))
         assert stats["samples"] == 2
         samples = [json.loads(line) for line in archive.read("diagnostics.ndjson").splitlines()]
+        assert samples[1]["modes"]["paper"]["settings"]["snipe_recovery"] is True
+        assert json.loads(archive.read("paper/orders.ndjson"))["snipe_recovery"] == {"deficit": ".15"}
+        assert samples[1]["modes"]["paper"]["settings"]["snipe_trend"] is True
+        assert json.loads(archive.read("paper/orders.ndjson"))["snipe_trend"] is True
         assert samples[1]["modes"]["paper"]["settings"]["schedule"] == paper["schedule"]
         assert any(json.loads(line).get("dispatch_block") == "deadline"
                    for line in archive.read("live/orders.ndjson").splitlines())

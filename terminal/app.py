@@ -442,6 +442,8 @@ def snapshot(engine, mode, key):
         "max_per_buy_setting": MAX_FUNDED_PER_BUY if mode == "live" else EXPOSURE,
         "exposure_limit": engine.exposure_limit(mode),
         "can_edit_paper_equity": mode == "paper",
+        "paper_snipe_recovery": engine.state("paper").get("snipe_recovery", False),
+        "paper_snipe_trend": engine.state("paper").get("snipe_trend", False),
         "paper_snipe_runner": engine.state("paper").get("snipe_runner", False),
         "paper_snipe_scale": engine.state("paper").get("snipe_scale", False),
         "paper_late_trend_percent": engine.paper_late_trend_percent(),
@@ -1222,9 +1224,30 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             engine.ledger.save("paper")
         return {"ok": True}
 
+    @app.post("/api/paper-snipe-recovery")
+    async def paper_snipe_recovery(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            state = engine.state("paper")
+            if body.enabled and (state.get("snipe_runner") or state.get("snipe_scale")):
+                raise TradeError("Turn off the Snipe runner and scale-in tests before testing recovery")
+            state["snipe_recovery"] = body.enabled
+            engine.event("paper", f"Snipe recovery sizing {'enabled' if body.enabled else 'disabled'} for new Paper entries")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/paper-snipe-trend")
+    async def paper_snipe_trend(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            engine.state("paper")["snipe_trend"] = body.enabled
+            engine.event("paper", f"Snipe trend filter {'enabled' if body.enabled else 'disabled'} for Paper entries")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
     @app.post("/api/paper-snipe-runner")
     async def paper_snipe_runner(body: LateTrendTest, engine: E):
         async with mutate(engine):
+            if body.enabled and engine.state("paper").get("snipe_recovery"):
+                raise TradeError("Turn off Snipe recovery sizing first")
             if body.enabled and engine.state("paper").get("snipe_scale"):
                 raise TradeError("Turn off the Snipe scale-in test before testing the runner")
             engine.state("paper")["snipe_runner"] = body.enabled
@@ -1235,6 +1258,8 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @app.post("/api/paper-snipe-scale")
     async def paper_snipe_scale(body: LateTrendTest, engine: E):
         async with mutate(engine):
+            if body.enabled and engine.state("paper").get("snipe_recovery"):
+                raise TradeError("Turn off Snipe recovery sizing first")
             if body.enabled and engine.state("paper").get("snipe_runner"):
                 raise TradeError("Turn off the Snipe runner before testing scale-ins")
             engine.state("paper")["snipe_scale"] = body.enabled

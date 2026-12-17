@@ -55,6 +55,8 @@ SNIPE_EXIT_SOURCES = {SNIPE_TAKE_PROFIT, SNIPE_RECOVER, *SNIPE_TRIMS, SNIPE_RETE
 SNIPE_CONTINUATION_DROP = D(".03")
 SNIPE_MIN_CHANCE, SNIPE_TAKE_PRICE, SNIPE_MIN_NET = D(".65"), D(".85"), D(".05")
 SNIPE_PAPER_TEST_BUDGET = D(5)
+SNIPE_STOP_DISTANCE = D(".05")
+SNIPE_MIN_REWARD_RATIO = D("1.5")
 SNIPE_SCALE_LOSS_LIMIT = D(20)
 SNIPE_SCALE_SPREAD = D(".03")
 SNIPE_REVERSAL_PRICE, SNIPE_FAST_PRICE = D(".35"), D(".50")
@@ -476,6 +478,8 @@ class Engine:
                 orders = []
             elif len(orders) >= 2 and unfilled_ioc(orders[0]) and num(orders[1]["filled"]) > 0:
                 orders = orders[1:]
+            if orders and (state.get("snipe_recovery") or any(o.get("snipe_recovery") for o in orders)):
+                raise TradeError("Snipe recovery sizing allows one filled entry per round")
         stage = "entry"
         reference = self.paper_hypervisor_reference_balance()
         if scale_test:
@@ -2195,7 +2199,7 @@ class Engine:
         mode = order["mode"]
         session = self.automation if mode == "live" else None
         spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
-        price, exits = self.snipe_quote(market, book, order["side"], spread)
+        price, exits = self.snipe_quote(market, book, order["side"], spread, mode=mode)
         if (order["kind"] != "immediate" or not price <= num(order["limit"]) < num(exits["take"])
                 or order["exits"] != exits):
             raise TradeError("Snipe entry no longer matches the approved price or exit")
@@ -2209,7 +2213,7 @@ class Engine:
         if sum(size for px, size in depth if px <= num(order["limit"])) < num(market["minimum"]):
             raise TradeError("Executable offer depth at the Snipe limit is below the market minimum")
 
-    def snipe_quote(self, market, book, side, spread):
+    def snipe_quote(self, market, book, side, spread, *, mode):
         now = self.clock()
         if now < market["start"] + SNIPE_ENTRY_DELAY:
             raise TradeError("Waiting for 20 seconds of the round to elapse")
@@ -2226,7 +2230,55 @@ class Engine:
         target = ceil_step(SNIPE_TAKE_PRICE, tick)
         if target - price - FEE * (price * (1 - price) + target * (1 - target)) < SNIPE_MIN_NET:
             raise TradeError("Snipe target leaves less than 5¢ estimated net per contract")
-        return price, {"take": str(target)}
+        if mode == "paper" and self.state("paper").get("snipe_trend"):
+            history = self.reference[market["asset"]]
+            latest = max(history, default=0)
+            if (not market.get("target") or not 0 <= now - latest <= 5
+                    or aligned_late_trend(market, history, latest) != side):
+                raise TradeError("Snipe needs a fresh 30-second in-round index trend aligned with the quote")
+        exits = {"take": str(target)}
+        if mode == "paper" and self.state(mode).get("snipe_recovery"):
+            stop = ceil_step(price - SNIPE_STOP_DISTANCE, tick)
+            if bid <= stop:
+                raise TradeError("Snipe recovery stop would trigger immediately")
+            exits["stop"] = str(stop)
+        return price, exits
+
+    def snipe_recovery_deficit(self, key):
+        today = et_date(self.clock())
+        deficit = D(0)
+        for row in self.state("paper")["blotter"]:
+            if row.get("source") == SNIPE and row.get("key") == key and et_date(row["time"]) == today:
+                deficit = max(D(0), deficit - num(row["pnl"]))
+        return deficit
+
+    def snipe_recovery_budget(self, market, cap, price, exits):
+        # Reserve half the normal ceiling for recovery. Never increase the ceiling.
+        base = floor_step(cap / 2, CENT)
+        step = num(market["step"])
+        quantity = estimate_size(base, price, step)
+        if quantity < num(market["minimum"]):
+            raise TradeError("Snipe recovery base is below the market minimum")
+        deficit = self.snipe_recovery_deficit(market_key(market))
+        target = num(exits["take"])
+        gain = target - price - FEE * (price * (1 - price) + target * (1 - target))
+        budget = base
+        if deficit:
+            base_gain = quantity * (target - price) - fee(quantity, price) - fee(quantity, target)
+            # Allow half a cent of rounding on each of the two modeled fees.
+            needed = ceil_step((base_gain + deficit + CENT) / gain, step)
+            budget = min(cap, ceil_step(reserve(needed, price) + CENT, CENT))
+        size = estimate_size(budget, price, step)
+        cost = size * price + fee(size, price)
+        reward = size * target - fee(size, target) - cost
+        # Model the ordinary immediate sell limit two ticks below the stop.
+        tick = num(market["tick"])
+        stressed = max(tick, num(exits["stop"]) - 2 * tick)
+        loss = cost - size * stressed + fee(size, stressed)
+        if reward < SNIPE_MIN_REWARD_RATIO * loss:
+            raise TradeError("Snipe net target gain is below 1.5 times modeled stop loss")
+        return budget, {"base": str(base), "deficit": str(deficit), "target_gain": str(reward),
+                        "stressed_loss": str(loss), "stop": exits["stop"]}
 
     def late_trend_edge(self, book, order, win):
         requested = num(order["qty"])
@@ -2341,15 +2393,17 @@ class Engine:
         maker = name in STRATEGY_PROFILES
         if late and budget < CENT:
             raise TradeError("Balance-based order budget is under 1¢")
-        depth = requested = None
+        depth = requested = recovery = None
         if name == SNIPE:
             remaining = self.metrics(mode)["snipe_risk_remaining"]
-            if remaining < budget:
-                market = self.markets[slug]
-                # Don't turn a depleted risk budget into repeated penny-sized orders.
-                if estimate_size(remaining, price, num(market["step"])) < max(D(1), num(market["minimum"])):
-                    raise TradeError("Snipe daily risk budget cannot cover a full contract")
-                budget = remaining
+            reduced = remaining < budget
+            budget = min(remaining, budget)
+            market = self.markets[slug]
+            if mode == "paper" and self.state(mode).get("snipe_recovery"):
+                budget, recovery = self.snipe_recovery_budget(market, budget, price, exits)
+            # Check the final size, including any further reduction for recovery.
+            if reduced and estimate_size(budget, price, num(market["step"])) < max(D(1), num(market["minimum"])):
+                raise TradeError("Snipe daily risk budget cannot cover a full contract")
         if late:
             market, book = self.market_orderable(slug)
             requested = estimate_size(budget, price, num(market["step"]))
@@ -2375,6 +2429,9 @@ class Engine:
         if name == SNIPE:
             order["snipe_budget"] = str(budget)
             if mode == "paper":
+                if recovery:
+                    order["snipe_recovery"] = recovery
+                order["snipe_trend"] = self.state("paper").get("snipe_trend", False)
                 order["snipe_book_time"] = self.books[slug]["time"]
                 if risk_plan and risk_plan.get("snipe_scale"):
                     order["snipe_stage"] = risk_plan["stage"]
@@ -2547,7 +2604,7 @@ class Engine:
                         exits = {}
                     elif name == SNIPE:
                         candidate["confidence"] = snipe_confidence
-                        price, exits = self.snipe_quote(market, book, side, session.max_spread)
+                        price, exits = self.snipe_quote(market, book, side, session.max_spread, mode="live")
                     else:
                         price, exits = self.strategy_quote(market, book, side, session.max_spread, strategy=name)
                     checking_quote = False
@@ -3178,7 +3235,7 @@ class Engine:
                             raise TradeError("Waiting for a new quote to retry the unfilled Snipe entry")
                         raise TradeError("A strategy already entered this round")
                 if name == SNIPE:
-                    price, exits = self.snipe_quote(market, book, side, self.spread)
+                    price, exits = self.snipe_quote(market, book, side, self.spread, mode="paper")
                     checking_quote = False
                 elif name != LATE_TREND:
                     price, exits = self.strategy_quote(market, book, side, self.spread, strategy=name)

@@ -90,6 +90,8 @@ type State = {
   paper_late_trend_early_test?: boolean;
   paper_late_trend_rug_test?: boolean;
   paper_late_trend_slow_reversal?: boolean;
+  paper_snipe_recovery?: boolean;
+  paper_snipe_trend?: boolean;
   paper_snipe_runner?: boolean;
   paper_snipe_scale?: boolean;
   paper_late_trend_momentum?: boolean;
@@ -179,7 +181,9 @@ let savingPaperLateTrendStart = false;
 let savingPaperRugTest = false;
 let savingPaperSlowReversal = false;
 const paperStrategyTests = [
+  { id: 'paper-snipe-recovery', field: 'paper_snipe_recovery', label: 'Snipe recovery sizing' },
   { id: 'paper-snipe-scale', field: 'paper_snipe_scale', label: 'Snipe scale-in test' },
+  { id: 'paper-snipe-trend', field: 'paper_snipe_trend', label: 'Snipe trend filter' },
   { id: 'paper-snipe-runner', field: 'paper_snipe_runner', label: 'Snipe runner test' },
   { id: 'paper-late-trend-momentum', field: 'paper_late_trend_momentum', label: 'Late Trend momentum test' },
   { id: 'paper-late-trend-hedge', field: 'paper_late_trend_hedge', label: 'Late Trend partial hedge' },
@@ -787,8 +791,9 @@ function renderSignals() {
     $(`${id}-help`).hidden = !available;
     const checkbox = input(id);
     if (!saving) checkbox.checked = state?.[field] === true;
-    const conflict = field === 'paper_snipe_scale' && state?.paper_snipe_runner
-      || field === 'paper_snipe_runner' && state?.paper_snipe_scale;
+    const exclusive = ['paper_snipe_scale', 'paper_snipe_runner', 'paper_snipe_recovery'] as const;
+    const conflict = exclusive.some(test => test === field)
+      && exclusive.some(test => test !== field && state?.[test]);
     checkbox.disabled = !available || saving || !!conflict;
   }
   const rugTest = input('paper-late-trend-rug-test');

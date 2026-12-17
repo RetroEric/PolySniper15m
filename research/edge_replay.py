@@ -32,7 +32,6 @@ from terminal.engine import (
     Engine,
     Ledger,
     TradeError,
-    aligned_late_trend,
     ceil_step,
     et_date,
     fee_total,
@@ -55,6 +54,7 @@ PROFILES = {
     "snipe-reversal": ("baseline", "full_reversal"),
     "snipe-runner": ("baseline", "runner"),
     "snipe-scale": ("baseline", "larger_entry", "scale_in"),
+    "snipe-recovery": ("baseline", "fixed_stop", "recovery"),
     "snipe-chop": ("baseline", "trend_filter"),
     "snipe-hypervisor": ("baseline", "hypervisor_stop"),
     "schedule": ("baseline", LATE_TREND, SNIPE),
@@ -176,6 +176,10 @@ class StudyEngine(Engine):
                                        per_buy_limit=profile.budget, daily_loss_limit=limits.session)
         if profile.name == "schedule" and arm == "baseline":
             self.state("paper")["schedule"] = DAILY_SCHEDULE
+        if arm in ("fixed_stop", "recovery"):
+            self.state("paper")["snipe_recovery"] = True
+        if arm == "trend_filter":
+            self.state("paper")["snipe_trend"] = True
         if arm == "runner":
             # A retained position consumes risk capacity. Let each arm size its own entries.
             self.state("paper")["snipe_runner"] = True
@@ -279,6 +283,9 @@ class StudyEngine(Engine):
             return self.limits.combined
         return super().exposure_limit(mode)
 
+    def snipe_recovery_deficit(self, key):
+        return D(0) if self.arm == "fixed_stop" else super().snipe_recovery_deficit(key)
+
     def draft_strategy_entry(self, mode, slug, name, side, budget, price, exits, *, risk_plan=None):
         if self.profile.name != "late-trend" and name == SNIPE and risk_plan is None:
             budget = self.profile.budget
@@ -289,16 +296,6 @@ class StudyEngine(Engine):
                                                 self.per_buy_limit(mode), price, reference=START_CASH)
                 budget = num(cap["budget"])
         return super().draft_strategy_entry(mode, slug, name, side, budget, price, exits, risk_plan=risk_plan)
-
-    def snipe_quote(self, market, book, side, spread):
-        quote = super().snipe_quote(market, book, side, spread)
-        if self.arm == "trend_filter":
-            now = self.clock()
-            history = self.reference[market["asset"]]
-            latest = max(history, default=0)
-            if not 0 <= now - latest <= 5 or aligned_late_trend(market, history, latest) != side:
-                raise TradeError("Snipe needs a fresh 30-second in-round index trend aligned with the quote")
-        return quote
 
     def primary_exit(self, mode, position, market, book, bid, now, cash_out, rug_test):
         if position["source"] == SNIPE:
