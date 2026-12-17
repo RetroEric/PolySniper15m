@@ -1345,10 +1345,80 @@ async def connect_and_arm_manual(engine):
     await engine.halt("live", False)
 
 
-def snipe_book(engine, side="UP", *, bid=".64", ask=".66", **kwargs):
+def snipe_book(engine, side="UP", *, bid=".64", ask=".66", seed=True, **kwargs):
+    if seed:
+        asset = engine.markets[kwargs.get("slug", "btc-15-test")]["asset"]
+        end = int(engine.clock())
+        direction = 1 if side == "UP" else -1
+        for i in range(121):
+            price = 60000 + direction * (121 - i)
+            engine.reference[asset].setdefault(end - i, dict(open=price, high=price, low=price, close=price))
     if side == "DOWN":
         bid, ask = 1 - D(ask), 1 - D(bid)
     return book(engine, bid=bid, ask=ask, **kwargs)
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("offset,allowed", [(-3, False), (0, False), (0.5, False), (3, True)])
+def test_snipe_range_requires_favorable_price_to_beat(rig, side, offset, allowed):
+    engine, _, now = rig
+    direction = 1 if side == "UP" else -1
+    history = engine.reference["BTC"]
+    for i in range(121):
+        history[now[0] - i] = {"close": 60000 + direction * offset + (-1) ** i}
+    engine.set_paper_strategy("snipe", True)
+    snipe_book(engine, side, seed=False)
+    asyncio.run(engine.maintain())
+    orders = engine.state("paper")["orders"]
+    if allowed:
+        [order] = orders.values()
+        assert order["snipe_range"]["regime"] == "RANGE"
+        assert order["snipe_range"]["target"] == 60000
+    else:
+        assert not orders
+        assert "Snipe range" in engine.signals["BTC-15", "snipe"]["status"]
+
+
+@pytest.mark.parametrize("case", ["gap", "stale", "future", "invalid", "flat", "trend", "transition"])
+def test_snipe_range_window(rig, case):
+    engine, _, now = rig
+    end = now[0] + {"future": 1, "stale": -6}.get(case, 0)
+    history = engine.reference["BTC"]
+    for i in range(121):
+        movement = i - 60 if case == "trend" else (i - 60 + 1.25 * (-1) ** i if case == "transition" else 0)
+        history[end - i] = {"close": 60000 + movement}
+    if case == "gap":
+        del history[end - 80]
+    if case == "invalid":
+        history[end - 80]["close"] = float("nan")
+    market = engine.markets["btc-15-test"]
+    if case in ("trend", "transition"):
+        result = engine.snipe_range_check(market, "DOWN", now[0])
+        assert result["regime"] == ("TRANSITION" if case == "transition" else "DOWNWARD TREND")
+    else:
+        with pytest.raises(TradeError, match="Snipe range" if case == "flat" else "fresh index"):
+            engine.snipe_range_check(market, "UP", now[0])
+
+
+def test_funded_snipe_rechecks_range_before_send(rig):
+    engine, sdk, now = rig
+    place = sdk.place
+
+    async def delayed_place(order, *, before_send):
+        engine.reference["BTC"] = {now[0] - i: {"close": 60000} for i in range(121)}
+        return await place(order, before_send=before_send)
+
+    async def workflow():
+        sdk.place = delayed_place
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"snipe"})
+        snipe_book(engine)
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert sdk.previews and not sdk.sent and order["dispatch_block"] == "snipe_quote"
+        assert not engine.metrics("live")["reserved"]
+
+    asyncio.run(workflow())
 
 
 def test_snipe_budget_reserves_open_basis_and_remaining_orders_across_resets(rig, tmp_path):
@@ -1472,12 +1542,13 @@ def test_paper_snipe_runner_requires_alignment_and_actual_cost_recovery(rig, sid
         if case == "small":
             engine.markets[slug]["minimum"] = "2"
         now[0] += 10
+        engine.reference["BTC"].clear()
         if case != "missing":
             direction = 1 if side == "UP" else -1
             move = -5 if case == "opposed" else 5
             engine.reference["BTC"] = {now[0] - 11: {"close": 60000 + 10 * direction},
                                        now[0] - 1: {"close": 60000 + (10 + move) * direction}}
-        snipe_book(engine, side, bid=".85", ask=".87", size="1" if case == "thin" else "20")
+        snipe_book(engine, side, seed=False, bid=".85", ask=".87", size="1" if case == "thin" else "20")
         if case == "partial":
             match = engine.paper_match
 
@@ -1630,11 +1701,11 @@ def test_paper_snipe_edge_needs_fresh_index_and_full_size_then_allows_exit(rig, 
 
     async def workflow():
         history = engine.reference["BTC"]
-        snipe_book(engine, side)
+        snipe_book(engine, side, seed=False)
         await engine.maintain()
         assert not state["orders"]
         assert "fresh index" in engine.signals["BTC-15", "snipe"]["status"]
-        history.update({now[0] - i: {"close": 60000 + direction * (60 - i)} for i in range(61)})
+        history.update({now[0] - i: {"close": 60000 + direction * (60 - i)} for i in range(121)})
         market = engine.markets["btc-15-test"]
         market["target"] = None
         await engine.maintain()
@@ -1648,10 +1719,10 @@ def test_paper_snipe_edge_needs_fresh_index_and_full_size_then_allows_exit(rig, 
         assert not state["orders"]
         assert "Insufficient depth" in engine.signals["BTC-15", "snipe"]["status"]
         now[0] += 6
-        snipe_book(engine, side)
+        snipe_book(engine, side, seed=False)
         await engine.maintain()
         assert not state["orders"]
-        history[now[0]] = {"close": 60000 + direction * 61}
+        history.update({now[0] - i: {"close": 60000 + direction * (61 - i)} for i in range(6)})
         await engine.maintain()
         [entry] = state["orders"].values()
         check = entry["snipe_edge"]
@@ -1695,21 +1766,21 @@ def test_paper_snipe_trend_waits_for_confirmation_and_never_blocks_exits(rig, si
     async def workflow():
         direction = 1 if side == "UP" else -1
         history = engine.reference["BTC"] = {
-            now[0] - i: {"close": 60000 + direction * (31 - i)} for i in range(31)
+            now[0] - i: {"close": 60000 + direction * (31 - i)} for i in range(121)
         }
-        snipe_book(engine, side)
+        snipe_book(engine, side, seed=False)
         history[now[0] + 1] = {"close": 60000 + direction * 32}
         await engine.maintain()
         assert not state["orders"]
         now[0] += 1
-        snipe_book(engine, side)
+        snipe_book(engine, side, seed=False)
         await engine.maintain()
         [entry] = state["orders"].values()
         assert entry["snipe_trend"] and entry["side"] == side and entry["state"] == "filled"
         assert entry["snipe_budget"] == "3"
         history.clear()
         now[0] += 1
-        snipe_book(engine, side, bid=".85", ask=".87")
+        snipe_book(engine, side, seed=False, bid=".85", ask=".87")
         await engine.maintain()
         assert not state["positions"] and len(state["orders"]) == 2
 
@@ -6754,8 +6825,8 @@ def test_funded_snipe_filters_require_alignment_and_full_exchange_depth(rig):
         for size in ("20", "1", "20"):
             now[0] += 2
             if now[0] > START + 102:
-                engine.reference["BTC"] = {now[0] - i: {"close": 60060 - i} for i in range(61)}
-            snipe_book(engine, size=size)
+                engine.reference["BTC"] = {now[0] - i: {"close": 60060 - i} for i in range(121)}
+            snipe_book(engine, size=size, seed=False)
             await engine.maintain()
             status = engine.funded_signals["BTC-15", "snipe"]["status"]
             if now[0] == START + 102:

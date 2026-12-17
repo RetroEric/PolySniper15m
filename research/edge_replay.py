@@ -24,6 +24,7 @@ from terminal.engine import (
     SNIPE_CLOSE_BUFFER,
     SNIPE_ENTRY_DELAY,
     SNIPE_FAST_PRICE,
+    SNIPE_RANGE_SECONDS,
     SNIPE_TEST_BUDGET,
     SNIPE_REVERSAL_PRICE,
     SNIPE_SCALE_LOSS_LIMIT,
@@ -55,6 +56,7 @@ PROFILES = {
     "snipe-runner": ("baseline", "runner"),
     "snipe-scale": ("baseline", "larger_entry", "scale_in"),
     "snipe-recovery": ("baseline", "fixed_stop", "recovery"),
+    "snipe-range": ("baseline", "range_filter"),
     "snipe-chop": ("baseline", "trend_filter"),
     "snipe-edge": ("baseline", "fee_edge"),
     "snipe-hypervisor": ("baseline", "hypervisor_stop"),
@@ -285,6 +287,11 @@ class StudyEngine(Engine):
         if mode == "paper" and self.profile.name != "late-trend":
             return self.limits.combined
         return super().exposure_limit(mode)
+
+    def snipe_range_check(self, market, side, now):
+        if self.profile.name == "snipe-range" and self.arm == "baseline":
+            return None
+        return super().snipe_range_check(market, side, now)
 
     def snipe_recovery_deficit(self, key, mode="paper"):
         return D(0) if self.arm == "fixed_stop" else super().snipe_recovery_deficit(key, mode)
@@ -678,6 +685,8 @@ class Study:
                             and (latest - RANGE_LOOKBACK < market["start"] or not reference_window(history, latest))):
                         continue
                     for strategy in self.profile.strategies:
+                        if strategy == SNIPE and not reference_window(history, latest, SNIPE_RANGE_SECONDS):
+                            continue
                         start, end = self.profile.window(strategy)
                         if market["start"] + start <= second < market["start"] + end:
                             key = slug, strategy

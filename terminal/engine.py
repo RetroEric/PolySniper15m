@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -46,6 +47,7 @@ DEFAULT_STRATEGY_SPREAD, MAX_STRATEGY_SPREAD, SCALP_MIN_NET = D(".02"), D(".05")
 SCALP_STOP_GRACE, SCALP_STOP_CONFIRM, SCALP_HARD_STOP_GAP = 8, 3, D(".04")
 RANGE_LOOKBACK, RANGE_MAX_HOLD, RANGE_CLOSE_BUFFER = 30, 45, 40
 RANGE_MIN_MOVE, RANGE_MAX_TARGET = D(".08"), D(".55")
+SNIPE_RANGE_SECONDS = 120
 SNIPE, SNIPE_TAKE_PROFIT = "snipe", "Snipe take profit"
 FUNDED_TESTS = frozenset({
     "snipe_scale", "snipe_recovery", "snipe_runner", "snipe_trend", "snipe_edge_filter",
@@ -2266,7 +2268,7 @@ class Engine:
         mode = order["mode"]
         session = self.automation if mode == "live" else None
         spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
-        price, exits = self.snipe_quote(market, book, order["side"], spread, mode=mode)
+        price, exits = self.snipe_quote(market, book, order["side"], spread, mode=mode, order=order)
         if (order["kind"] != "immediate" or not price <= num(order["limit"]) < num(exits["take"])
                 or order["exits"] != exits):
             raise TradeError("Snipe entry no longer matches the approved price or exit")
@@ -2287,7 +2289,25 @@ class Engine:
                 raise TradeError(check["reason"])
             order["snipe_edge"] = {key: str(check[key]) for key in ("probability", "break_even", "edge")}
 
-    def snipe_quote(self, market, book, side, spread, *, mode):
+    def snipe_range_check(self, market, side, now):
+        # Include pre-open history so early entries have the same lookback as later ones.
+        history = self.reference.get(market["asset"], {})
+        end = max(history, default=0)
+        prices = reference_window(history, end, SNIPE_RANGE_SECONDS)
+        if (not 0 <= now - end <= 5 or not prices
+                or any(not isinstance(p, (int, float)) or not math.isfinite(p) or p <= 0 for p in prices)):
+            raise TradeError("Snipe needs two minutes of consecutive fresh index prices")
+        regime = reference_regime(prices)
+        mean = math.fsum(prices) / len(prices)
+        deviation = math.sqrt(math.fsum((p - mean) ** 2 for p in prices) / len(prices))
+        target = float(market["target"])
+        if regime["regime"] == "RANGE":
+            gap = mean - target if side == "UP" else target - mean
+            if gap <= deviation:
+                raise TradeError("Snipe range: price to beat is too close to the average or favors the other side")
+        return {**regime, "end": end, "mean": mean, "deviation": deviation, "target": target}
+
+    def snipe_quote(self, market, book, side, spread, *, mode, order=None):
         now = self.clock()
         if not market.get("target") or num(market["target"]) <= 0:
             raise TradeError("Snipe needs the price to beat for reversal protection")
@@ -2312,6 +2332,9 @@ class Engine:
             if (not market.get("target") or not 0 <= now - latest <= 5
                     or aligned_late_trend(market, history, latest) != side):
                 raise TradeError("Snipe needs a fresh 30-second in-round index trend aligned with the quote")
+        context = self.snipe_range_check(market, side, now)
+        if order is not None and context is not None:
+            order["snipe_range"] = context
         exits = {"take": str(target)}
         if self.strategy_test(mode, "snipe_recovery"):
             stop = ceil_step(price - SNIPE_STOP_DISTANCE, tick)
@@ -3426,9 +3449,9 @@ def range_prices(midpoints, now, side):
             for stamp, price in midpoints if now - RANGE_LOOKBACK <= stamp <= now + 1]
 
 
-def reference_window(history, end):
+def reference_window(history, end, seconds=RANGE_LOOKBACK):
     try:
-        return [history[t]["close"] for t in range(end - RANGE_LOOKBACK, end + 1)]
+        return [history[t]["close"] for t in range(end - seconds, end + 1)]
     except KeyError:
         return []
 

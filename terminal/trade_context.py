@@ -33,6 +33,8 @@ def export_order(order):
     result = select(order, ORDER)
     if isinstance(plan := order.get("snipe_recovery"), dict):
         result["snipe_recovery"] = select(plan, "base deficit target_gain stressed_loss stop")
+    if isinstance(context := order.get("snipe_range"), dict):
+        result["snipe_range"] = select(context, "regime efficiency end mean deviation target")
     if isinstance(edge := order.get("snipe_edge"), dict):
         result["snipe_edge"] = select(edge, "probability break_even edge")
     return result

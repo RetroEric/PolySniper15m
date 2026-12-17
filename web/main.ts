@@ -899,7 +899,7 @@ function renderSignals() {
       const snipeRisk = state?.stats.snipe_risk_remaining;
       const riskDetail = snipeRisk == null ? '' : `<small>Snipe risk budget remaining · ${money(snipeRisk)}</small>`;
       const timing = name === 'late_trend' ? `<small>${window}</small>`
-        : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' + riskDetail : '';
+        : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 2 min of index history required · In a range, the price to beat must favor the trade by more than one standard deviation from the mean · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' + riskDetail : '';
       const sizing = signal?.late_trend_sizing;
       const signalText = signal && (!scheduled || scheduled === name)
         ? [signal.side, signal.confidence == null ? ''

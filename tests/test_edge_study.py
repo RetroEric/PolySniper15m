@@ -100,11 +100,17 @@ def test_compressed_capture_publishes_only_closed_stream(tmp_path):
     assert not list(tmp_path.glob("*.partial"))
 
 
+def index_seed(start, asset="BTC", price=100):
+    return [(start, "reference", dict(asset=asset, time=start - i, close=price)) for i in range(120, 0, -1)]
+
+
 def test_snipe_exit_study_mirrors_entry_and_holds_past_the_target(tmp_path):
     start = 1797350400
     mkt = dict(slug="round", asset="BTC", minutes=15, start=start, end=start + 900,
                tick=".01", step=".01", minimum="1", target="95000")
     events = [(0, "market", mkt)]
+    events.extend((0, "reference", dict(asset="BTC", time=start + i, close=95001)) for i in range(-120, 1))
+    events.extend((i, "reference", dict(asset="BTC", time=start + i, close=95001)) for i in range(1, 22))
     for when, bid, ask in ((21, ".65", ".66"), (24, ".65", ".66"), (30, ".86", ".87"), (33, ".86", ".87")):
         book = dict(slug="round", time=start + when, observed=start + when, open=True, source="REST",
                     bid=[[bid, "50"]], ask=[[ask, "50"]])
@@ -133,7 +139,7 @@ def test_snipe_reversal_replay_shares_entries_and_prices_the_missed_recovery(tmp
     start = 1797350400
     market = dict(slug="btc", asset="BTC", minutes=15, start=start, end=start + 900,
                   tick=".01", step=".01", minimum=".01", target="100")
-    events = [(start, "market", market)]
+    events = index_seed(start, market["asset"]) + [(start, "market", market)]
     for second in range(56):
         now = start + second
         bid, ask = (".64", ".66") if second < 30 else (".39", ".41")
@@ -166,7 +172,7 @@ def test_snipe_runner_replay_leaves_only_paid_for_quantity_to_settle(tmp_path, p
     start = 1797350400
     market = dict(slug="btc", asset="BTC", minutes=15, start=start, end=start + 900,
                   tick=".01", step=".01", minimum=".01", target="100")
-    frames = [(start, "market", market)]
+    frames = index_seed(start, market["asset"]) + [(start, "market", market)]
     for second in range(36):
         now = start + second
         frames.append((now, "reference", dict(asset="BTC", time=now, close=100 + second / 10)))
@@ -193,7 +199,7 @@ def test_snipe_scale_replay_compares_single_and_staged_entries_after_latency(tmp
     start = 1797350400
     market = dict(slug="eth", asset="ETH", minutes=15, start=start, end=start + 900,
                   tick=".01", step=".01", minimum=".01", target="100")
-    events = [(start, "market", market)]
+    events = index_seed(start, market["asset"]) + [(start, "market", market)]
     for second in range(56):
         now = start + second
         events.append((now, "reference", dict(asset="ETH", time=now, close=100 + second / 10)))
@@ -245,6 +251,8 @@ def test_snipe_chop_study_only_enters_on_fresh_aligned_index_trends(tmp_path):
                           tick=".01", step=".01", minimum="1", target="100")
             write(start, "market", market)
             bid, ask = (".34", ".35") if slug == "down" else (".65", ".66")
+            for t, kind, data in index_seed(start):
+                write(t, kind, data)
             for elapsed in range(46):
                 t = start + elapsed
                 if not (slug == "gap" and elapsed == 20 or slug == "stale" and elapsed > 30):
@@ -263,13 +271,37 @@ def test_snipe_chop_study_only_enters_on_fresh_aligned_index_trends(tmp_path):
     assert holdout["status"]["trend_filter"] == "insufficient_evidence"
     for scenario, report in holdout["scenarios"].items():
         arms = report["arms"]
-        assert arms["baseline"]["filled_entries"] == len(index_paths)
+        assert set(arms["baseline"]["net_by_market"]) == set(index_paths) - {"range", "stale"}
         assert arms["trend_filter"]["filled_entries"] == 2
         assert set(arms["trend_filter"]["net_by_market"]) == {"up", "down"}
         assert arms["baseline"]["reconciled"] and arms["trend_filter"]["reconciled"]
         filtered = [r for r in rows if r.get("scenario") == scenario and r.get("arm") == "trend_filter"
                     and r["kind"] == "submitted" and r["action"] == "buy"]
         assert {(r["side"], int(r["time"]) % 900) for r in filtered} == {("UP", 30), ("DOWN", 30)}
+
+
+def test_snipe_range_study_compares_legacy_entries_with_centered_and_offset_targets(tmp_path):
+    start = 1797350400
+    events = []
+    for slug, target in (("center", "100"), ("offset", "98")):
+        events.extend(index_seed(start))
+        events.append((start, "market", dict(slug=slug, asset="BTC", minutes=15, start=start,
+                                             end=start + 900, tick=".01", step=".01", minimum="1", target=target)))
+        for i in range(31):
+            t = start + i
+            events.append((t, "reference", dict(asset="BTC", time=t, close=100 + (-1) ** i)))
+            events.append((t, "book", dict(slug=slug, time=t, observed=t, open=True, source="REST",
+                                           bid=[[".65", "50"]], ask=[[".66", "50"]])))
+        events.append((start + 900, "settlement", dict(slug=slug, payout=1)))
+        start += 900
+    path = tmp_path / "range.jsonl"
+    path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in events))
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("snipe-range", session_pause=False)))
+    for scenario in result["partitions"]["holdout"]["scenarios"].values():
+        arms = scenario["arms"]
+        assert set(arms["baseline"]["net_by_market"]) == {"center", "offset"}
+        assert set(arms["range_filter"]["net_by_market"]) == {"offset"}
 
 
 def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_path):
@@ -282,6 +314,8 @@ def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_
         for slug, target in (("aligned", "3000"), ("opposed", "3100")):
             write(start, "market", dict(slug=slug, asset="ETH", minutes=15, start=start, end=start + 900,
                                         tick=".01", step=".01", minimum=".01", target=target))
+            for t, kind, data in index_seed(start, "ETH", 3000):
+                write(t, kind, data)
             for elapsed in range(66):
                 t = start + elapsed
                 write(t, "reference", dict(asset="ETH", time=t, close=3000 + elapsed))
@@ -414,14 +448,16 @@ def test_snipe_recovery_replay_two_stops_then_one_target(tmp_path):
         market = dict(slug=slug, asset="ETH", minutes=15, start=start, end=start + 900,
                       tick=".01", step=".01", minimum=".01", target="100")
         events.append((start, "market", market))
+        events.extend(index_seed(start, "ETH", 101))
         for second in range(50):
             now = start + second
+            events.append((now, "reference", dict(asset="ETH", time=now, close=101)))
             bid, ask = (".64", ".66") if second < 35 else ((".85", ".86") if i == 2 else (".61", ".63"))
             events.append((now, "book", dict(slug=slug, time=now, observed=now, open=True, source="REST",
                                              bid=[[bid, "100"]], ask=[[ask, "100"]])))
         events.append((start + 905, "settlement", dict(slug=slug, payout=int(i == 2))))
     path = tmp_path / "recovery.jsonl"
-    path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in sorted(events)))
+    path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in sorted(events, key=lambda row: row[0])))
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
                                 profile=Profile("snipe-recovery", session_pause=False)))
     for scenario in result["partitions"]["holdout"]["scenarios"].values():
