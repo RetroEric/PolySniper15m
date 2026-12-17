@@ -3943,6 +3943,10 @@ def test_late_trend_entry_requires_stable_confidence_inside_the_window(rig, mode
             signals = engine.signals if mode == "paper" else engine.funded_signals
             confidence = signals["BTC-15", "late_trend"]["confidence"]
             assert D(offer) < confidence
+            estimate = entry["late_trend_estimate"]
+            assert D(estimate["confidence"]) == confidence
+            assert D(estimate["break_even"]) >= D(offer)
+            assert D(estimate["edge"]) == confidence - D(estimate["break_even"])
             if offset == 2:
                 assert D(".85") < confidence < D(".95")
         else:
@@ -4036,6 +4040,7 @@ def test_funded_late_trend_rechecks_after_preview(rig, monkeypatch, change, reas
     (True, ".84", "depth", "Insufficient depth"),
     (True, ".84", "spread", "strategy spread limit"),
     (True, ".803", "preview fee", "After-fee edge"),
+    (False, ".803", "preview fee", None),
 ])
 def test_funded_late_trend_uses_session_spread_and_rechecks_optional_edge(rig, monkeypatch, edge_enabled, confidence, change, reason):
     engine, sdk, now = rig
@@ -4064,6 +4069,10 @@ def test_funded_late_trend_uses_session_spread_and_rechecks_optional_edge(rig, m
             [order] = engine.state("live")["orders"].values()
             assert sdk.sent == [order["id"]]
             assert ("edge_check" in order["decision"]) is edge_enabled
+            if change == "preview fee":
+                estimate = order["late_trend_estimate"]
+                assert D(estimate["break_even"]) == D(".78") + D(".02") / D(order["qty"])
+                assert D(estimate["edge"]) < D(".01")
         assert not engine.paper_late_trend_filter() and engine.spread == D(".02")
 
     asyncio.run(workflow())

@@ -10,7 +10,8 @@ from datetime import datetime
 from decimal import Decimal
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .engine import ACTIVE, ET, jsonify
+from .engine import ACTIVE, ET, LATE_TREND, jsonify
+from .late_trend import MIN_EDGE
 from .stats_log import INTERVAL, RETENTION, timing_summary
 from .venue import num
 
@@ -31,6 +32,12 @@ def select(record, fields):
 
 def export_order(order):
     result = select(order, ORDER)
+    if order.get("source") == LATE_TREND and order.get("action") == "buy":
+        signal = order.get("decision") or order.get("late_trend_sizing")
+        if isinstance(signal, dict):
+            result["late_trend_signal"] = select(signal, "time start_after confidence")
+        if isinstance(estimate := order.get("late_trend_estimate"), dict):
+            result["late_trend_estimate"] = select(estimate, "time start_after confidence break_even edge depth")
     if isinstance(plan := order.get("snipe_recovery"), dict):
         result["snipe_recovery"] = select(plan, "base deficit target_gain stressed_loss stop")
     if isinstance(context := order.get("snipe_range"), dict):
@@ -107,9 +114,12 @@ def read_snapshot(path, now, *, diagnostics=False):
 def round_scorecard(rows, orders, positions):
     rounds = {}
     buys = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    estimates = defaultdict(list)
     open_rounds = {(p["slug"], p.get("source")) for p in positions}
     for order in orders:
         if order["action"] == "buy" and num(order.get("filled", 0)) > 0:
+            if order.get("source") == LATE_TREND:
+                estimates[order["slug"]].append(order.get("late_trend_estimate"))
             buy = buys[order["slug"], order.get("source")]
             buy[0] += num(order["filled"])
             buy[1] += num(order.get("gross", 0)) + num(order.get("fees", 0))
@@ -129,6 +139,13 @@ def round_scorecard(rows, orders, positions):
             for key in (("overall", "all"), ("source", source), ("market", market),
                         ("source_market", f"{source}/{market}")):
                 groups[key].append(row)
+            if source == LATE_TREND:
+                band = "unknown"
+                if row["deployed"] is not None and len(estimates[slug]) == 1:
+                    estimate = estimates[slug][0]
+                    if estimate and estimate.get("edge") is not None:
+                        band = "at_least_1c" if num(estimate["edge"]) >= MIN_EDGE else "below_1c"
+                groups["late_trend_edge", band].append(row)
 
     def summarize_rounds(bucket):
         scores = performance(bucket)
@@ -239,6 +256,8 @@ def build(path, now, demo, revision):
         lines.extend(["## Reading the files", "",
                       "stats.json covers all retained ledger exits, including settlements. Partial exits count separately.",
                       "round_scorecard combines exit legs by strategy and round, excluding that strategy's open holdings.",
+                      "Late Trend signal is the original forecast. Estimate is the last validated limit plus fee comparison.",
+                      "The late_trend_edge breakdown needs one matched filled buy with an estimate. Other rounds are unknown.",
                       "Capital uses reconciled entry quantities, including buy fees. Rebate credits are unverified in this export.",
                       "Expired positions retain their original basis while funded settlement is pending.",
                       "Net already includes fees. Drawdown uses cumulative net by exit time from zero, excluding open risk.",

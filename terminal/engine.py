@@ -1192,18 +1192,26 @@ class Engine:
             depth = self.late_trend_entry_depth(order, book)
             if depth < num(market["minimum"]):
                 raise TradeError("Executable offer depth at the entry limit is below the market minimum")
-            if quantity > 0 and confidence <= (break_even := price + fee(quantity, price) / quantity):
-                raise TradeError(f"Estimated win chance must exceed {break_even:.2%} after rounded entry fees")
-            if session and session.late_trend_edge_filter and market_key(market) == late_trend.MARKET and quantity > 0:
-                if depth < quantity:
-                    raise TradeError("Insufficient depth at the entry limit for the checked size")
+            if quantity > 0:
+                entry_fee = fee(quantity, price)
+                required = price + entry_fee / quantity
+                if confidence <= required:
+                    raise TradeError(f"Estimated win chance must exceed {required:.2%} after rounded entry fees")
                 preview_fee = num(order.get("funded_preview_fee", 0))
-                break_even = price + max(preview_fee, fee(quantity, price)) / quantity
+                break_even = price + max(preview_fee, entry_fee) / quantity
                 edge = confidence - break_even
-                if edge < late_trend.MIN_EDGE:
-                    raise TradeError("After-fee edge is below 1¢ per contract")
-                if "decision" in order:
-                    order["decision"]["edge_check"] = {"confidence": confidence, "break_even": break_even, "edge": edge}
+                if session and session.late_trend_edge_filter and market_key(market) == late_trend.MARKET:
+                    if depth < quantity:
+                        raise TradeError("Insufficient depth at the entry limit for the checked size")
+                    if edge < late_trend.MIN_EDGE:
+                        raise TradeError("After-fee edge is below 1¢ per contract")
+                    if "decision" in order:
+                        order["decision"]["edge_check"] = {"confidence": confidence, "break_even": break_even, "edge": edge}
+                # Refresh at each validation, including the final pre-submit check.
+                order["late_trend_estimate"] = {
+                    "time": now, "start_after": starts_after, "confidence": str(confidence),
+                    "break_even": str(break_even), "edge": str(edge), "depth": str(depth),
+                }
         elif order["action"] == "buy" and order["source"] == SNIPE:
             self.validate_snipe_entry(order, market, book)
         if order["expiry"] <= now or order["expiry"] > market["end"]:

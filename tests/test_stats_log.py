@@ -115,7 +115,9 @@ def test_context_export_from_existing_ledger(tmp_path):
     live["account"] = secret
     live["events"] = [{"message": secret}]
     live["orders"][secret] = {"id": secret, "venue_id": secret, "message": secret, "state": "filled",
-                              "slug": "test-round", "action": "buy", "filled": "2"}
+                              "slug": "test-round", "action": "buy", "filled": "2", "source": "late_trend",
+                              "decision": dict(confidence=".92", private=secret),
+                              "late_trend_estimate": dict(edge=".01", private=secret)}
     live["positions"]["test-round"] = {"slug": "test-round", "qty": "2", "basis": "1", "end": now + 60, "private": secret}
     live["orders"]["blocked"] = dict(slug="test-round", action="sell", state="rejected", filled="0",
                                      dispatch_block="deadline", message=secret)
@@ -171,6 +173,10 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert any(json.loads(line).get("dispatch_block") == "deadline"
                    for line in archive.read("live/orders.ndjson").splitlines())
         assert len(archive.read("paper/exits.ndjson").splitlines()) == 4
+        entry = next(json.loads(line) for line in archive.read("live/orders.ndjson").splitlines()
+                     if json.loads(line)["action"] == "buy")
+        assert entry["late_trend_signal"] == {"confidence": ".92"}
+        assert entry["late_trend_estimate"] == {"edge": ".01"}
         assert not archive.read("live/exits.ndjson")
         assert json.loads(archive.read("live/positions.ndjson"))["qty"] == "2"
         assert stats["modes"]["live"]["entry_orders"]["with_fills"] == 1
@@ -271,3 +277,18 @@ def test_reconciliation_preserves_independent_lookup_results():
     row = asyncio.run(check_market(venue, "market", [], 1))
     assert row["quantity_check"] == "mismatch"
     assert row["open_orders_check"] == "unverified"
+
+
+def test_late_edge_bands_require_one_matched_buy_and_combine_partial_exits():
+    leg = dict(slug="round", key="BTC-15", source="late_trend", qty="1", time=1800000000, pnl=".1")
+    buy = dict(slug="round", action="buy", source="late_trend", filled="2", gross="1.70", fees=".02")
+
+    def bands(*orders):
+        return round_scorecard([leg, leg], orders, [])["breakdowns"]["late_trend_edge"]
+
+    matched = buy | {"late_trend_estimate": {"edge": ".01"}}
+    assert bands(matched, buy | {"filled": "0"})["at_least_1c"]["rounds"] == 1
+    assert bands(buy | {"late_trend_estimate": {"edge": ".009"}})["below_1c"]["wins"] == 1
+    assert bands(buy)["unknown"]["rounds"] == 1
+    half = matched | {"filled": "1"}
+    assert bands(half)["unknown"]["rounds"] == bands(half, half)["unknown"]["rounds"] == 1
