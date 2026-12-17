@@ -20,6 +20,8 @@ def test_update_checks_and_revision_specific_reminders(tmp_path, monkeypatch):
     source = updates.UpdateSource(tmp_path, tmp_path / "demo.sqlite")
     service = updates.Updates(source, installed=INSTALLED)
     checks = []
+    downloads = []
+    monkeypatch.setattr(source, "download", lambda installed, target: downloads.append((installed, target)))
     upstream = [TARGET]
     now = [10.0]
     monkeypatch.setattr(updates, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
@@ -30,6 +32,7 @@ def test_update_checks_and_revision_specific_reminders(tmp_path, monkeypatch):
     async def workflow():
         await service.check()
         assert service.status(engine)["notify"]
+        assert downloads == [(INSTALLED, TARGET)] and not engine.upgrade_pending
         service.dismiss(TARGET, "later")
         assert not service.status(engine)["notify"]
         now[0] += updates.INTERVAL - 1
@@ -44,6 +47,7 @@ def test_update_checks_and_revision_specific_reminders(tmp_path, monkeypatch):
         await service.check(manual=True)
         assert len(checks) == 3 and service.status(engine)["notify"]
         assert service.status(engine)["available"] == NEXT
+        assert downloads[-1] == (INSTALLED, NEXT)
         with pytest.raises(updates.UpdateError, match="current update"):
             service.dismiss(TARGET, "skip")
 
@@ -53,7 +57,7 @@ def test_update_checks_and_revision_specific_reminders(tmp_path, monkeypatch):
         engine.ledger.conn.close()
 
 
-def test_upgrade_preserves_open_and_unsettled_positions_but_waits_for_orders(tmp_path, monkeypatch):
+def test_upgrade_waits_for_orders_open_positions_and_hidden_settlements(tmp_path, monkeypatch):
     db = tmp_path / "demo.sqlite"
     source = updates.UpdateSource(tmp_path, db)
     service = updates.Updates(source, installed=INSTALLED)
@@ -62,7 +66,7 @@ def test_upgrade_preserves_open_and_unsettled_positions_but_waits_for_orders(tmp
     password = "test update passphrase"
     salt = bytes(16)
     credentials = {"salt": salt.hex(), "hash": auth.password_hash(password, salt).hex()}
-    engine.state("paper")["positions"] = {"paper-round": {"end": 0, "display_hidden": True}}
+    engine.state("paper")["positions"] = {"paper-round": {"end": 0, "hidden_pending": True}}
     engine.state("live")["positions"] = {"open-round": {"end": 4102444800}}
     engine.state("paper")["orders"] = {"pending": {"state": "working", "slug": "paper-round"}}
     engine.state("live")["orders"] = {"uncertain": {"state": "uncertain", "slug": "funded-round"}}
@@ -120,7 +124,13 @@ def test_upgrade_preserves_open_and_unsettled_positions_but_waits_for_orders(tmp
             assert (await client.get("/api/updates")).json()["phase"] == "waiting"
             async with engine.lock:
                 engine.state("live")["orders"]["uncertain"]["state"] = "canceled"
-                for mode in ("paper", "live"):
+            # Let the worker inspect each blocker independently.
+            for mode in ("live", "paper"):
+                await asyncio.sleep(1.1)
+                assert service.phase == "waiting" and not prepared and not releases
+                async with engine.lock:
+                    engine.state(mode)["positions"].clear()
+                    engine.state(mode)["blotter"].append({"fixture": "settled"})
                     engine.ledger.save(mode)
             await asyncio.wait_for(service.job, timeout=3)
             assert prepared == [(INSTALLED, TARGET)] and releases == [tmp_path / "candidate"]
@@ -134,8 +144,9 @@ def test_upgrade_preserves_open_and_unsettled_positions_but_waits_for_orders(tmp
 
     reopened = Ledger(db)
     try:
-        assert reopened.data["paper"]["positions"] == {"paper-round": {"end": 0, "display_hidden": True}}
-        assert reopened.data["live"]["positions"] == {"open-round": {"end": 4102444800}}
+        for mode in ("paper", "live"):
+            assert not reopened.data[mode]["positions"]
+            assert reopened.data[mode]["blotter"][-1] == {"fixture": "settled"}
     finally:
         reopened.conn.close()
 
@@ -186,6 +197,11 @@ def test_prepare_uses_committed_source_and_backs_up_the_original_ledger(tmp_path
     try:
         assert source.latest_revision() == after
         assert not source.already_contains(before, after)
+        service = updates.Updates(source, installed=before)
+        asyncio.run(service.check())
+        assert service.available == after and not commands and not source.home.exists()
+        assert init_git(clone, "for-each-ref", "--format=%(objectname)", "refs/polysniper/updates") == after
+        repo.rename(tmp_path / "offline")
         release = source.prepare(before, after)
         assert source.already_contains(after, before)
         assert (release / "code.txt").read_text() == "approved revision"
@@ -275,3 +291,84 @@ def test_pre_upgrade_crash_preserves_reserves_settings_and_history(tmp_path):
             assert not engine.live_armed and engine.automation is None
         finally:
             ledger.conn.close()
+
+
+def test_failed_download_retries_without_pausing_or_offering_install(tmp_path, monkeypatch):
+    source = updates.UpdateSource(tmp_path, tmp_path / "demo.sqlite")
+    service = updates.Updates(source, installed=INSTALLED)
+    engine = SimpleNamespace(upgrade_pending=False)
+    attempts = []
+    now = [100]
+    monkeypatch.setattr(updates, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    monkeypatch.setattr(source, "latest_revision", lambda: TARGET)
+    monkeypatch.setattr(source, "already_contains", lambda *_: False)
+
+    def download(installed, target):
+        attempts.append(target)
+        if len(attempts) == 1:
+            raise updates.UpdateError("Download failed")
+
+    monkeypatch.setattr(source, "download", download)
+
+    async def workflow():
+        await service.check()
+        assert service.check_error == "Download failed"
+        assert not service.status(engine)["notify"]
+        with pytest.raises(updates.UpdateError, match="Check again"):
+            service.start(engine, TARGET, None)
+        now[0] += updates.RETRY_INTERVAL - 1
+        await service.check()
+        assert attempts == [TARGET]
+        now[0] += 1
+        await service.check()
+        assert attempts == [TARGET, TARGET] and service.available == TARGET
+        assert not service.check_error and not engine.upgrade_pending and service.job is None
+        async with service.check_lock:
+            with pytest.raises(updates.UpdateError, match="Wait"):
+                service.start(engine, TARGET, None)
+
+    asyncio.run(workflow())
+
+
+def test_upgrade_rechecks_exposure_and_journal_before_restart(tmp_path, monkeypatch):
+    source = updates.UpdateSource(tmp_path, tmp_path / "demo.sqlite")
+    service = updates.Updates(source, installed=INSTALLED)
+    service.available = TARGET
+    engine = Engine(Ledger(source.db), feeds.DemoVenue(), demo=True)
+    releases = []
+
+    async def restart(engine, release):
+        releases.append(release)
+
+    async def workflow():
+        loop = asyncio.get_running_loop()
+        appeared = asyncio.Event()
+
+        def late_fill():
+            engine.state("live")["positions"]["late"] = {"end": 0}
+            appeared.set()
+
+        def prepare(installed, revision):
+            loop.call_soon_threadsafe(late_fill)
+            return tmp_path
+
+        monkeypatch.setattr(source, "prepare", prepare)
+        service.start(engine, TARGET, restart)
+        await asyncio.wait_for(appeared.wait(), timeout=2)
+        async with asyncio.timeout(2):
+            while service.phase == "preparing":
+                await asyncio.sleep(0.01)
+        assert service.phase == "waiting" and not releases and engine.upgrade_pending
+        await service.check(manual=True)
+        assert service.available == TARGET
+        async with engine.lock:
+            engine.state("live")["positions"].clear()
+            engine.ledger.funded_save_failed = True
+        await asyncio.wait_for(service.job, timeout=3)
+        assert service.phase == "failed" and "journal" in service.failure
+        assert not engine.upgrade_pending and not releases
+
+    try:
+        asyncio.run(workflow())
+    finally:
+        engine.ledger.conn.close()

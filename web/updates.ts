@@ -44,21 +44,21 @@ export function setupUpdates(
       ? `Installed ${shorten(status.installed)} · Available ${shorten(available)}` : '';
     let heading = 'Software updates';
     let detail = versions;
-    let summary = status?.checking || !status ? 'Checking GitHub…' :
-      status.check_error || (available ? 'A new version of PolySniper15m is available.' : 'PolySniper15m is up to date.');
+    let summary = status?.checking || !status ? 'Checking GitHub and downloading any update…' :
+      status.check_error || (available ? 'Choose Start Upgrade to pause new entries.' : 'PolySniper15m is up to date.');
 
-    if (available && !busy()) {
-      heading = 'Update available';
-      detail += ' Open and unsettled positions are preserved. Automated exits are unavailable during restart. Paper bots and funded automation restart paused.';
+    if (available && !busy() && !status?.checking) {
+      heading = 'Update downloaded';
+      detail += ' The upgrade waits for all Paper and Funded orders and positions to clear, including pending settlements. Paper bots and funded automation restart paused.';
     }
     if (waiting) {
-      heading = 'Waiting for orders';
-      summary = 'New entries are paused. The upgrade starts automatically once all active or unresolved orders clear. Positions can stay open.';
+      heading = 'Waiting for trades to finish';
+      summary = 'New entries are paused. Exits and settlements continue. The upgrade starts automatically once all orders and positions clear.';
       const counts = (['paper', 'live'] as const).map(mode => {
         const exposure = status?.blockers[mode];
         return exposure && `${mode === 'paper' ? 'Paper' : 'Funded'} · ${exposure.positions} open or unsettled, ${exposure.orders} active or unresolved orders`;
       }).filter(Boolean);
-      detail = counts.join(' | ') + ' You can return to the terminal to review working orders.';
+      detail = counts.join(' | ') + ' Back to trades keeps the upgrade queued. Cancel upgrade removes the entry pause.';
     } else if (status?.phase === 'preparing') {
       heading = 'Preparing upgrade';
       summary = 'Building the new version and backing up the trade ledger. The worker will restart and sign you out.';
@@ -71,7 +71,7 @@ export function setupUpdates(
     get('updates-status').textContent = summary;
     get('updates-detail').textContent = detail;
     check.textContent = busy() ? 'Upgrade progress' : 'Check for Updates';
-    start.hidden = skip.hidden = remind.hidden = !available || busy();
+    start.hidden = skip.hidden = remind.hidden = !available || busy() || !!status?.checking;
     cancel.hidden = back.hidden = !waiting;
     for (const button of [start, skip, remind, cancel]) button.disabled = acting;
   }
@@ -94,7 +94,7 @@ export function setupUpdates(
     showError(next.failure || '');
     if (!next.notify) dismissed = '';
     if (next.phase === 'restarting') void reconnect();
-    if (next.notify && next.available !== dismissed && !busy() && !document.querySelector('dialog[open]')) {
+    if (!next.checking && next.notify && next.available !== dismissed && !busy() && !document.querySelector('dialog[open]')) {
       dialog.showModal();
     }
   }
@@ -119,7 +119,7 @@ export function setupUpdates(
     requestNumber++;
     showError('');
     render();
-    if (path === 'check') get('updates-status').textContent = 'Checking GitHub…';
+    if (path === 'check') get('updates-status').textContent = 'Checking GitHub and downloading any update…';
     try {
       receive(await api<Status>(`/api/updates/${path}`, body));
       if (path === 'notice') dialog.close();

@@ -17,6 +17,7 @@ from contextlib import closing
 from pathlib import Path
 
 INTERVAL = 24 * 60 * 60
+RETRY_INTERVAL = 15 * 60
 REPOSITORY = re.compile(
     r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)RetroEric/PolySniper15m(?:\.git)?",
     re.IGNORECASE,
@@ -177,13 +178,22 @@ class UpdateSource:
             return False
         return True
 
-    def prepare(self, installed, target):
-        self.ensure_home()
+    def download(self, installed, target):
+        # Pin the fetched objects against Git garbage collection without changing HEAD
+        # or running any code from the candidate before the operator opts in.
+        key = hashlib.sha256(os.fsencode(self.db)).hexdigest()[:16]
+        ref = f"refs/polysniper/updates/{key}"
         url = self.remote()
         self.git("fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", url, target,
                  failure="Git could not download this revision. Check the server’s GitHub credentials.", timeout=120)
         self.git("merge-base", "--is-ancestor", installed, target,
                  failure="GitHub main does not advance the installed revision. Review the checkout history before upgrading.")
+        self.git("update-ref", ref, target, failure="Could not retain the downloaded update in the Git clone.")
+
+    def prepare(self, installed, target):
+        self.ensure_home()
+        self.git("merge-base", "--is-ancestor", installed, target,
+                 failure="The downloaded update is unavailable or invalid. Check for updates again.")
         release = Path(tempfile.mkdtemp(prefix=f"{target}-", dir=self.home))
         try:
             with tempfile.TemporaryFile() as archive:
@@ -253,12 +263,18 @@ class Updates:
             "blockers": self.blockers(engine) if self.phase == "waiting" else {},
         }
 
+    def check_delay(self):
+        interval = RETRY_INTERVAL if self.check_error else INTERVAL
+        return interval - (time.monotonic() - self.last_attempt)
+
     async def check(self, *, manual=False):
+        if self.phase in {"waiting", "preparing", "restarting"}:
+            return
         if self.check_lock.locked():
             async with self.check_lock:
                 return
         async with self.check_lock:
-            if not manual and time.monotonic() - self.last_attempt < INTERVAL:
+            if not manual and self.check_delay() > 0:
                 return
             self.last_attempt = time.monotonic()
             try:
@@ -266,7 +282,11 @@ class Updates:
                     self.installed = await asyncio.to_thread(self.source.original_revision)
                 latest = await asyncio.to_thread(self.source.latest_revision)
                 contained = await asyncio.to_thread(self.source.already_contains, self.installed, latest)
+                if not contained:
+                    await asyncio.to_thread(self.source.download, self.installed, latest)
                 self.available = None if contained else latest
+                self.failure = None
+                self.phase = "idle"
                 self.check_error = None
                 self.checked_at = time.time()
             except (UpdateError, OSError, ValueError) as exc:
@@ -276,7 +296,8 @@ class Updates:
     async def monitor(self):
         while True:
             await self.check()
-            await asyncio.sleep(max(1, INTERVAL - (time.monotonic() - self.last_attempt)))
+            # Manual checks can move the retry deadline while the monitor sleeps.
+            await asyncio.sleep(60)
 
     def dismiss(self, revision, choice):
         if revision != self.available:
@@ -294,6 +315,8 @@ class Updates:
     def start(self, engine, revision, restart):
         if self.phase in {"waiting", "preparing", "restarting"}:
             raise UpdateError("An upgrade is already in progress.")
+        if self.check_lock.locked():
+            raise UpdateError("Wait for the current update check to finish.")
         if revision != self.available or self.installed is None:
             raise UpdateError("Check again to find the current update.")
         self.phase, self.failure = "waiting", None
@@ -302,7 +325,7 @@ class Updates:
 
     def cancel(self, engine):
         if self.phase != "waiting":
-            raise UpdateError("An upgrade can be canceled while it is waiting for orders.")
+            raise UpdateError("An upgrade can be canceled while waiting for trades to finish.")
         self.job.cancel()
         self.phase = "idle"
         engine.upgrade_pending = False
@@ -312,7 +335,9 @@ class Updates:
             release = None
             while True:
                 async with engine.lock:
-                    if any(counts["orders"] for counts in self.blockers(engine).values()):
+                    if engine.ledger.funded_save_failed:
+                        raise UpdateError("Funded journal write failed. Review and reconcile before upgrading.")
+                    if any(counts["positions"] or counts["orders"] for counts in self.blockers(engine).values()):
                         self.phase = "waiting"
                     elif release is None:
                         self.phase = "preparing"
