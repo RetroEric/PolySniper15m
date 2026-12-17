@@ -24,7 +24,7 @@ from terminal.engine import (
     SNIPE_CLOSE_BUFFER,
     SNIPE_ENTRY_DELAY,
     SNIPE_FAST_PRICE,
-    SNIPE_PAPER_TEST_BUDGET,
+    SNIPE_TEST_BUDGET,
     SNIPE_REVERSAL_PRICE,
     SNIPE_SCALE_LOSS_LIMIT,
     SNIPE_SCALE_SPREAD,
@@ -56,6 +56,7 @@ PROFILES = {
     "snipe-scale": ("baseline", "larger_entry", "scale_in"),
     "snipe-recovery": ("baseline", "fixed_stop", "recovery"),
     "snipe-chop": ("baseline", "trend_filter"),
+    "snipe-edge": ("baseline", "fee_edge"),
     "snipe-hypervisor": ("baseline", "hypervisor_stop"),
     "schedule": ("baseline", LATE_TREND, SNIPE),
 }
@@ -180,12 +181,14 @@ class StudyEngine(Engine):
             self.state("paper")["snipe_recovery"] = True
         if arm == "trend_filter":
             self.state("paper")["snipe_trend"] = True
+        if profile.name == "snipe-edge" and arm == "fee_edge":
+            self.state("paper")["snipe_edge_filter"] = True
         if arm == "runner":
             # A retained position consumes risk capacity. Let each arm size its own entries.
             self.state("paper")["snipe_runner"] = True
         if profile.name == "snipe-scale":
             # The larger single entry and staged buys have the same maximum round cost.
-            first = min(profile.budget, SNIPE_PAPER_TEST_BUDGET)
+            first = min(profile.budget, SNIPE_TEST_BUDGET)
             self.spread = min(profile.spread, SNIPE_SCALE_SPREAD)
             self.state("paper").update(snipe_scale=arm == "scale_in",
                                        per_buy_limit=first * D("1.5") if arm == "larger_entry" else first,
@@ -283,8 +286,8 @@ class StudyEngine(Engine):
             return self.limits.combined
         return super().exposure_limit(mode)
 
-    def snipe_recovery_deficit(self, key):
-        return D(0) if self.arm == "fixed_stop" else super().snipe_recovery_deficit(key)
+    def snipe_recovery_deficit(self, key, mode="paper"):
+        return D(0) if self.arm == "fixed_stop" else super().snipe_recovery_deficit(key, mode)
 
     def draft_strategy_entry(self, mode, slug, name, side, budget, price, exits, *, risk_plan=None):
         if self.profile.name != "late-trend" and name == SNIPE and risk_plan is None:
@@ -391,7 +394,7 @@ class StudyEngine(Engine):
                     self.paused.add(today)
                     reason = "session_loss_pause"
             history = self.reference[self.markets[slug]["asset"]]
-            edge = None
+            edge = order.get("snipe_edge")
             if self.profile.name == "late-trend-edge":
                 market = self.markets[slug]
                 forecast = self.late_trend_confidence(market, book, "UP", now)

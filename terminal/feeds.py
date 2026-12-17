@@ -176,8 +176,10 @@ async def record_settlements(engine, *, research_venue=None):
     now = engine.clock()
     journal = engine.ledger.late_trend
     research_due = journal.due(now) if engine.late_trend_journal else []
-    if engine.knn:
-        for slug in engine.knn.pending(now):
+    for model in (engine.knn, engine.live_knn):
+        if not model:
+            continue
+        for slug in model.pending(now):
             if now >= engine.settlement_attempts.get(("knn", slug), 0):
                 research_due.append(slug)
                 engine.settlement_attempts["knn", slug] = now + 60

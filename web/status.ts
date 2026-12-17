@@ -211,8 +211,8 @@ function draw(id: string, data: Point[], start: number, end: number, step: boole
   max += pad;
   const py = (amount: number) => bottom - (bottom - top) * (amount - min) / (max - min);
   context.font = '10px Menlo, monospace';
-  context.fillStyle = '#9caabd';
-  context.strokeStyle = '#26313f';
+  context.fillStyle = '#b3abc9';
+  context.strokeStyle = '#322a46';
   for (let i = 0; i < 4; i++) {
     const value = min + (max - min) * i / 3;
     const y = py(value);
@@ -235,7 +235,7 @@ function draw(id: string, data: Point[], start: number, end: number, step: boole
   context.rect(left, 0, right - left, bottom + 4);
   context.clip();
   if (!step) {
-    context.fillStyle = '#f4af6330';
+    context.fillStyle = '#69eaff30';
     for (const point of data) {
       if (point.worker_ok === 0 && point.bucket !== undefined) {
         const offset = point.bucket * 300;
@@ -243,7 +243,7 @@ function draw(id: string, data: Point[], start: number, end: number, step: boole
       }
     }
   }
-  context.strokeStyle = step ? '#75e0b3' : '#f4af63';
+  context.strokeStyle = step ? '#42f5bf' : '#69eaff';
   context.fillStyle = context.strokeStyle;
   context.lineWidth = 1.7;
   let previous: Point | null = null;

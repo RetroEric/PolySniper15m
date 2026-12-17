@@ -73,19 +73,19 @@ def page(title, content, message=""):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
 <style>
-:root {{ color-scheme: dark; background: #0d1116; color: #edf1f6; font: 16px/1.5 system-ui, sans-serif; }}
+:root {{ color-scheme: dark; background: #000000; color: #f7f5ff; font: 16px/1.5 system-ui, sans-serif; }}
 * {{ box-sizing: border-box; }}
 main {{ width: min(36rem, calc(100% - 2rem)); margin: clamp(1rem, 9vh, 6rem) auto;
-  padding: clamp(1.25rem, 5vw, 2.25rem); border: 1px solid #303b48; border-radius: 1rem; background: #151c24; }}
+  padding: clamp(1.25rem, 5vw, 2.25rem); border: 1px solid #322a46; border-radius: 1rem; background: #09080f; }}
 h1 {{ font-size: clamp(1.45rem, 5vw, 2rem); line-height: 1.15; margin: 0 0 1rem; }}
-p, ol {{ color: #becbd9; }} ol {{ padding-left: 1.4rem; }} li + li {{ margin-top: .35rem; }}
+p, ol {{ color: #c7bfda; }} ol {{ padding-left: 1.4rem; }} li + li {{ margin-top: .35rem; }}
 label, input {{ display: block; }} label {{ font-weight: 600; }}
 input:not([type=hidden]) {{ width: 100%; margin: .35rem 0 1rem; padding: .65rem .8rem; font: inherit;
-  border: 1px solid #59697a; border-radius: .45rem; background: #0d1116; color: inherit; }}
-button {{ padding: .65rem 1rem; border: 0; border-radius: .45rem; background: #8ce6cb; color: #102920;
+  border: 1px solid #574b71; border-radius: .45rem; background: #000000; color: inherit; }}
+button {{ padding: .65rem 1rem; border: 0; border-radius: .45rem; background: #69eaff; color: #050711;
   font: inherit; font-weight: 700; cursor: pointer; }}
-button.secondary {{ background: #263545; color: inherit; }}
-a {{ color: #9debd3; }} :focus-visible {{ outline: 2px solid #9debd3; outline-offset: 3px; }}
+button.secondary {{ background: #30214d; color: inherit; }}
+a {{ color: #69eaff; }} :focus-visible {{ outline: 2px solid #69eaff; outline-offset: 3px; }}
 .notice {{ padding: .75rem; border-radius: .45rem; background: #46282c; color: #ffdddf; }}
 </style></head><body><main><h1>{title}</h1>{notice}{content}</main></body></html>"""
 

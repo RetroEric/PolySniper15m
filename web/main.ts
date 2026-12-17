@@ -45,7 +45,7 @@ type LateTrendCheckpoint = LateTrendDecision & {
   paper_order: Pick<Order, 'side' | 'state' | 'filled' | 'qty' | 'limit' | 'submitted_at'> | null;
 };
 type FundedAutomation = { active: false; reason: string } | {
-  active: true; schedule?: DailySchedule | null; scheduled?: Strategy | null; reason: string; markets: string[]; strategies: Strategy[];
+  active: true; tests?: string[]; knn_margin?: Cash | null; schedule?: DailySchedule | null; scheduled?: Strategy | null; reason: string; markets: string[]; strategies: Strategy[];
   budget: Cash; max_orders: number | null; attempts: number; expires: number | null;
   max_spread?: Cash; late_trend_edge_filter?: boolean;
   late_trend_percent: Cash;
@@ -55,6 +55,7 @@ type FundedAutomation = { active: false; reason: string } | {
   hypervisor_cap?: boolean; hypervisor_reference_balance?: Cash | null;
 };
 type State = {
+  funded_tests?: string[];
   now: number; mode: Mode; key: string; demo: boolean; market: Market | null; markets: Record<string, Market | null>;
   book: { age: number; source: string; volume: Cash; fresh: boolean } | null;
   depth: Record<Side, { buy: Level[]; sell: Level[] }>; candles: Candle[];
@@ -92,6 +93,7 @@ type State = {
   paper_late_trend_slow_reversal?: boolean;
   paper_snipe_recovery?: boolean;
   paper_snipe_trend?: boolean;
+  paper_snipe_edge_filter?: boolean;
   paper_snipe_runner?: boolean;
   paper_snipe_scale?: boolean;
   paper_late_trend_momentum?: boolean;
@@ -184,6 +186,7 @@ const paperStrategyTests = [
   { id: 'paper-snipe-recovery', field: 'paper_snipe_recovery', label: 'Snipe recovery sizing' },
   { id: 'paper-snipe-scale', field: 'paper_snipe_scale', label: 'Snipe scale-in test' },
   { id: 'paper-snipe-trend', field: 'paper_snipe_trend', label: 'Snipe trend filter' },
+  { id: 'paper-snipe-edge-filter', field: 'paper_snipe_edge_filter', label: 'Snipe after-fee filter' },
   { id: 'paper-snipe-runner', field: 'paper_snipe_runner', label: 'Snipe runner test' },
   { id: 'paper-late-trend-momentum', field: 'paper_late_trend_momentum', label: 'Late Trend momentum test' },
   { id: 'paper-late-trend-hedge', field: 'paper_late_trend_hedge', label: 'Late Trend partial hedge' },
@@ -205,20 +208,20 @@ const manualDesk = setupManualDesk({
 
 const chart = createChart($('chart'), {
   autoSize: true,
-  layout: { background: { type: ColorType.Solid, color: '#121820' }, textColor: '#a3b2c4', fontFamily: 'Menlo, monospace', fontSize: 11, attributionLogo: true },
-  grid: { vertLines: { color: '#202a36' }, horzLines: { color: '#202a36' } },
-  rightPriceScale: { borderColor: '#2b3746', scaleMargins: { top: 0.1, bottom: 0.12 } },
-  timeScale: { borderColor: '#2b3746', timeVisible: true, secondsVisible: true, rightOffset: 4,
+  layout: { background: { type: ColorType.Solid, color: '#09080f' }, textColor: '#b3abc9', fontFamily: 'Menlo, monospace', fontSize: 11, attributionLogo: true },
+  grid: { vertLines: { color: '#231e32' }, horzLines: { color: '#231e32' } },
+  rightPriceScale: { borderColor: '#322a46', scaleMargins: { top: 0.1, bottom: 0.12 } },
+  timeScale: { borderColor: '#322a46', timeVisible: true, secondsVisible: true, rightOffset: 4,
     tickMarkFormatter: (stamp: number) => time(stamp) },
   localization: { timeFormatter: (stamp: number) => `${time(stamp)} ET` },
-  crosshair: { mode: CrosshairMode.Normal, vertLine: { labelBackgroundColor: '#344355' }, horzLine: { labelBackgroundColor: '#344355' } },
+  crosshair: { mode: CrosshairMode.Normal, vertLine: { labelBackgroundColor: '#493460' }, horzLine: { labelBackgroundColor: '#493460' } },
 });
 const candleSeries = chart.addSeries(CandlestickSeries, {
-  upColor: '#65d4a7', downColor: '#f58492', borderVisible: false, wickUpColor: '#65d4a7', wickDownColor: '#f58492',
+  upColor: '#42f5bf', downColor: '#ff6196', borderVisible: false, wickUpColor: '#42f5bf', wickDownColor: '#ff6196',
   priceLineVisible: false, lastValueVisible: true,
 });
 const lineSeries = chart.addSeries(AreaSeries, {
-  lineColor: '#f4af63', topColor: '#f4af6340', bottomColor: '#f4af6303', lineWidth: 2,
+  lineColor: '#69eaff', topColor: '#69eaff40', bottomColor: '#69eaff03', lineWidth: 2,
   priceLineVisible: false, lastValueVisible: true, visible: false,
 });
 
@@ -459,7 +462,7 @@ function renderChart() {
     if (market?.target != null) {
       priceLineSeries = selectedChart === 'candles' ? candleSeries : lineSeries;
       priceLine = priceLineSeries.createPriceLine({
-        price: Number(market.target), color: '#f4af63', lineWidth: 1, lineStyle: LineStyle.Dashed,
+        price: Number(market.target), color: '#69eaff', lineWidth: 1, lineStyle: LineStyle.Dashed,
         axisLabelVisible: true, title: 'TO BEAT',
       });
     }
@@ -603,29 +606,37 @@ function renderPositions() {
   const fingerprint = JSON.stringify([positions.map(({ mark: _mark, exit_bid, volatility, ...position }) => ({
     ...position, exitReady: exit_bid != null, volatility: volatility && [volatility.status, volatility.reason],
   })), state?.market?.slug, state?.book?.fresh]);
-  if (fingerprint === positionFingerprint) {
-    for (const value of document.querySelectorAll<HTMLElement>('[data-position-mark]')) {
-      const position = positions.find(item => item.slug === value.dataset.positionMark);
-      if (position) value.textContent = position.mark == null ? 'Mark unavailable' : difference(Number(position.mark) - Number(position.basis));
-    }
-    return;
+  if (fingerprint !== positionFingerprint) {
+    positionFingerprint = fingerprint;
+    $('positions').innerHTML = !positions.length ? empty(state ? 'No open positions.' : 'Waiting for position data…') : positions.map(position => {
+      const selectable = position.key === 'BTC-15' || position.key === 'ETH-15';
+      const working = !position.pending && (selectable
+        ? state?.market?.slug === position.slug && Boolean(state.book?.fresh) : position.exit_bid != null);
+      const rugStatus = position.late_trend_rug_test && !position.pending
+        ? `<small>${position.rug_cashout_at != null ? 'Rug cash-out triggered' : 'Rug cash-out test armed'}</small>` : '';
+      const v = position.volatility;
+      const volatilityStatus = v && !position.pending ? `<small>Volatility · ${clean(v.status)} · ${clean(v.reason)}</small>` : '';
+      const settlement = position.settlement;
+      const settlementDetail = settlement ? `<small>${clean(settlement.detail)}</small>` : '';
+      const positionStatus = position.pending ? clean(settlement?.status || 'Awaiting settlement')
+        : `<span data-position-mark="${clean(position.slug)}"></span>`;
+      return `<div class="position-row">
+        <div class="position-info">
+          <div class="position-title"><b>${clean(position.key)} · ${clean(position.side)}</b>${positionStatus}</div>
+          <small>${qty(position.qty)} contracts</small>${settlementDetail}${rugStatus}${volatilityStatus}
+        </div>
+        <div class="position-actions">${position.pending ? '' : working ? `<button class="secondary" data-exit="0.5" data-position="${clean(position.slug)}">Half</button><button class="secondary" data-exit="1" data-position="${clean(position.slug)}">Cash-out</button><button class="secondary" data-sell-limit="${clean(position.slug)}">Limit</button>` : selectable ? `<button class="secondary" data-open="${clean(position.key)}">Open market</button>` : ''}</div></div>`;
+    }).join('');
   }
-  positionFingerprint = fingerprint;
-  $('positions').innerHTML = !positions.length ? empty(state ? 'No open positions.' : 'Waiting for position data…') : positions.map(position => {
-    const selectable = position.key === 'BTC-15' || position.key === 'ETH-15';
-    const working = !position.pending && (selectable
-      ? state?.market?.slug === position.slug && Boolean(state.book?.fresh) : position.exit_bid != null);
-    const pnl = position.mark == null ? null : Number(position.mark) - Number(position.basis);
-    const rugStatus = position.late_trend_rug_test && !position.pending
-      ? `<small>${position.rug_cashout_at != null ? 'Rug cash-out triggered' : 'Rug cash-out test armed'}</small>` : '';
-    const v = position.volatility;
-    const volatilityStatus = v && !position.pending ? `<small>Volatility · ${clean(v.status)} · ${clean(v.reason)}</small>` : '';
-    const settlement = position.settlement;
-    const settlementDetail = settlement ? `<small>${clean(settlement.detail)}</small>` : '';
-    const positionStatus = position.pending ? clean(settlement?.status || 'Awaiting settlement')
-      : `<span data-position-mark="${clean(position.slug)}">${pnl == null ? 'Mark unavailable' : difference(pnl)}</span>`;
-    return `<div class="position-row"><div><b class="${position.side === 'UP' ? 'up-text' : 'down-text'}">${clean(position.key)} · ${clean(position.side)}</b><small>${qty(position.qty)} contracts · ${positionStatus}</small>${settlementDetail}${rugStatus}${volatilityStatus}</div><div>${position.pending ? '' : working ? `<button class="secondary" data-exit="0.5" data-position="${clean(position.slug)}">Half</button><button class="secondary" data-exit="1" data-position="${clean(position.slug)}">Cash-out</button><button class="secondary" data-sell-limit="${clean(position.slug)}">Limit</button>` : selectable ? `<button class="secondary" data-open="${clean(position.key)}">Open market</button>` : ''}</div></div>`;
-  }).join('');
+
+  // Quote-only ticks must update both the value and its color without replacing focused buttons.
+  for (const value of $('positions').querySelectorAll<HTMLElement>('[data-position-mark]')) {
+    const position = positions.find(item => item.slug === value.dataset.positionMark);
+    const pnl = position?.mark == null || position.basis == null ? null : Number(position.mark) - Number(position.basis);
+    const result = Number.isFinite(pnl) ? pnl : null;
+    value.textContent = result == null ? 'Mark unavailable' : difference(result);
+    value.closest('.position-row')!.className = `position-row ${tone(result)}`;
+  }
 }
 
 let savingHypervisor = false;
@@ -739,14 +750,12 @@ $('save-cycle').addEventListener('click', () => {
 function renderSignals() {
   renderMarketChaos();
   if (!$('fgi-filter-form').contains(document.activeElement)) {
-    $<HTMLSelectElement>('fgi-filter-mode').value = state?.fgi_filter?.enabled ? 'block' : state?.fgi_filter?.observe && mode === 'paper' ? 'observe' : 'off';
+    $<HTMLSelectElement>('fgi-filter-mode').value = state?.fgi_filter?.enabled ? 'block' : state?.fgi_filter?.observe ? 'observe' : 'off';
     input('fgi-filter-threshold').value = String(state?.fgi_filter?.threshold ?? 15);
   }
-  const fgiMode = $<HTMLSelectElement>('fgi-filter-mode');
-  fgiMode.options[1].disabled = mode !== 'paper';
   const rows = state?.fgi_observations ?? [];
-  $('fgi-observations').innerHTML = mode === 'paper' && rows.length
-    ? `<p>Observed Paper exits, after entry and exit fees. Partial exits count separately; drawdown follows closed exits within each group. Results are actual, not a replay of skipped trades. Weak trend means the 15-second reference change was flat or negative.</p>${table(['MARKET', 'STRATEGY', 'SIDE', 'WOULD BLOCK', 'WEAK TREND', 'EXITS', 'WIN %', 'NET P&L', 'FEES', 'DRAWDOWN'], rows.map(row => [clean(row.market), clean(row.strategy), clean(row.side), row.would_block == null ? 'Unknown' : row.would_block ? 'Yes' : 'No', row.weak_trend == null ? 'Unknown' : row.weak_trend ? 'Yes' : 'No', String(row.exits), `${Math.round(100 * row.wins / row.exits)}%`, money(row.pnl), money(row.fees), money(row.drawdown)]))}` : '';
+  $('fgi-observations').innerHTML = rows.length
+    ? `<p>Observed ${mode === 'paper' ? 'Paper' : 'Funded'} exits, after entry and exit fees. Partial exits count separately; drawdown follows closed exits within each group. Results are actual, not a replay of skipped trades. Weak trend means the 15-second reference change was flat or negative.</p>${table(['MARKET', 'STRATEGY', 'SIDE', 'WOULD BLOCK', 'WEAK TREND', 'EXITS', 'WIN %', 'NET P&L', 'FEES', 'DRAWDOWN'], rows.map(row => [clean(row.market), clean(row.strategy), clean(row.side), row.would_block == null ? 'Unknown' : row.would_block ? 'Yes' : 'No', row.weak_trend == null ? 'Unknown' : row.weak_trend ? 'Yes' : 'No', String(row.exits), `${Math.round(100 * row.wins / row.exits)}%`, money(row.pnl), money(row.fees), money(row.drawdown)]))}` : '';
   const fgi = state?.fgi_feed;
   text('fgi-filter-status', `CoinGecko: ${fgi?.status ?? 'Unavailable'}${fgi?.data ? ` · ${fgi.data.value}/100` : ''} · ${mode === 'paper' ? 'Paper' : 'Funded'} setting`);
   renderHypervisor();
@@ -840,6 +849,8 @@ function renderSignals() {
       + (automation.max_spread == null ? '' : ` · ${cents(automation.max_spread)} max spread`)
       + (automation.late_trend_edge_filter ? ' · BTC 15m edge check' : '')
       + (automation.strategies.includes('late_trend') ? ` · Late Trend ${qty(automation.late_trend_percent)}% of buying power` : '')
+      + (automation.tests ?? []).map(name => ' · ' + clean(fundedTests.get(name)?.label ?? name)).join('')
+      + (automation.knn_margin == null ? '' : ' · KNN ' + cents(automation.knn_margin))
       + (automation.hypervisor_cap ? ' · Hypervisor cap active' : '')
       + (automation.hypervisor_reference_balance == null ? '' : ` · Reference balance ${money(automation.hypervisor_reference_balance)}`)
       + (automation.late_trend_rug_test ? ' · Rug cash-out test' : '')
@@ -1262,11 +1273,44 @@ $('gate').addEventListener('click', () => {
   if (state) run(command('/api/gate', { mode, halt: !state.halt }));
 });
 $('funded-running').addEventListener('click', () => changeMode('live'));
+const fundedTests = new Map<string, { label: string; control: HTMLInputElement }>();
+const sizingTests = new Set(['snipe_scale', 'snipe_runner', 'snipe_recovery']);
+for (const { id, field, label } of paperStrategyTests) {
+  const name = field.slice('paper_'.length);
+  const control = document.createElement('input');
+  control.type = 'checkbox';
+  control.id = 'funded-' + name;
+  control.addEventListener('change', renderFundedStrategyOptions);
+  const row = document.createElement('label');
+  row.className = 'automation-consent';
+  const detail = document.createElement('span');
+  const help = document.createElement('small');
+  help.className = 'muted block';
+  help.textContent = name === 'snipe_scale'
+    ? 'Up to $5 initially. After 15s, add once up to half the profitable position’s cost ($2.50 max). Combined cost stays within the buy limit. Each buy counts as an attempt.'
+    : $(id + '-help').textContent?.replaceAll('Paper', 'Funded') ?? '';
+  detail.append(label, help);
+  row.append(control, detail);
+  $('funded-test-list').append(row);
+  fundedTests.set(name, { label, control });
+}
+input('funded-knn').addEventListener('change', renderFundedStrategyOptions);
 function renderFundedStrategyOptions() {
   const canSnipe = state?.strategies.snipe != null;
   input('automation-snipe').disabled = !canSnipe;
   $('automation-snipe-control').hidden = !canSnipe;
   const enabled = input('automation-late-trend').checked;
+  $('automation-tests').hidden = !state?.funded_tests;
+  const knn = !!state?.funded_tests && input('funded-knn').checked;
+  $('funded-knn-settings').hidden = !knn;
+  input('funded-knn-margin').disabled = !knn;
+  const sized = [...sizingTests].some(name => fundedTests.get(name)?.control.checked);
+  for (const [name, { control }] of fundedTests) {
+    const visible = state?.funded_tests?.includes(name) && (name.startsWith('snipe_')
+      ? canSnipe && input('automation-snipe').checked : enabled);
+    control.parentElement!.hidden = !visible;
+    control.disabled = !visible || (sizingTests.has(name) && sized && !control.checked);
+  }
   const canFilterEdge = enabled && input('automation-btc-15').checked;
   $('automation-late-trend-edge-control').hidden = !canFilterEdge;
   input('automation-late-trend-edge').disabled = !canFilterEdge;
@@ -1317,7 +1361,7 @@ function renderFundedStrategyOptions() {
 for (const control of document.querySelectorAll<HTMLInputElement>(
   '#automation-form input[type="checkbox"]:not(#automation-late-trend-start-auto, #automation-late-trend-edge)',
 )) {
-  rememberCheckbox(control);
+  if (!control.closest('#automation-tests')) rememberCheckbox(control);
 }
 function sessionLimit(id: string) {
   const slider = input(id);
@@ -1357,6 +1401,8 @@ for (const control of document.querySelectorAll<HTMLInputElement>('#automation-f
 input('automation-late-trend-start').addEventListener('input', renderFundedStrategyOptions);
 input('automation-late-trend-start-auto').addEventListener('change', renderFundedStrategyOptions);
 $('automation-setup').addEventListener('click', () => {
+  for (const { control } of fundedTests.values()) control.checked = false;
+  input('funded-knn').checked = false;
   const preset = state?.funded_schedule_preset;
   for (const option of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
     option.checked = preset ? !!preset[option.value as Strategy] : option.value === (state?.strategies.snipe != null ? 'snipe' : 'late_trend');
@@ -1411,6 +1457,10 @@ $('automation-form').addEventListener('submit', event => {
   text('automation-error', '');
   void command('/api/funded-automation/arm', {
     ...(schedule ? { schedule } : {}),
+    ...(state?.funded_tests ? {
+      tests: [...fundedTests].filter(([, { control }]) => control.checked && !control.disabled).map(([name]) => name),
+      knn_margin: input('funded-knn-margin').disabled ? null : (input('funded-knn-margin').valueAsNumber / 100).toFixed(4),
+    } : {}),
     markets, strategies, budget: input('automation-budget').value,
     max_spread: (input('automation-max-spread').valueAsNumber / 100).toFixed(2),
     late_trend_edge_filter: !input('automation-late-trend-edge').disabled && input('automation-late-trend-edge').checked,

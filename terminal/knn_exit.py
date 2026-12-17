@@ -1,4 +1,4 @@
-"""Paper take-profit examples. All prices passed to the model are per contract."""
+"""Strategy take-profit examples. All prices passed to the model are per contract."""
 import math
 from itertools import pairwise
 from statistics import mean
@@ -28,26 +28,28 @@ def features(history, market, now):
 
 
 class Model:
-    def __init__(self, conn, margin):
+    def __init__(self, conn, margin, *, funded=False):
+        self.table = "funded_knn_examples" if funded else "knn_examples"
+        index = "funded_knn_history" if funded else "knn_history"
         self.conn = conn
         self.margin = float(margin)
         if not math.isfinite(self.margin) or not 0 <= self.margin <= 1:
             raise ValueError("KNN margin must be between 0 and 1 dollar per contract")
         self.training_cutoff = math.inf
         self.trade_from = -math.inf
-        conn.execute("""CREATE TABLE IF NOT EXISTS knn_examples (
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {self.table} (
             slug TEXT, minute INTEGER, market TEXT, side TEXT, end REAL, gap REAL,
             speed REAL, remaining REAL, sale REAL, label REAL, settled REAL,
             PRIMARY KEY(slug, minute, side))""")
-        conn.execute("CREATE INDEX IF NOT EXISTS knn_history ON knn_examples(market,side,settled)")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {self.table}(market,side,settled)")
 
     def pending(self, now):
         return [row[0] for row in self.conn.execute(
-            "SELECT DISTINCT slug FROM knn_examples WHERE end <= ? AND settled IS NULL", (now,))]
+            f"SELECT DISTINCT slug FROM {self.table} WHERE end <= ? AND settled IS NULL", (now,))]
 
     def settle(self, slug, payout, now):
         with self.conn:
-            self.conn.execute("""UPDATE knn_examples SET settled=?, label=sale-
+            self.conn.execute(f"""UPDATE {self.table} SET settled=?, label=sale-
                 CASE side WHEN 'UP' THEN ? ELSE 1-? END
                 WHERE slug=? AND end<=? AND settled IS NULL""", (now, float(payout), float(payout), slug, now))
 
@@ -55,7 +57,7 @@ class Model:
         slug = market["slug"]
         key = f"{market['asset']}-{market['minutes']}"
         with self.conn:
-            inserted = self.conn.execute("""INSERT OR IGNORE INTO knn_examples
+            inserted = self.conn.execute(f"""INSERT OR IGNORE INTO {self.table}
                 VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL)""",
                 (slug, minute, key, side, market["end"], *vector, sale)).rowcount
         if not inserted or market["start"] < self.trade_from:
@@ -63,7 +65,7 @@ class Model:
         # Match the held side and target side exactly. One vote per distinct round.
         best = {}
         for other, gap, speed, remaining, quote, label in self.conn.execute(
-            """SELECT slug,gap,speed,remaining,sale,label FROM knn_examples
+            f"""SELECT slug,gap,speed,remaining,sale,label FROM {self.table}
                WHERE market=? AND side=? AND slug!=? AND settled<?""",
             (key, side, slug, min(now, self.training_cutoff))):
             if (gap > 0) - (gap < 0) != (vector[0] > 0) - (vector[0] < 0):

@@ -50,6 +50,7 @@ from .engine import (
     DEFAULT_STRATEGY_SPREAD,
     ET,
     EXPOSURE,
+    FUNDED_TESTS,
     LATE_TREND,
     LATE_TREND_CLOSE_BUFFER,
     LATE_TREND_CLOSE_CONFIDENCE,
@@ -252,6 +253,8 @@ class EntrySchedule(Strict):
 
 
 class FundedAutomationArm(Strict):
+    tests: set[str] = Field(default_factory=set)
+    knn_margin: Decimal | None = Field(default=None, ge=0, le=1, decimal_places=4)
     schedule: dict[StrategyName, str] | None = None
     markets: set[Key] = Field(min_length=1, max_length=len(MARKET_KEYS))
     strategies: set[StrategyName] = Field(min_length=1, max_length=len(STRATEGIES))
@@ -436,7 +439,8 @@ def snapshot(engine, mode, key):
         "strategies": engine.running, "spread": engine.spread,
         "fgi_filter": state.get("fgi_filter", {"enabled": False, "threshold": 15}),
         "fgi_feed": engine.sentiment_feed() if engine.sentiment_feed else None,
-        "fgi_observations": engine.fgi_observations() if mode == "paper" else [],
+        "fgi_observations": engine.fgi_observations(mode),
+        "funded_tests": sorted(FUNDED_TESTS),
         "paper_knn": engine.paper_knn_status() if mode == "paper" else None,
         "per_order_limit": engine.per_buy_limit(mode), "funded_allocation": engine.funded_allocation(),
         "max_per_buy_setting": MAX_FUNDED_PER_BUY if mode == "live" else EXPOSURE,
@@ -444,6 +448,7 @@ def snapshot(engine, mode, key):
         "can_edit_paper_equity": mode == "paper",
         "paper_snipe_recovery": engine.state("paper").get("snipe_recovery", False),
         "paper_snipe_trend": engine.state("paper").get("snipe_trend", False),
+        "paper_snipe_edge_filter": engine.state("paper").get("snipe_edge_filter", False),
         "paper_snipe_runner": engine.state("paper").get("snipe_runner", False),
         "paper_snipe_scale": engine.state("paper").get("snipe_scale", False),
         "paper_late_trend_percent": engine.paper_late_trend_percent(),
@@ -1197,8 +1202,8 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @app.post("/api/fear-greed-filter")
     async def fear_greed_filter(body: FearGreedSettings, engine: E):
         async with mutate(engine):
-            if body.observe and (body.mode != "paper" or body.enabled):
-                raise TradeError("Observation is available only in Paper and cannot be combined with blocking")
+            if body.observe and body.enabled:
+                raise TradeError("Observation cannot be combined with blocking")
             engine.state(body.mode)["fgi_filter"] = {"enabled": body.enabled, "threshold": body.threshold, "observe": body.observe}
             engine.event(body.mode, f"Fear & Greed UP filter {'enabled' if body.enabled else 'disabled'} (cutoff {body.threshold})")
             engine.ledger.save(body.mode)
@@ -1240,6 +1245,14 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with mutate(engine):
             engine.state("paper")["snipe_trend"] = body.enabled
             engine.event("paper", f"Snipe trend filter {'enabled' if body.enabled else 'disabled'} for Paper entries")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/paper-snipe-edge-filter")
+    async def paper_snipe_edge_filter(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            engine.state("paper")["snipe_edge_filter"] = body.enabled
+            engine.event("paper", f"Snipe after-fee filter {'enabled' if body.enabled else 'disabled'} for Paper entries")
             engine.ledger.save("paper")
         return {"ok": True}
 

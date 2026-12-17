@@ -272,6 +272,45 @@ def test_snipe_chop_study_only_enters_on_fresh_aligned_index_trends(tmp_path):
         assert {(r["side"], int(r["time"]) % 900) for r in filtered} == {("UP", 30), ("DOWN", 30)}
 
 
+def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_path):
+    start = 1797350400
+    path = tmp_path / "snipe-edge.jsonl"
+    with path.open("w") as stream:
+        def write(t, kind, data):
+            stream.write(json.dumps(dict(received=t, kind=kind, data=data)) + "\n")
+
+        for slug, target in (("aligned", "3000"), ("opposed", "3100")):
+            write(start, "market", dict(slug=slug, asset="ETH", minutes=15, start=start, end=start + 900,
+                                        tick=".01", step=".01", minimum=".01", target=target))
+            for elapsed in range(66):
+                t = start + elapsed
+                write(t, "reference", dict(asset="ETH", time=t, close=3000 + elapsed))
+                if elapsed >= 60:
+                    size = "50" if elapsed == 60 else "2"
+                    write(t, "book", dict(slug=slug, time=t, observed=t, open=True, source="REST",
+                                          bid=[[".65", "50"]], ask=[[".66", size]]))
+            write(start + 900, "settlement", dict(slug=slug, payout=int(slug == "aligned")))
+            start += 900
+
+    output = io.StringIO()
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
+                                profile=Profile("snipe-edge", session_pause=False)))
+    holdout = report["partitions"]["holdout"]
+    assert holdout["scored_rounds"] == 2 and holdout["status"]["fee_edge"] == "insufficient_evidence"
+    for scenario, expected_size in (("ordinary", 2), ("stress", 1)):
+        arms = holdout["scenarios"][scenario]["arms"]
+        base, filtered = arms["baseline"], arms["fee_edge"]
+        assert base["filled_entries"] == 2 and filtered["filled_entries"] == 1
+        assert base["reconciled"] and filtered["reconciled"]
+        assert filtered["net_by_market"] == {"aligned": base["net_by_market"]["aligned"]}
+        assert filtered["net"] + filtered["deployed_usd"] == expected_size
+        assert filtered["net_per_eligible_round"] == filtered["net"] / 2
+        assert arms["no_trade"]["net"] == 0
+    decisions = [r for r in map(json.loads, output.getvalue().splitlines())
+                 if r["kind"] == "risk_decision" and r["arm"] == "fee_edge"]
+    assert len(decisions) == 2 and all(D(r["fee_edge"]["edge"]) >= D(".01") for r in decisions)
+
+
 def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):
     start = 1797350400
     market = dict(slug="eth-round", asset="ETH", minutes=15, start=start, end=start + 900,

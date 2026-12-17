@@ -16,13 +16,13 @@ from .venue import num
 
 EXIT = "time slug key side qty entry exit fees pnl source reason held_seconds"
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
-         "submitted_at acknowledged_at dispatch_block snipe_budget snipe_stage snipe_trend")
+         "submitted_at acknowledged_at dispatch_block snipe_budget snipe_stage snipe_trend snipe_runner late_trend_model late_trend_hedge")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
             "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal late_trend_momentum "
             "late_trend_hedge hypervisor_cap hypervisor_enabled hypervisor_reference_balance pause_during_market_chaos "
-            "snipe_runner snipe_scale snipe_trend snipe_recovery")
+            "snipe_runner snipe_scale snipe_trend snipe_recovery snipe_edge_filter knn_margin")
 
 
 def select(record, fields):
@@ -33,6 +33,8 @@ def export_order(order):
     result = select(order, ORDER)
     if isinstance(plan := order.get("snipe_recovery"), dict):
         result["snipe_recovery"] = select(plan, "base deficit target_gain stressed_loss stop")
+    if isinstance(edge := order.get("snipe_edge"), dict):
+        result["snipe_edge"] = select(edge, "probability break_even edge")
     return result
 
 

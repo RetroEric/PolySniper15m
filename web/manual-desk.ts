@@ -90,6 +90,8 @@ export function setupManualDesk({ context, api, refresh, changeMode }: Options) 
       (el(id) as HTMLInputElement).disabled = busy;
     }
     el<HTMLButtonElement>('manual-test').disabled = busy;
+    el('manual-funded-preset').hidden = c.mode !== 'live';
+    el<HTMLButtonElement>('manual-funded-preset').disabled = busy;
     el<HTMLButtonElement>('manual-apply-exits').disabled = busy || !connected || !consent() || !manualHolding;
     put('manual-holding', manualHolding
       ? `Holding ${Number(manualHolding.qty)} ${manualHolding.side} · cashout ${manualHolding.exits.take ? cents(manualHolding.exits.take) : 'off'} · rug guard ${manualHolding.exits.stop ? cents(manualHolding.exits.stop) : 'off'}`
@@ -166,12 +168,16 @@ export function setupManualDesk({ context, api, refresh, changeMode }: Options) 
     target = Number(b.dataset.manualTarget); field('manual-cashout').checked = true; render();
   };
   for (const id of ['manual-kind', 'manual-live-enabled', 'manual-cashout', 'manual-rug']) el(id).addEventListener('change', render);
-  el('manual-test').onclick = () => {
-    changeMode('paper'); kind.value = 'limit'; field('manual-limit').value = '95';
+  function applyPreset(mode: Mode) {
+    if (mode === 'paper') changeMode('paper');
+    if (mode === 'live' && context().mode !== 'live') return;
+    kind.value = 'limit'; field('manual-limit').value = '95';
     target = 99; field('manual-cashout').checked = true; field('manual-rug').checked = true;
-    put('manual-result', 'Paper preset ready: buy at 95¢ or better, cashout at 99¢, rug guard at 20¢. Choose UP/DOWN, then click a buy amount. No order placed yet.');
+    put('manual-result', `${mode === 'paper' ? 'Paper' : 'Funded'} preset ready. Buy at 95¢ or better, cashout at 99¢, rug guard at 20¢. No order placed.`);
     render();
-  };
+  }
+  el('manual-test').onclick = () => applyPreset('paper');
+  el('manual-funded-preset').onclick = () => applyPreset('live');
   el('manual-apply-exits').onclick = () => {
     const c = context();
     const holding = c.state?.positions.find(p => p.slug === c.state?.market?.slug && p.source === 'manual_desk' && !p.pending);

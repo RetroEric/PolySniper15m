@@ -23,7 +23,7 @@
 .status-plot canvas { display: block; width: 100%; height: 100%; }
 .status-chart-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
 .status-chart-note { display: flex; flex-wrap: wrap; justify-content: space-between; color: var(--muted); font-size: 11px; gap: 3px 10px; min-height: 17px; }
-.status-legend { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: #765738; }
+.status-legend { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: #69eaff; }
 .status-performance { margin-top: 10px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 28px; }
 .status-performance p { margin: 3px 0 0; }
 .status-performance dl { display: flex; flex: 1; margin: 0; gap: 8px 22px; flex-wrap: wrap; justify-content: space-between; }

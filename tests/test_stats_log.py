@@ -104,7 +104,9 @@ def test_context_export_from_existing_ledger(tmp_path):
     ]
     paper["snipe_recovery"] = True
     paper["snipe_trend"] = True
+    paper["snipe_edge_filter"] = True
     paper["orders"]["trend"] = dict(slug="other-round", action="buy", state="expired", filled="0",
+                                    snipe_edge=dict(probability=".72", break_even=".68", edge=".04", private=secret),
                                     source="snipe", snipe_trend=True, snipe_recovery=dict(deficit=".15", private=secret), private=secret)
     paper["win_rate_reset_index"] = 4
     ledger.save("paper")
@@ -159,6 +161,9 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert samples[1]["modes"]["paper"]["settings"]["snipe_recovery"] is True
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_recovery"] == {"deficit": ".15"}
         assert samples[1]["modes"]["paper"]["settings"]["snipe_trend"] is True
+        assert samples[1]["modes"]["paper"]["settings"]["snipe_edge_filter"] is True
+        assert json.loads(archive.read("paper/orders.ndjson"))["snipe_edge"] == {
+            "probability": ".72", "break_even": ".68", "edge": ".04"}
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_trend"] is True
         assert samples[1]["modes"]["paper"]["settings"]["schedule"] == paper["schedule"]
         assert any(json.loads(line).get("dispatch_block") == "deadline"

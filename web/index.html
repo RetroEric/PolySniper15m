@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0d1116">
+  <meta name="theme-color" content="#000000">
   <title>PolySniper15m · Polymarket US Terminal</title>
 </head>
 <body>
@@ -33,7 +33,12 @@
     </nav>
 
     <nav class="workspace-links" aria-label="Terminal sections">
-      <a href="/status">Status &amp; Account</a><a href="#manual-desk">Manual desk</a><a href="#market-depth">Order book</a><a href="#trade-journal">Trade journal</a>
+      <a href="#open-positions">Positions</a>
+      <a href="#manual-desk">Manual desk</a>
+      <a href="#market-depth">Order book</a>
+      <a href="#strategies">Strategies</a>
+      <a href="#trade-journal">Journal</a>
+      <a href="/status" aria-label="Status and Account">Status<span> &amp; Account</span> ↗</a>
     </nav>
 
     <div class="workspace">
@@ -73,51 +78,7 @@
       </section>
 
       <aside class="trade-workspace" aria-label="Trading tools">
-        <section id="manual-desk" class="panel manual-panel" aria-labelledby="manual-heading" tabindex="-1">
-          <div class="panel-head compact"><h2 id="manual-heading">Manual desk</h2><span id="manual-mode" class="pill">PAPER</span></div>
-          <div class="manual-body">
-            <p id="manual-market" class="small muted"></p>
-            <div class="segmented manual-sides" role="group" aria-label="Manual order outcome">
-              <button type="button" data-manual-side="UP" aria-pressed="true" class="on">UP <span id="manual-up-quote">––</span></button>
-              <button type="button" data-manual-side="DOWN" aria-pressed="false">DOWN <span id="manual-down-quote">––</span></button>
-            </div>
-            <div class="manual-fields">
-              <label>Order type<select id="manual-kind"><option value="immediate">Market</option><option value="limit">Limit</option></select></label>
-              <label id="manual-limit-field" hidden>Limit price (¢)<input id="manual-limit" type="number" min="1" max="99" step="1" value="95"></label>
-            </div>
-            <label id="manual-live-consent" class="shortcut-setting" hidden><input id="manual-live-enabled" type="checkbox"> Enable one-click real-money orders for this desk</label>
-            <div class="manual-order-row" role="group" aria-label="Buy dollar presets">
-              <button type="button" class="manual-buy" data-manual-action="buy" data-amount="2" disabled>Buy $2</button>
-              <button type="button" class="manual-buy" data-manual-action="buy" data-amount="5" disabled>Buy $5</button>
-              <button type="button" class="manual-buy" data-manual-action="buy" data-amount="10" disabled>Buy $10</button>
-            </div>
-            <div class="manual-order-row" role="group" aria-label="Sell dollar presets">
-              <button type="button" class="manual-sell" data-manual-action="sell" data-amount="2" disabled>Sell ≈$2</button>
-              <button type="button" class="manual-sell" data-manual-action="sell" data-amount="5" disabled>Sell ≈$5</button>
-              <button type="button" class="manual-sell" data-manual-action="sell" data-amount="10" disabled>Sell ≈$10</button>
-            </div>
-            <p class="small muted">Buy amounts include a fee allowance. Sell amounts estimate gross proceeds, capped by your manual holding. Market orders use current depth with a 1-tick buy / 2-tick sell price buffer; unfilled size is cancelled.</p>
-            <div class="manual-exits">
-              <label class="shortcut-setting"><input id="manual-cashout" type="checkbox"> Auto cashout</label>
-              <div class="manual-targets" role="group" aria-label="Cashout bid target">
-                <button type="button" data-manual-target="80" aria-pressed="false">80¢</button>
-                <button type="button" data-manual-target="85" aria-pressed="false">85¢</button>
-                <button type="button" data-manual-target="90" aria-pressed="false">90¢</button>
-                <button type="button" data-manual-target="95" aria-pressed="true" class="on">95¢</button>
-                <button type="button" data-manual-target="99" aria-pressed="false">99¢</button>
-              </div>
-              <label class="shortcut-setting"><input id="manual-rug" type="checkbox" checked> Rug guard · exit when held-side bid ≤20¢</label>
-              <p class="small muted">Rules attach to your next buy. Cashout sells at the target or better. Rug guard can fill below 20¢ or remain unfilled. Keep the worker running.</p>
-              <button id="manual-apply-exits" type="button" class="secondary" disabled>Apply rules to manual holding</button>
-              <p id="manual-holding" class="small muted"></p>
-            </div>
-            <button id="manual-test" type="button" class="secondary">Paper test preset · buy limit 95¢ → cashout 99¢</button>
-            <p id="manual-readiness" class="small muted"></p>
-            <p id="manual-result" class="small" role="status" aria-live="polite"></p>
-            <div id="manual-orders" class="small"></div>
-          </div>
-        </section>
-        <section class="panel positions-panel">
+        <section id="open-positions" class="panel positions-panel" tabindex="-1">
           <div class="panel-head compact"><h2>Positions &amp; exits</h2><span id="position-count" class="pill">0 OPEN</span></div>
           <div id="positions"></div>
           <details id="volatility-control" hidden>
@@ -160,19 +121,86 @@
           </details>
         </section>
 
-        <section class="panel signals-panel">
-          <div class="panel-head compact"><h2>Strategy signals</h2><span id="strategy-mode" class="pill">PAPER BOTS</span></div>
+        <section id="manual-desk" class="panel manual-panel" aria-labelledby="manual-heading" tabindex="-1">
+          <div class="panel-head compact"><h2 id="manual-heading">Manual desk</h2><span id="manual-mode" class="pill">PAPER</span></div>
+          <div class="manual-body">
+            <p id="manual-market" class="small muted"></p>
+            <div class="segmented manual-sides" role="group" aria-label="Manual order outcome">
+              <button type="button" data-manual-side="UP" aria-pressed="true" class="on">UP <span id="manual-up-quote">––</span></button>
+              <button type="button" data-manual-side="DOWN" aria-pressed="false">DOWN <span id="manual-down-quote">––</span></button>
+            </div>
+            <div class="manual-fields">
+              <label>Order type<select id="manual-kind"><option value="immediate">Market</option><option value="limit">Limit</option></select></label>
+              <label id="manual-limit-field" hidden>Limit price (¢)<input id="manual-limit" type="number" min="1" max="99" step="1" value="95"></label>
+            </div>
+            <label id="manual-live-consent" class="shortcut-setting" hidden><input id="manual-live-enabled" type="checkbox"> Enable one-click real-money orders for this desk</label>
+            <div class="manual-order-row" role="group" aria-label="Buy dollar presets">
+              <button type="button" class="manual-buy" data-manual-action="buy" data-amount="2" disabled>Buy $2</button>
+              <button type="button" class="manual-buy" data-manual-action="buy" data-amount="5" disabled>Buy $5</button>
+              <button type="button" class="manual-buy" data-manual-action="buy" data-amount="10" disabled>Buy $10</button>
+            </div>
+            <div class="manual-order-row" role="group" aria-label="Sell dollar presets">
+              <button type="button" class="manual-sell" data-manual-action="sell" data-amount="2" disabled>Sell ≈$2</button>
+              <button type="button" class="manual-sell" data-manual-action="sell" data-amount="5" disabled>Sell ≈$5</button>
+              <button type="button" class="manual-sell" data-manual-action="sell" data-amount="10" disabled>Sell ≈$10</button>
+            </div>
+            <p class="small muted">Buy amounts include a fee allowance. Sell amounts estimate gross proceeds, capped by your manual holding. Market orders use current depth with a 1-tick buy / 2-tick sell price buffer; unfilled size is cancelled.</p>
+            <div class="manual-exits">
+              <label class="shortcut-setting"><input id="manual-cashout" type="checkbox"> Auto cashout</label>
+              <div class="manual-targets" role="group" aria-label="Cashout bid target">
+                <button type="button" data-manual-target="80" aria-pressed="false">80¢</button>
+                <button type="button" data-manual-target="85" aria-pressed="false">85¢</button>
+                <button type="button" data-manual-target="90" aria-pressed="false">90¢</button>
+                <button type="button" data-manual-target="95" aria-pressed="true" class="on">95¢</button>
+                <button type="button" data-manual-target="99" aria-pressed="false">99¢</button>
+              </div>
+              <label class="shortcut-setting"><input id="manual-rug" type="checkbox" checked> Rug guard · exit when held-side bid ≤20¢</label>
+              <p class="small muted">Rules attach to your next buy. Cashout sells at the target or better. Rug guard can fill below 20¢ or remain unfilled. Keep the worker running.</p>
+              <button id="manual-apply-exits" type="button" class="secondary" disabled>Apply rules to manual holding</button>
+              <p id="manual-holding" class="small muted"></p>
+            </div>
+            <button id="manual-funded-preset" type="button" class="secondary" hidden>Funded preset · buy limit 95¢ → cashout 99¢</button>
+            <button id="manual-test" type="button" class="secondary">Paper test preset · buy limit 95¢ → cashout 99¢</button>
+            <p id="manual-readiness" class="small muted"></p>
+            <p id="manual-result" class="small" role="status" aria-live="polite"></p>
+            <div id="manual-orders" class="small"></div>
+          </div>
+        </section>
+      </aside>
+
+      <div class="micro-grid" id="market-depth" tabindex="-1" role="group" aria-label="Order book and trade tape">
+        <section class="panel" aria-labelledby="depth-heading">
+          <div class="panel-head compact"><div><h2 id="depth-heading">Order book</h2></div><span id="spread" class="pill">–– spread</span></div>
+          <div id="depth" class="depth-grid" role="group" aria-label="Order book quotes" tabindex="-1"></div>
+        </section>
+        <section class="panel" aria-labelledby="tape-heading">
+          <div class="panel-head compact"><div><h2 id="tape-heading">Trade tape</h2></div><span id="tape-source" class="pill">Waiting</span></div>
+          <div id="tape" class="tape-scroll" role="region" aria-labelledby="tape-heading" tabindex="0"></div>
+        </section>
+      </div>
+    </div>
+
+    <section id="strategies" class="panel signals-panel" tabindex="-1">
+      <div class="panel-head compact"><h2>Strategy signals</h2><span id="strategy-mode" class="pill">PAPER BOTS</span></div>
+      <div class="strategy-grid">
+        <div>
+          <div id="funded-strategy-control" class="automation-control" hidden>
+            <p id="automation-status" class="small muted"></p>
+            <button id="automation-setup" class="secondary">Set up funded automation</button>
+            <button id="automation-stop" class="danger-btn" hidden>Stop funded automation</button>
+          </div>
+          <div id="signals" role="group" aria-label="Strategy controls" tabindex="-1"></div>
           <label class="shortcut-setting"><input id="market-chaos-pause" type="checkbox" checked disabled aria-describedby="market-chaos-help"> Pause during market chaos</label>
           <p id="market-chaos-help" class="small muted">NYSE, Tokyo and London only. Automated entries pause 15 minutes before each open or close and resume 30 minutes after opens or 15 minutes after closes. Sharp swings can extend the pause. Exits stay active.</p>
           <p id="market-chaos-status" class="small muted" role="status" hidden></p>
           <form id="fgi-filter-form" class="signal-settings">
             <label for="fgi-filter-mode">Fear &amp; Greed UP filter</label>
-            <select id="fgi-filter-mode"><option value="off">Off</option><option value="observe">Observe in Paper</option><option value="block">Block automated UP entries</option></select>
+            <select id="fgi-filter-mode"><option value="off">Off</option><option value="observe">Observe</option><option value="block">Block automated UP entries</option></select>
             <label for="fgi-filter-threshold">Block at or below</label>
             <div class="late-trend-size"><div class="field"><input id="fgi-filter-threshold" type="number" min="0" max="100" step="1" value="15" required></div><button type="submit" class="secondary">Save</button></div>
             <p id="fgi-filter-status" class="small muted" role="status"></p>
             <div id="fgi-observations" class="small muted"></div>
-            <p class="small muted">In Paper, Observe records actual trades without blocking. Block applies to automated UP buys and pauses them if the feed is unavailable or over 24 hours old. Existing orders are not cancelled. Requires a CoinGecko API key for updates.</p>
+            <p class="small muted">Observe records actual trades without blocking. Block applies to automated UP buys and pauses them if the feed is unavailable or over 24 hours old. Existing orders are not cancelled. Requires a CoinGecko API key for updates.</p>
           </form>
           <section id="hypervisor-panel" class="edge-card" hidden>
             <h3>Trade hypervisor</h3>
@@ -191,7 +219,8 @@
             </form>
             <a class="small" href="/api/hypervisor-prices.ndjson" download>Download price history ↗</a>
           </section>
-          </form>
+        </div>
+        <div>
           <details id="paper-cycle" class="daily-cycle" hidden>
             <summary id="cycle-status">Daily schedule · Off</summary>
             <div id="paper-times"></div>
@@ -204,6 +233,8 @@
           <p id="paper-snipe-recovery-help" class="signal-settings" hidden>Start at half budget. Scale up to the usual cap after same-asset Paper Snipe losses today. New buys require 1.5× modeled reward versus risk with a 5¢ stop. Losing streaks can cost more and stops can miss.</p>
           <div id="paper-snipe-trend-control" class="signal-settings" hidden><label for="paper-snipe-trend">Snipe trend filter</label><input id="paper-snipe-trend" type="checkbox" aria-describedby="paper-snipe-trend-help"></div>
           <p id="paper-snipe-trend-help" class="signal-settings" hidden>Only buy when the 30-second index trend agrees with the trade and the index is on the winning side of the price to beat. Applies to both Paper markets, including scale-ins. Profitability is unverified.</p>
+          <div id="paper-snipe-edge-filter-control" class="signal-settings" hidden><label for="paper-snipe-edge-filter">Snipe after-fee filter</label><input id="paper-snipe-edge-filter" type="checkbox" aria-describedby="paper-snipe-edge-filter-help"></div>
+          <p id="paper-snipe-edge-filter-help" class="signal-settings" hidden>Require enough offers for the full Paper buy and an estimated settlement value at least 1¢ above cost after entry fees. The estimate can be wrong and does not predict an 85¢ exit.</p>
           <div id="paper-snipe-runner-control" class="signal-settings" hidden><label for="paper-snipe-runner">Snipe runner test</label><input id="paper-snipe-runner" type="checkbox" aria-describedby="paper-snipe-runner-help"></div>
           <p id="paper-snipe-runner-help" class="signal-settings" hidden>New Paper entries can use up to $5 within your limits. With aligned prices at 85¢, try to recover the full entry cost after fees and target 99¢ with the rest. Reversals can still exit earlier.</p>
           <form id="paper-late-trend-control" class="signal-settings">
@@ -217,7 +248,7 @@
             <p id="paper-late-trend-start-status" class="small muted" aria-live="polite" hidden></p>
           </form>
           <div id="paper-late-trend-sizing-control" class="signal-settings" hidden><label for="paper-late-trend-dynamic-sizing">Late Trend dynamic sizing</label><input id="paper-late-trend-dynamic-sizing" type="checkbox" aria-describedby="paper-late-trend-sizing-help"></div>
-          <p id="paper-late-trend-sizing-help" class="signal-settings" hidden>Paper only. Eligible orders use about half the budget just above the current win-chance threshold, increasing to full size at 95%.</p>
+          <p id="paper-late-trend-sizing-help" class="signal-settings" hidden>Eligible orders use about half the budget just above the current win-chance threshold, increasing to full size at 95%.</p>
           <div id="paper-late-trend-test-control" class="signal-settings" hidden><label for="paper-late-trend-test">Late Trend early-entry test</label><input id="paper-late-trend-test" type="checkbox" aria-describedby="paper-late-trend-test-help"></div>
           <p id="paper-late-trend-test-help" class="signal-settings" hidden>Strong trends can enter from 7:00 remaining. Buys must be below 98¢.</p>
           <div id="paper-late-trend-rug-control" class="signal-settings" hidden><label for="paper-late-trend-rug-test">Late Trend rug cash-out test</label><input id="paper-late-trend-rug-test" type="checkbox" aria-describedby="paper-late-trend-rug-help"></div>
@@ -232,7 +263,7 @@
             <div class="edge-title">
               <h3 id="late-trend-decision-heading">BTC 15m entry check</h3>
               <span id="late-trend-decision-status" class="pill">WAIT</span>
-            </div>
+        </div>
             <dl class="edge-values">
               <div><dt>Side</dt><dd id="edge-side">––</dd></div>
               <div><dt>Est. win chance</dt><dd id="edge-probability">––</dd></div>
@@ -247,26 +278,9 @@
             </label>
             <p id="edge-help" class="small muted">Experimental forecast. Applies to BTC 15m paper Late Trend entries.</p>
           </section>
-          <div id="funded-strategy-control" class="automation-control" hidden>
-            <p id="automation-status" class="small muted"></p>
-            <button id="automation-setup" class="secondary">Set up funded automation</button>
-            <button id="automation-stop" class="danger-btn" hidden>Stop funded automation</button>
-          </div>
-          <div id="signals" role="group" aria-label="Strategy controls" tabindex="-1"></div>
-        </section>
-      </aside>
-
-      <div class="micro-grid" id="market-depth" tabindex="-1" role="group" aria-label="Order book and trade tape">
-        <section class="panel" aria-labelledby="depth-heading">
-          <div class="panel-head compact"><div><h2 id="depth-heading">Order book</h2></div><span id="spread" class="pill">–– spread</span></div>
-          <div id="depth" class="depth-grid" role="group" aria-label="Order book quotes" tabindex="-1"></div>
-        </section>
-        <section class="panel" aria-labelledby="tape-heading">
-          <div class="panel-head compact"><div><h2 id="tape-heading">Trade tape</h2></div><span id="tape-source" class="pill">Waiting</span></div>
-          <div id="tape" class="tape-scroll" role="region" aria-labelledby="tape-heading" tabindex="0"></div>
-        </section>
+        </div>
       </div>
-    </div>
+    </section>
 
     <section id="trade-journal" class="panel journal-panel" aria-labelledby="journal-heading" tabindex="-1">
       <div class="panel-head compact"><h2 id="journal-heading">Trade journal</h2></div>
@@ -397,6 +411,15 @@
           <label><input id="automation-scalp" type="checkbox" name="strategy" value="scalp"><span>Scalping (experimental)<small>Posts maker bids at 85–97¢ on the favored side for a small gain.</small></span></label>
           <label><input id="automation-range-scalp" type="checkbox" name="strategy" value="range_scalp"><span>Range Scalping (experimental)<small>Posts maker bids at 25–45¢ near the round threshold to catch a rebound.</small></span></label>
         </div></fieldset>
+        <fieldset id="automation-tests" hidden>
+          <legend>Experimental features</legend>
+          <p class="small muted">Applies to new real-money trades in this session. Choose at most one Snipe sizing option.</p>
+          <div id="funded-test-list"></div>
+          <label class="automation-consent"><input id="funded-knn" type="checkbox"> KNN take profit during this session</label>
+          <label id="funded-knn-settings" hidden>Minimum expected advantage (¢ per contract)
+            <input id="funded-knn-margin" type="number" min="0" max="100" step=".01" value="1" required disabled>
+          </label>
+        </fieldset>
         <fieldset id="live-times" class="daily-cycle"></fieldset>
         <div class="automation-limits">
           <label><span>Max per buy</span><div class="field"><i>$</i><input id="automation-budget" type="number" min=".01" max="10" step=".01" value="10" required></div></label>
