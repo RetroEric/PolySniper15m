@@ -49,14 +49,14 @@ export function setupUpdates(
 
     if (available && !busy() && !status?.checking) {
       heading = 'Update downloaded';
-      detail += ' The upgrade waits for all Paper and Funded orders and positions to clear, including pending settlements. Paper bots and funded automation restart paused.';
+      detail += ' The upgrade waits for open positions and unresolved orders in both modes. Expired trades continue settlement after restart. Paper bots and funded automation restart paused.';
     }
     if (waiting) {
       heading = 'Waiting for trades to finish';
-      summary = 'New entries are paused. Exits and settlements continue. The upgrade starts automatically once all orders and positions clear.';
+      summary = 'New entries are paused. Exits and settlements continue. The upgrade starts automatically once open positions expire or close and all orders resolve.';
       const counts = (['paper', 'live'] as const).map(mode => {
         const exposure = status?.blockers[mode];
-        return exposure && `${mode === 'paper' ? 'Paper' : 'Funded'} · ${exposure.positions} open or unsettled, ${exposure.orders} active or unresolved orders`;
+        return exposure && `${mode === 'paper' ? 'Paper' : 'Funded'} · ${exposure.positions} open positions, ${exposure.orders} active or unresolved orders`;
       }).filter(Boolean);
       detail = counts.join(' | ') + ' Back to trades keeps the upgrade queued. Cancel upgrade removes the entry pause.';
     } else if (status?.phase === 'preparing') {

@@ -308,8 +308,19 @@ class Updates:
 
     @staticmethod
     def blockers(engine):
-        return {mode: {"positions": len(engine.state(mode)["positions"]), "orders": len(engine.active_orders(mode))}
-                for mode in ("paper", "live")}
+        now = engine.clock()
+
+        def expired(position):
+            end = position.get("end")
+            return type(end) in (int, float) and 0 < end <= now
+
+        return {
+            mode: {
+                "positions": sum(not expired(p) for p in engine.state(mode)["positions"].values()),
+                "orders": len(engine.active_orders(mode)),
+            }
+            for mode in ("paper", "live")
+        }
 
     # The API calls start and cancel under the engine lock.
     def start(self, engine, revision, restart):

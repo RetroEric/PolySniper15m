@@ -57,7 +57,7 @@ def test_update_checks_and_revision_specific_reminders(tmp_path, monkeypatch):
         engine.ledger.conn.close()
 
 
-def test_upgrade_waits_for_orders_open_positions_and_hidden_settlements(tmp_path, monkeypatch):
+def test_upgrade_waits_for_orders_open_positions_but_preserves_pending_settlements(tmp_path, monkeypatch):
     db = tmp_path / "demo.sqlite"
     source = updates.UpdateSource(tmp_path, db)
     service = updates.Updates(source, installed=INSTALLED)
@@ -66,7 +66,7 @@ def test_upgrade_waits_for_orders_open_positions_and_hidden_settlements(tmp_path
     password = "test update passphrase"
     salt = bytes(16)
     credentials = {"salt": salt.hex(), "hash": auth.password_hash(password, salt).hex()}
-    engine.state("paper")["positions"] = {"paper-round": {"end": 0, "hidden_pending": True}}
+    engine.state("paper")["positions"] = {"paper-round": {"end": 1, "hidden_pending": True}}
     engine.state("live")["positions"] = {"open-round": {"end": 4102444800}}
     engine.state("paper")["orders"] = {"pending": {"state": "working", "slug": "paper-round"}}
     engine.state("live")["orders"] = {"uncertain": {"state": "uncertain", "slug": "funded-round"}}
@@ -106,7 +106,7 @@ def test_upgrade_waits_for_orders_open_positions_and_hidden_settlements(tmp_path
             assert (await client.post(start, json={"revision": NEXT}, headers=headers)).status_code == 409
             first = await client.post(start, json=data, headers=headers)
             assert first.status_code == 202
-            assert first.json()["blockers"] == {"paper": {"positions": 1, "orders": 1},
+            assert first.json()["blockers"] == {"paper": {"positions": 0, "orders": 1},
                                                 "live": {"positions": 1, "orders": 1}}
             assert engine.upgrade_pending
             for mode in ("paper", "live"):
@@ -124,13 +124,11 @@ def test_upgrade_waits_for_orders_open_positions_and_hidden_settlements(tmp_path
             assert (await client.get("/api/updates")).json()["phase"] == "waiting"
             async with engine.lock:
                 engine.state("live")["orders"]["uncertain"]["state"] = "canceled"
-            # Let the worker inspect each blocker independently.
-            for mode in ("live", "paper"):
-                await asyncio.sleep(1.1)
-                assert service.phase == "waiting" and not prepared and not releases
-                async with engine.lock:
-                    engine.state(mode)["positions"].clear()
-                    engine.state(mode)["blotter"].append({"fixture": "settled"})
+            await asyncio.sleep(1.1)
+            assert service.phase == "waiting" and not prepared and not releases
+            async with engine.lock:
+                engine.state("live")["positions"]["open-round"]["end"] = 1
+                for mode in ("live", "paper"):
                     engine.ledger.save(mode)
             await asyncio.wait_for(service.job, timeout=3)
             assert prepared == [(INSTALLED, TARGET)] and releases == [tmp_path / "candidate"]
@@ -144,9 +142,8 @@ def test_upgrade_waits_for_orders_open_positions_and_hidden_settlements(tmp_path
 
     reopened = Ledger(db)
     try:
-        for mode in ("paper", "live"):
-            assert not reopened.data[mode]["positions"]
-            assert reopened.data[mode]["blotter"][-1] == {"fixture": "settled"}
+        assert reopened.data["paper"]["positions"] == {"paper-round": {"end": 1, "hidden_pending": True}}
+        assert reopened.data["live"]["positions"] == {"open-round": {"end": 1}}
     finally:
         reopened.conn.close()
 
@@ -345,7 +342,7 @@ def test_upgrade_rechecks_exposure_and_journal_before_restart(tmp_path, monkeypa
         appeared = asyncio.Event()
 
         def late_fill():
-            engine.state("live")["positions"]["late"] = {"end": 0}
+            engine.state("live")["positions"]["late"] = {"end": 4102444800}
             appeared.set()
 
         def prepare(installed, revision):
