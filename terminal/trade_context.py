@@ -17,7 +17,8 @@ from .venue import num
 
 EXIT = "time slug key side qty entry exit fees pnl source reason held_seconds"
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
-         "submitted_at acknowledged_at dispatch_block snipe_budget snipe_stage snipe_trend snipe_runner late_trend_model late_trend_hedge")
+         "submitted_at journaled_at send_by acknowledged_at dispatch_block snipe_budget snipe_stage snipe_trend "
+         "snipe_runner late_trend_model late_trend_hedge")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
@@ -262,6 +263,8 @@ def build(path, now, demo, revision):
                       "Expired positions retain their original basis while funded settlement is pending.",
                       "Net already includes fees. Drawdown uses cumulative net by exit time from zero, excluding open risk.",
                       "Orders show cumulative fills per order. Outstanding positions may await settlement.",
+                      "submitted_at starts the local submission. journaled_at follows the Funded journal save.",
+                      "send_by is the local dispatch deadline. Neither submission nor a save proves an order was sent.",
                       "dispatch_block identifies local pre-send failures. Missing values do not establish exchange rejection.",
                       "NDJSON has one record per line. Numeric timestamps are Unix seconds. ET means America/New_York.",
                       "Entry hours use exit time minus recorded holding duration, not individual fill times.",

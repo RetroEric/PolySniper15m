@@ -277,7 +277,9 @@ class Venue:
                 clock = time.monotonic()
                 wait = max(self.next_request, self.blocked_until) - clock
                 if deadline is not None and time.time() + max(wait, 0) >= deadline:
-                    raise SendBlocked("Order deadline passed before sending", reasons={"LOCAL_DEADLINE_PASSED"})
+                    # Preserve an active exchange cooldown even when it outlasts this order.
+                    raise SendBlocked("Order deadline passed before sending", status=429 if self.blocked_until > clock else 0,
+                                      reasons={"LOCAL_DEADLINE_PASSED"})
                 if self.blocked_until > clock:
                     # Let exits, operator controls and reconciliation take their next turn.
                     raise SendBlocked("Exchange rate limit in effect. Request not sent", status=429)

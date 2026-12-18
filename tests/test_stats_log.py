@@ -120,6 +120,7 @@ def test_context_export_from_existing_ledger(tmp_path):
                               "late_trend_estimate": dict(edge=".01", private=secret)}
     live["positions"]["test-round"] = {"slug": "test-round", "qty": "2", "basis": "1", "end": now + 60, "private": secret}
     live["orders"]["blocked"] = dict(slug="test-round", action="sell", state="rejected", filled="0",
+                                     submitted_at=now - .1, send_by=now - .05, journaled_at=now,
                                      dispatch_block="deadline", message=secret)
     ledger.save("live")
     ledger.conn.close()
@@ -170,11 +171,12 @@ def test_context_export_from_existing_ledger(tmp_path):
             "probability": ".72", "break_even": ".68", "edge": ".04"}
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_trend"] is True
         assert samples[1]["modes"]["paper"]["settings"]["schedule"] == paper["schedule"]
-        assert any(json.loads(line).get("dispatch_block") == "deadline"
-                   for line in archive.read("live/orders.ndjson").splitlines())
+        orders = [json.loads(line) for line in archive.read("live/orders.ndjson").splitlines()]
+        [blocked] = [o for o in orders if o.get("dispatch_block") == "deadline"]
+        assert blocked["submitted_at"] < blocked["send_by"] <= blocked["journaled_at"]
         assert len(archive.read("paper/exits.ndjson").splitlines()) == 4
-        entry = next(json.loads(line) for line in archive.read("live/orders.ndjson").splitlines()
-                     if json.loads(line)["action"] == "buy")
+        entry = next(o for o in orders if o["action"] == "buy")
+        assert "journaled_at" not in entry and "send_by" not in entry
         assert entry["late_trend_signal"] == {"confidence": ".92"}
         assert entry["late_trend_estimate"] == {"edge": ".01"}
         assert not archive.read("live/exits.ndjson")

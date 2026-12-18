@@ -57,7 +57,8 @@ SNIPE_RECOVER = "Snipe cost recovery"
 SNIPE_REVERSAL, SNIPE_FAST_REVERSAL = "Snipe reversal", "Snipe high-velocity reversal"
 SNIPE_TRIMS = {SNIPE_REVERSAL, SNIPE_FAST_REVERSAL}
 SNIPE_RETEST, SNIPE_CONTINUE = "Snipe retest", "Snipe continued decline"
-SNIPE_EXIT_SOURCES = {SNIPE_TAKE_PROFIT, SNIPE_RECOVER, *SNIPE_TRIMS, SNIPE_RETEST, SNIPE_CONTINUE}
+SNIPE_REVERSAL_EXITS = {*SNIPE_TRIMS, SNIPE_CONTINUE}
+SNIPE_EXIT_SOURCES = {SNIPE_TAKE_PROFIT, SNIPE_RECOVER, SNIPE_RETEST, *SNIPE_REVERSAL_EXITS}
 SNIPE_CONTINUATION_DROP = D(".03")
 SNIPE_MIN_CHANCE, SNIPE_TAKE_PRICE, SNIPE_MIN_NET = D(".65"), D(".85"), D(".05")
 SNIPE_TEST_BUDGET = D(5)
@@ -226,6 +227,10 @@ def jsonify(value):
 
 class TradeError(ValueError):
     pass
+
+
+class SnipeExitChanged(TradeError):
+    """The drafted sale no longer matches the current Snipe exit plan."""
 
 
 class EntryPriceOutsideBand(TradeError):
@@ -1253,14 +1258,7 @@ class Engine:
                     raise TradeError("The 99¢ cash-out needs a fresh executable bid at the sell limit")
                 order["send_by"] = min(order["expiry"], book["time"] + 5, book.get("observed", book["time"]) + 5)
             elif order["source"] in SNIPE_EXIT_SOURCES:
-                plan = self.snipe_exit_plan(mode, position, market, book, now)
-                if order["kind"] != "immediate" or not plan or plan[:2] != (order["source"], limit):
-                    raise TradeError("Snipe exit needs a fresh qualifying signal and executable bid at the sell limit")
-                if order["source"] in SNIPE_TRIMS and quantity != self.snipe_reversal_size(position, market):
-                    raise TradeError("Snipe reversal size changed")
-                if order["source"] == SNIPE_RECOVER and quantity != snipe_recovery_size(position, market, limit):
-                    raise TradeError("Snipe cost recovery size changed")
-                order["send_by"] = min(order["expiry"], plan[2])
+                order["send_by"] = self.snipe_exit_deadline(order, market, book, now)
             elif order["source"] in {knn_exit.SOURCE, LATE_TREND_HEDGE}:
                 self.validate_test_exit(order, market, book)
             elif order["source"] == volatility.SOURCE:
@@ -1492,6 +1490,8 @@ class Engine:
         if mode == "paper":
             self.paper_match(order, immediate_only=True)
         else:
+            # Persist with the outcome. A second synchronous save here would consume signal time.
+            order["journaled_at"] = self.clock()
             try:
                 placement = await self.venue.place(order, before_send=lambda: self.check_dispatch(order, session))
                 self.require_unique_venue_id(order, placement.id)
@@ -1508,12 +1508,14 @@ class Engine:
                 order.update(state="rejected", message=str(exc))
                 if isinstance(exc, SendBlocked):
                     # Export only bounded local causes, never free-form venue messages.
-                    if "LOCAL_DEADLINE_PASSED" in exc.reasons:
+                    if exc.status == 429:
+                        order["dispatch_block"] = "rate_limit"
+                    elif "LOCAL_DEADLINE_PASSED" in exc.reasons:
                         order["dispatch_block"] = "deadline"
                     elif "SNIPE_QUOTE_CHANGED" in exc.reasons:
                         order["dispatch_block"] = "snipe_quote"
                     else:
-                        order["dispatch_block"] = "rate_limit" if exc.status == 429 else "local_check"
+                        order["dispatch_block"] = "local_check"
                 elif session is not None and "POST_ONLY_WOULD_CROSS" not in exc.reasons:
                     self.stop_funded_automation("Exchange rejected an automated order")
             self.ledger.save(mode)
@@ -1535,6 +1537,13 @@ class Engine:
                 self.require_funded_volatility_armed()
             if order["source"] in {knn_exit.SOURCE, LATE_TREND_HEDGE}:
                 self.validate_test_exit(order, market, book)
+            if order["source"] in SNIPE_REVERSAL_EXITS:
+                deadline = self.snipe_exit_deadline(order, market, book, self.clock())
+                # A newer candle cannot extend an already journaled intent.
+                if self.clock() >= min(order["send_by"], deadline):
+                    raise SendBlocked("Order deadline passed before sending", reasons={"LOCAL_DEADLINE_PASSED"})
+        except SnipeExitChanged as exc:
+            raise SendBlocked(str(exc), reasons={"SNIPE_QUOTE_CHANGED"}) from None
         except TradeError as exc:
             raise SendBlocked(str(exc)) from None
         if order["action"] != "buy":
@@ -2912,6 +2921,23 @@ class Engine:
 
     snipe_reversal_size = staticmethod(snipe_trim_size)
 
+    def snipe_exit_deadline(self, order, market, book, now):
+        mode, source = order["mode"], order["source"]
+        position = self.state(mode)["positions"].get(order["slug"])
+        quantity, limit = num(order["qty"]), num(order["limit"])
+        if not position or position["side"] != order["side"] or quantity > num(position["qty"]):
+            raise SnipeExitChanged("Snipe holding changed")
+        plan = self.snipe_exit_plan(mode, position, market, book, now)
+        if order["kind"] != "immediate" or not plan or plan[:2] != (source, limit):
+            raise SnipeExitChanged("Snipe exit needs a fresh qualifying signal and executable bid at the sell limit")
+        if source in SNIPE_TRIMS and quantity != self.snipe_reversal_size(position, market):
+            raise SnipeExitChanged("Snipe reversal size changed")
+        if source == SNIPE_CONTINUE and quantity != floor_step(num(position["qty"]), num(market["step"])):
+            raise SnipeExitChanged("Snipe remaining size changed")
+        if source == SNIPE_RECOVER and quantity != snipe_recovery_size(position, market, limit):
+            raise SnipeExitChanged("Snipe cost recovery size changed")
+        return min(order["expiry"], plan[2])
+
     def snipe_exit_plan(self, mode, position, market, book, now):
         if position["source"] != SNIPE or not -1 <= now - book["time"] < 5:
             return None
@@ -3105,6 +3131,7 @@ class Engine:
             if reading:
                 self.update_volatility_status(mode, position, reading, "Blocked", "Funded account is disconnected")
             return
+        order = None
         try:
             market, book = self.market_orderable(slug)
             levels = levels_for(book, position["side"], "sell")
@@ -3213,6 +3240,9 @@ class Engine:
                 self.ledger.save(mode)
             await self.submit(order)
         except (TimeoutError, TradeError, VenueError, ArithmeticError, TypeError, KeyError) as exc:
+            # Check expiry before logging the failure, which can itself take a journal write.
+            expired_before_send = (isinstance(exc, SnipeExitChanged) and order is not None
+                                   and order["state"] == "draft" and self.clock() >= order["send_by"])
             if reading:
                 self.update_volatility_status(mode, position, reading, "Blocked", str(exc))
             if self.clock() < self.last_exit.get((mode, slug), 0):
@@ -3220,6 +3250,12 @@ class Engine:
                 if not self.state(mode)["events"] or self.state(mode)["events"][-1]["message"] != message:
                     self.event(mode, message)
                     self.ledger.save(mode)
+        else:
+            expired_before_send = order.get("dispatch_block") == "deadline"
+        if expired_before_send and mode == "live" and order["source"] in SNIPE_REVERSAL_EXITS:
+            # Wait out the old signal and allow at most one new attempt per second.
+            # The next pass must draft a new sale and verify the account again.
+            self.last_exit[mode, slug] = max(order["created"] + 1, order["send_by"])
 
     def knn_exit_limit(self, position, market, book, now, mode="paper"):
         side = position["side"]

@@ -331,6 +331,7 @@ def test_funded_approval_expires_waiting_for_exchange_throttle(rig, monkeypatch,
         assert not requests
         assert order["state"] == "rejected"
         assert "deadline" in order["message"]
+        assert order["dispatch_block"] == "rate_limit"
         assert not engine.state("live")["halt"]
 
     asyncio.run(workflow())
@@ -2285,8 +2286,7 @@ def test_funded_snipe_rechecks_quote_after_throttle(rig, side, bid, ask, size, a
     asyncio.run(workflow())
 
 
-@pytest.mark.parametrize("cause", ["deadline", "rate_limit", "local_check"])
-def test_funded_snipe_reversal_keeps_half_size_and_labels_local_blocks(rig, cause):
+def funded_snipe_reversal(rig):
     engine, sdk, now = rig
     slug = "btc-15-test"
     state = engine.state("live")
@@ -2297,6 +2297,13 @@ def test_funded_snipe_reversal_keeps_half_size_and_labels_local_blocks(rig, caus
     state["positions"][slug] = engine.state("paper")["positions"].pop(slug)
     slow_readings(engine, now[0])
     snipe_book(engine, bid=".39", ask=".41")
+    return state, position
+
+
+@pytest.mark.parametrize("cause", ["deadline", "rate_limit", "local_check"])
+def test_funded_snipe_reversal_keeps_half_size_and_labels_local_blocks(rig, cause):
+    engine, sdk, now = rig
+    state, position = funded_snipe_reversal(rig)
 
     async def block(order, *, before_send):
         raise SendBlocked("private detail", status=429 if cause == "rate_limit" else 0,
@@ -2308,6 +2315,141 @@ def test_funded_snipe_reversal_keeps_half_size_and_labels_local_blocks(rig, caus
     assert sale["source"] == "Snipe reversal" and D(sale["qty"]) == 5
     assert sale["state"] == "rejected" and sale["dispatch_block"] == cause
     assert D(position["qty"]) == 10 and "snipe_first_exit" not in position
+    # Even a predicted deadline miss cannot retry the same still-valid signal.
+    now[0] += 1.5
+    slow_readings(engine, int(now[0]))
+    asyncio.run(engine.maintain())
+    assert len(state["orders"]) == 1
+    now[0] += .5
+    slow_readings(engine, int(now[0]))
+    asyncio.run(engine.maintain())
+    assert len(state["orders"]) == (2 if cause == "deadline" else 1)
+
+
+@pytest.mark.parametrize("stage", ["account", "journal"])
+@pytest.mark.parametrize("continued", [False, True])
+def test_funded_snipe_expired_signal_rechecks_on_fresh_data(rig, monkeypatch, stage, continued):
+    engine, sdk, now = rig
+    state, position = funded_snipe_reversal(rig)
+    if continued:
+        position.update(snipe_first_exit=".43", snipe_trim_left="0")
+    # One-second candles. The previous second's confirmation has only 70 ms left.
+    slow_readings(engine, now[0] - 1)
+    now[0] += .93
+    start = now[0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    save = engine.ledger.save
+    checks, sent = [], []
+
+    def delayed_save(mode):
+        save(mode)
+        if stage == "journal" and now[0] == start and any(o["state"] == "submitting" for o in state["orders"].values()):
+            now[0] += .12
+
+    async def open_ids(slug):
+        checks.append(slug)
+        if stage == "account" and now[0] == start:
+            now[0] += .12
+        return set()
+
+    def exchange(request):
+        sent.append(request.headers["Idempotency-Key"])
+        return httpx.Response(200, json={"id": "accepted"})
+
+    async def workflow():
+        monkeypatch.setattr(engine.ledger, "save", delayed_save)
+        sdk.open_ids = open_ids
+        async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+            sdk.place = Venue(Signer("test", base64.b64encode(bytes(32)).decode()), client).place
+            await engine.maintain()
+            assert not sent and len(checks) == 1 and D(position["qty"]) == 10
+            if stage == "journal":
+                [missed] = state["orders"].values()
+                assert missed["dispatch_block"] == "deadline" and missed["state"] == "rejected"
+                assert missed["submitted_at"] < missed["send_by"] <= missed["journaled_at"] < missed["expiry"]
+            else:
+                assert not state["orders"]
+            now[0] = start + .5
+            slow_readings(engine, int(now[0]))
+            await engine.maintain()
+            assert len(checks) == 1  # No rapid retries.
+            now[0] = start + 1.1
+            snipe_book(engine, bid=".34", ask=".36", seed=False)
+            await engine.maintain()
+            assert len(checks) == 1  # No executable bid at the floor.
+            now[0] = start + 1.2
+            snipe_book(engine, bid=".39", ask=".41", seed=False)
+            await engine.maintain()
+            assert len(checks) == 2
+            [sale] = engine.active_orders("live")
+            assert sent == [sale["id"]] and sale["created"] > start
+            assert sale["source"] == ("Snipe continued decline" if continued else "Snipe reversal")
+            assert D(sale["qty"]) == (10 if continued else 5) and D(sale["limit"]) == D(".35")
+            assert sale["journaled_at"] < sale["send_by"]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("change", ["reference", "bid", "size", "new_signal_after_deadline"])
+def test_funded_snipe_reversal_rechecks_after_throttle(rig, change):
+    engine, sdk, now = rig
+    state, position = funded_snipe_reversal(rig)
+    place = sdk.place
+
+    async def delayed_place(order, *, before_send):
+        now[0] += 2 if change == "new_signal_after_deadline" else 1
+        slow_readings(engine, now[0])
+        if change == "reference":
+            engine.reference["BTC"][now[0]]["close"] = 60001
+        elif change == "bid":
+            snipe_book(engine, bid=".34", ask=".36", seed=False)
+        elif change == "size":
+            position["qty"] = "8"
+        return await place(order, before_send=before_send)
+
+    sdk.place = delayed_place
+    asyncio.run(engine.maintain())
+    [sale] = state["orders"].values()
+    assert not sdk.sent and sale["state"] == "rejected"
+    assert sale["dispatch_block"] == ("deadline" if change == "new_signal_after_deadline" else "snipe_quote")
+    assert "snipe_first_exit" not in position
+
+
+@pytest.mark.parametrize("cause", ["account_mismatch", "uncertain", "zero_fill", "rate_limit"])
+def test_funded_snipe_reversal_preserves_other_exit_guards(rig, cause):
+    engine, sdk, now = rig
+    state, position = funded_snipe_reversal(rig)
+
+    async def blocked(order, *, before_send):
+        raise SendBlocked("Exchange cooldown outlasts signal", status=429, reasons={"LOCAL_DEADLINE_PASSED"})
+
+    async def workflow():
+        if cause == "account_mismatch":
+            sdk.remote_net = D(9)
+        elif cause == "rate_limit":
+            sdk.place = blocked
+        elif cause == "uncertain":
+            sdk.unknown = True
+        else:
+            sdk.report = ("expired", D(0), D(0), D(0))
+        await engine.maintain()
+        sdk.remote_net = D(10)
+        now[0] += 3
+        slow_readings(engine, now[0])
+        snipe_book(engine, bid=".39", ask=".41")
+        await engine.maintain()
+        assert D(position["qty"]) == 10
+        if cause == "account_mismatch":
+            assert not state["orders"] and not sdk.sent
+        else:
+            [sale] = state["orders"].values()
+            if cause == "rate_limit":
+                assert sale["dispatch_block"] == "rate_limit" and not sdk.sent
+            else:
+                assert sdk.sent == [sale["id"]]
+                assert sale["state"] == ("uncertain" if cause == "uncertain" else "expired")
+
+    asyncio.run(workflow())
 
 
 def test_order_lookup_404_blocks_its_round_but_allows_other_markets(rig):
