@@ -43,3 +43,20 @@ Reproduce with a new output directory from the project root.
   --market-limit 3 --combined-limit 6 --session-limit 10 --fixed-budget 2 \
   --late-start 390 --rug-exit --slow-exit
 ```
+
+## Funded setup default, December 19
+
+Use Late Trend alone when no schedule is saved. The December 12–18 ET ledger favors it on Funded net after fees, loss per dollar deployed and realized drawdown. Paper ranks the two differently per dollar deployed, with just 25 Late Trend rounds.
+
+| Mode | Strategy | Closed rounds | Net | Net / deployed | Max realized drawdown |
+|---|---|---:|---:|---:|---:|
+| Funded | Late Trend | 290 | -$1.51 | -0.41% | $10.45 |
+| Funded | Snipe | 501 | -$39.06 | -2.42% | $55.14 |
+| Paper | Late Trend | 25 | -$7.54 | -14.31% | $8.75 |
+| Paper | Snipe | 254 | -$23.58 | -2.58% | $27.83 |
+
+Use only `polysniper-context-20261219-002205-0500.zip`. Pass each mode's exits, orders and positions to `terminal.trade_context.round_scorecard` and compare `breakdowns.source`. All four groups matched entry costs. Assigning slugs with any exit on December 17–18 to a later subset gives Funded Late Trend +$0.015 over 103 rounds and Snipe -$13.16 over 113. This retrospective check overlaps earlier reviews. Market windows, settings and sizing differ. Exchange activity was not independently reconciled.
+
+For the BTC edge filter, restrict live exits to BTC-15 and inspect `breakdowns.late_trend_edge`. Of 143 Late Trend rounds, 118 lacked a usable estimate, 24 met the threshold and just one fell below it (+$0.0024). That provides little evidence for switching the filter on. Exit labels alone cannot show what holding or exiting differently would have earned. Keep the existing rug protection and leave optional tests off pending paired Paper comparisons on later rounds.
+
+For a browser regression check, use a mock account with intercepted requests. With both agents available and no preset, verify the form submits only Late Trend with rug cash-out on, no tests, and edge, slow reversal and dynamic sizing off in a clean browser. Switch to Snipe and reopen setup. Verify Late Trend returns and consent clears. Repeat with a saved Snipe and Scalping schedule and verify only those strategies are selected.

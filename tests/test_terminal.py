@@ -2011,6 +2011,36 @@ def test_paper_snipe_reversal_requires_confirmation_and_bid_floor(rig, side, fas
     asyncio.run(workflow())
 
 
+@pytest.mark.parametrize("qty,left,expected", [("5", "5", 0), ("7", "6", 0), ("6", "7", 0), ("12", "6", 6)])
+def test_snipe_reversal_retry_respects_lot_and_trim_limits(qty, left, expected):
+    position = {"qty": qty, "snipe_trim_left": left}
+    assert Engine.snipe_reversal_size(position, {"minimum": "6", "step": "1"}) == expected
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_snipe_retries_partial_full_reversal_at_minimum(rig, mode):
+    engine, sdk, now = rig
+    slug = "btc-15-test"
+    market = engine.markets[slug]
+    market.update(minimum="6", step="1")
+    position = slow_position(engine, market, now[0])
+    position.update(source="snipe", exits={"take": ".85"})
+    assert engine.snipe_reversal_size(position, market) == 10
+    # Four contracts filled before cancellation. The remaining six are one valid lot.
+    position.update(qty="6", basis="4.80", entry_gross="4.80", snipe_first_exit=".39", snipe_trim_left="6")
+    state = engine.state(mode)
+    if mode == "live":
+        state["account"] = "account"
+        state["positions"][slug] = engine.state("paper")["positions"].pop(slug)
+        sdk.remote_net = D(6)
+        sdk.preview_fee = ".01"
+    slow_readings(engine, now[0])
+    snipe_book(engine, bid=".39", ask=".41")
+    asyncio.run(engine.maintain())
+    [retry] = state["orders"].values()
+    assert retry["source"] == "Snipe reversal" and D(retry["qty"]) == 6
+
+
 @pytest.mark.parametrize("mode", ["paper", "live"])
 @pytest.mark.parametrize("decline", [False, True])
 def test_snipe_partial_trim_before_retest_after_restart(rig, tmp_path, mode, decline):

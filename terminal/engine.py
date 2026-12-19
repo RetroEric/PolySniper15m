@@ -119,6 +119,9 @@ def snipe_trim_size(position, market):
     step, minimum = num(market["step"]), num(market["minimum"])
     if "snipe_trim_left" in position:
         left = num(position["snipe_trim_left"])
+        # A partial full exit can leave exactly one lot, with no second lot to preserve.
+        if left == qty and left >= minimum:
+            return floor_step(left, step)
         return left if minimum <= left <= qty - minimum else D(0)
     half = floor_step(qty / 2, step)
     return half if min(half, qty - half) >= minimum else floor_step(qty, step)

@@ -1361,7 +1361,7 @@ function renderFundedStrategyOptions() {
 for (const control of document.querySelectorAll<HTMLInputElement>(
   '#automation-form input[type="checkbox"]:not(#automation-late-trend-start-auto, #automation-late-trend-edge)',
 )) {
-  if (!control.closest('#automation-tests')) rememberCheckbox(control);
+  if (control.name !== 'strategy' && !control.closest('#automation-tests')) rememberCheckbox(control);
 }
 function sessionLimit(id: string) {
   const slider = input(id);
@@ -1405,7 +1405,7 @@ $('automation-setup').addEventListener('click', () => {
   input('funded-knn').checked = false;
   const preset = state?.funded_schedule_preset;
   for (const option of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
-    option.checked = preset ? !!preset[option.value as Strategy] : option.value === (state?.strategies.snipe != null ? 'snipe' : 'late_trend');
+    option.checked = preset ? !!preset[option.value as Strategy] : option.defaultChecked;
   }
   setupCycle('live', preset);
   $('live-times').hidden = state?.funded_schedule_preset === undefined;

@@ -159,6 +159,12 @@ def test_context_export_from_existing_ledger(tmp_path):
     with zipfile.ZipFile(io.BytesIO(asyncio.run(download()))) as archive:
         assert archive.testzip() is None
         assert all(secret.encode() not in archive.read(name) for name in archive.namelist())
+        guide = archive.read("README.md").decode()
+        prompt = guide.split("## Suggested Codex prompt", 1)[1]
+        for instruction in ("offline and read-only", "Paper (paper/) and Funded (live/)",
+                            "round_scorecard", "Do not subtract fees twice", "local dispatch blocks",
+                            "recommend no change", "chronological out-of-sample test", "forward Paper test"):
+            assert instruction in prompt
         stats = json.loads(archive.read("stats.json"))
         assert stats["samples"] == 2
         samples = [json.loads(line) for line in archive.read("diagnostics.ndjson").splitlines()]
@@ -294,3 +300,31 @@ def test_late_edge_bands_require_one_matched_buy_and_combine_partial_exits():
     assert bands(buy)["unknown"]["rounds"] == 1
     half = matched | {"filled": "1"}
     assert bands(half)["unknown"]["rounds"] == bands(half, half)["unknown"]["rounds"] == 1
+
+
+def test_snipe_regime_uses_initial_filled_buy_once_and_never_backfills():
+    leg = dict(slug="round", key="ETH-15", source="snipe", qty="1", time=1800000000, pnl=".2")
+    buy = dict(slug="round", action="buy", source="snipe", filled="1", gross=".7", created=10)
+    first = buy | {"snipe_range": {"regime": "TRANSITION"}}
+    later = buy | {"created": 20, "snipe_range": {"regime": "RANGE"}}
+
+    def regimes(*orders):
+        return round_scorecard([leg, leg | {"pnl": "-.5"}], orders, [])["breakdowns"]["snipe_entry_regime"]
+
+    result = regimes(later, first, later | {"created": 5, "filled": "0"})
+    assert list(result) == ["TRANSITION"]
+    assert result["TRANSITION"]["rounds"] == 1
+    assert str(result["TRANSITION"]["mean_loss_usd"]) == "-0.3"
+    assert result["TRANSITION"]["mean_win_usd"] is None
+    for ambiguous in (buy, first | {"created": None}, first | {"created": 20},
+                      first | {"snipe_stage": "re-entry"}, first | {"snipe_range": {"regime": "private"}}):
+        assert regimes(ambiguous, later)["unknown"]["rounds"] == 1
+    assert regimes(first)["unknown"]["rounds"] == 1
+
+
+def test_round_payoffs_exclude_flats_and_separate_losses():
+    leg = dict(key="BTC-15", source="snipe", time=1800000000)
+    rows = [dict(leg, slug=str(i), pnl=pnl) for i, pnl in enumerate([".2", ".4", "0", "-1"])]
+    scores = round_scorecard(rows, [], [])["overall"]
+    assert str(scores["mean_win_usd"]) == "0.3"
+    assert str(scores["mean_loss_usd"]) == "-1"
