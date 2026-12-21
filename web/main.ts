@@ -31,7 +31,7 @@ type Preview = { token: string; deadline: number; order: Order; estimated_gross:
 type Alert = { id: string; asset: string; minutes: number; side: Side; timestamp: number; label: string };
 type Signal = { side: Side; name: Strategy; status: string; time: number; maker_bid?: Cash; confidence?: Cash; late_trend_sizing?: LateTrendSizing };
 type ClosedTrade = { time: number; key: string; side: Side; entry: Cash; exit: Cash; qty: Cash; fees: Cash; pnl: Cash; source: string; reason: string; held_seconds?: number | null };
-type Stats = { equity: Cash; cash: Cash; exposure: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null; loss_check: Cash; snipe_risk_remaining?: Cash; daily_loss_limit: Cash; daily_loss_reached: boolean; fees: Cash; count: number; wins: number; started: number; groups: { key: string; source: string; count: number; pnl: Cash }[] };
+type Stats = { equity: Cash; cash: Cash; exposure: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null; loss_check: Cash; daily_risk_committed?: Cash; snipe_risk_remaining?: Cash; daily_loss_limit: Cash; daily_loss_reached: boolean; fees: Cash; count: number; wins: number; started: number; groups: { key: string; source: string; count: number; pnl: Cash }[] };
 type Level = [Cash, Cash];
 type Regime = { regime: string; efficiency: number | null };
 type MreaTrend = Regime & { symbol: string; macro: string; trend_tf: string; range_tf: string; timestamp: number; stale: boolean };
@@ -869,7 +869,7 @@ function renderSignals() {
   const marketModel = state?.late_trend_model;
   const stability = state?.late_trend_stability;
   const fingerprint = JSON.stringify([mode, key, legacyLateTrend, earlyTest, lateTrendCeiling, lateTrendMinimum,
-    marketModel, stability, scheduled, state?.strategies, state?.stats.snipe_risk_remaining,
+    marketModel, stability, scheduled, state?.strategies, state?.stats.snipe_risk_remaining, state?.stats.daily_risk_committed, state?.stats.daily_loss_limit,
     automation?.active ? automation.strategies : [],
     state?.signals?.map(({ time: _stamp, ...signal }) => signal)]);
   if (fingerprint !== signalFingerprint) {
@@ -898,7 +898,10 @@ function renderSignals() {
             : `9:00 to 3:00 left · 99% estimate · ${dip}`;
       const snipeRisk = state?.stats.snipe_risk_remaining;
       const riskDetail = snipeRisk == null ? '' : `<small>Snipe risk budget remaining · ${money(snipeRisk)}</small>`;
-      const timing = name === 'late_trend' ? `<small>${window}</small>`
+      const stats = state?.stats;
+      const lateRisk = mode === 'live' && stats?.daily_risk_committed != null
+        ? `<small>Late Trend risk budget remaining · ${money(Math.max(0, Number(stats.daily_loss_limit) - Number(stats.daily_risk_committed)))}</small>` : '';
+      const timing = name === 'late_trend' ? `<small>${window}</small>` + lateRisk
         : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 2 min of index history required · In a range, the price to beat must favor the trade by more than one standard deviation from the mean · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' + riskDetail : '';
       const sizing = signal?.late_trend_sizing;
       const signalText = signal && (!scheduled || scheduled === name)
@@ -1361,7 +1364,7 @@ function renderFundedStrategyOptions() {
 for (const control of document.querySelectorAll<HTMLInputElement>(
   '#automation-form input[type="checkbox"]:not(#automation-late-trend-start-auto, #automation-late-trend-edge)',
 )) {
-  if (control.name !== 'strategy' && !control.closest('#automation-tests')) rememberCheckbox(control);
+  if (!['strategy', 'market'].includes(control.name) && control.id !== 'automation-consent' && !control.closest('#automation-tests')) rememberCheckbox(control);
 }
 function sessionLimit(id: string) {
   const slider = input(id);
@@ -1404,6 +1407,9 @@ $('automation-setup').addEventListener('click', () => {
   for (const { control } of fundedTests.values()) control.checked = false;
   input('funded-knn').checked = false;
   const preset = state?.funded_schedule_preset;
+  for (const market of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="market"]')) {
+    market.checked = market.defaultChecked;
+  }
   for (const option of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
     option.checked = preset ? !!preset[option.value as Strategy] : option.defaultChecked;
   }
@@ -1424,6 +1430,9 @@ $('automation-setup').addEventListener('click', () => {
   renderFundedStrategyOptions();
   const budget = input('automation-budget');
   if (budget.validity.rangeOverflow) budget.value = budget.max;
+  for (const control of [budget, input('automation-late-trend-percent')]) {
+    if (control.valueAsNumber > Number(control.defaultValue)) control.value = control.defaultValue;
+  }
   text('automation-error', '');
   $<HTMLDialogElement>('automation-dialog').showModal();
 });

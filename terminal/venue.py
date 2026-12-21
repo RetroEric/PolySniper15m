@@ -289,6 +289,8 @@ class Venue:
             await asyncio.sleep(wait)
         if before_send is not None:
             before_send()
+            if deadline is not None and time.time() >= deadline:
+                raise SendBlocked("Order deadline passed before sending", reasons={"LOCAL_DEADLINE_PASSED"})
         if signed:
             headers.update(signer.headers(method, path))
         if key:

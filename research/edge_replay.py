@@ -51,6 +51,7 @@ ARMS = ("baseline", "risk", "liquidity", "spot", "combined")
 PROFILES = {
     "late-trend": ARMS,
     "late-trend-edge": ("baseline", "fee_edge"),
+    "late-trend-markets": ("baseline", "btc_only"),
     "snipe": ("baseline", "no_target", "settlement_only"),
     "snipe-reversal": ("baseline", "full_reversal"),
     "snipe-runner": ("baseline", "runner"),
@@ -263,6 +264,9 @@ class StudyEngine(Engine):
         return ident
 
     async def evaluate(self, slug):
+        # Exclude before sizing and session checks so ETH cannot pause BTC entries.
+        if self.arm == "btc_only" and self.markets[slug]["asset"] != "BTC":
+            return
         key = f"{self.markets[slug]['asset']}-15"
         strategies = [name for name in self.profile.strategies if self.running[name]]
         previous = {name: self.signals.get((key, name), {}).copy() for name in strategies}

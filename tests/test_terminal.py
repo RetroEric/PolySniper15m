@@ -1433,6 +1433,7 @@ def test_snipe_budget_reserves_open_basis_and_remaining_orders_across_resets(rig
     engine.reset_funded_daily_pnl()
     expected = D(20) - 7 - D("2.25") - reserve(D(3), D(".66"))
     assert engine.metrics("live")["day"] == 0
+    assert engine.metrics("live")["daily_risk_committed"] == 20 - expected
     assert engine.metrics("live")["snipe_risk_remaining"] == expected
     assert engine.metrics("paper")["snipe_risk_remaining"] == 10
     restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
@@ -2523,7 +2524,7 @@ def test_funded_ioc_final_receipt_controls_retry_without_lookup(rig, status):
 
     async def workflow():
         sdk.place = place
-        sdk.preview_fee = "0.01"
+        sdk.preview_fee = "0.00"
         await connect_and_arm_manual(engine)
         await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
         late_trend_streak(engine, now)
@@ -2830,7 +2831,8 @@ def test_worker_recovers_old_order_by_signed_trade_history(rig, distinct_second_
 
 
 @pytest.mark.parametrize("deadline_field", ["expiry", "send_by"])
-def test_place_does_not_send_past_deadline_after_exchange_throttle(rig, monkeypatch, deadline_field):
+@pytest.mark.parametrize("delay", ["throttle", "validation"])
+def test_place_does_not_send_past_deadline(rig, monkeypatch, deadline_field, delay):
     engine, _, now = rig
     monkeypatch.setattr(time, "time", lambda: now[0])
     signer = Signer("mock-key", base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode())
@@ -2841,11 +2843,17 @@ def test_place_does_not_send_past_deadline_after_exchange_throttle(rig, monkeypa
     async def workflow():
         async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
             venue = Venue(signer, client)
-            venue.blocked_until = time.monotonic() + 5
+            if delay == "throttle":
+                venue.blocked_until = time.monotonic() + 5
             order = engine.draft(order_payload())
             order[deadline_field] = now[0] + 1
-            with pytest.raises(VenueError) as result:
-                await venue.place(order)
+
+            def validate():
+                assert delay == "validation"
+                now[0] += 1
+
+            with pytest.raises(SendBlocked) as result:
+                await venue.place(order, before_send=validate)
             assert result.value.definite_rejection
             assert "LOCAL_DEADLINE_PASSED" in result.value.reasons
 
@@ -3667,7 +3675,7 @@ def test_late_trend_99_cent_distance_exception(rig, asset, threshold, side, mode
 
     async def workflow():
         if mode == "live":
-            sdk.preview_fee = "0.01"
+            sdk.preview_fee = "0.00"
             await connect_and_arm_manual(engine)
             await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
         else:
@@ -3720,7 +3728,7 @@ def test_late_trend_positions_cash_out_at_99_cents(rig, mode, side):
 
     async def workflow():
         if mode == "live":
-            sdk.preview_fee = "0.01"
+            sdk.preview_fee = "0.00"
             await connect_and_arm_manual(engine)
             await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
         else:
@@ -4056,7 +4064,7 @@ def test_funded_rug_cashout_uses_existing_exit_path_when_session_is_stopped(rig)
 
     async def workflow():
         await connect_and_arm_manual(engine)
-        sdk.preview_fee = "0.01"
+        sdk.preview_fee = "0.00"
         await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"}, late_trend_rug_test=True)
         late_trend_streak(engine, now, side="DOWN")
         await engine.maintain()
@@ -4213,6 +4221,7 @@ def test_funded_late_trend_rechecks_after_preview(rig, monkeypatch, change, reas
     (True, ".84", "spread", "strategy spread limit"),
     (True, ".803", "preview fee", "After-fee edge"),
     (False, ".803", "preview fee", None),
+    (False, ".799", "preview fee", "Estimated win chance"),
 ])
 def test_funded_late_trend_uses_session_spread_and_rechecks_optional_edge(rig, monkeypatch, edge_enabled, confidence, change, reason):
     engine, sdk, now = rig
@@ -4246,6 +4255,90 @@ def test_funded_late_trend_uses_session_spread_and_rechecks_optional_edge(rig, m
                 assert D(estimate["break_even"]) == D(".78") + D(".02") / D(order["qty"])
                 assert D(estimate["edge"]) < D(".01")
         assert not engine.paper_late_trend_filter() and engine.spread == D(".02")
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("change,reason", [
+    ("reversal", "fresh aligned trend"),
+    ("dip", "10 continuous seconds"),
+    ("spread", "spread limit"),
+    ("lower", "at the entry limit"),
+    ("better", None),
+])
+def test_funded_late_trend_rechecks_signal_after_throttling(rig, side, change, reason):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 290
+    original_place = sdk.place
+
+    async def delayed_place(order, *, before_send):
+        now[0] += 1
+        if change == "reversal":
+            late_trend_index(engine, now[0], direction=-1 if side == "UP" else 1)
+        elif change == "dip":
+            late_trend_offer(engine, side=side, offer=".50")
+            late_trend_offer(engine, side=side)
+        elif change == "spread":
+            late_trend_offer(engine, side=side, spread=".05")
+        else:
+            late_trend_offer(engine, side=side, offer=".94" if change == "lower" else ".96")
+        return await original_place(order, before_send=before_send)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"late_trend"})
+        sdk.preview_fee = "0"
+        sdk.place = delayed_place
+        late_trend_streak(engine, now, side=side)
+        await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert sdk.previews and order["side"] == side
+        if reason:
+            assert not sdk.sent and order["state"] == "rejected"
+            assert order["dispatch_block"] == "local_check" and reason in order["message"]
+            assert not engine.metrics("live")["reserved"]
+        else:
+            assert sdk.sent == [order["id"]] and D(order["limit"]) == D(".97")
+            assert order["late_trend_estimate"]["time"] == now[0]
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("stage", ["draft", "dispatch", "exact"])
+def test_funded_late_trend_reserves_peak_drawdown_and_counts_dispatch_once(rig, stage):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 290
+    live = engine.state("live")
+    original_place = sdk.place
+
+    async def place(order, *, before_send):
+        cost = reserve(D(order["qty"]), D(order["limit"]))
+        engine.set_daily_loss_limit("live", D(7) + cost - (D(".01") if stage == "dispatch" else 0))
+        return await original_place(order, before_send=before_send)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        live["blotter"] = [{"time": now[0] - 5, "pnl": "12"}, {"time": now[0] - 2, "pnl": "-7"}]
+        engine.reset_funded_daily_pnl()
+        engine.set_daily_loss_limit("live", D(7 if stage == "draft" else 10))
+        await arm_auto(engine, strategies={"late_trend"})
+        sdk.preview_fee = "0"
+        sdk.place = place
+        late_trend_streak(engine, now)
+        await engine.maintain()
+        if stage == "draft":
+            assert not sdk.sent and not live["orders"]
+            assert "remaining daily risk budget" in engine.funded_signals["BTC-15", "late_trend"]["status"]
+        else:
+            [order] = live["orders"].values()
+            if stage == "dispatch":
+                assert not sdk.sent and order["dispatch_block"] == "local_check"
+                assert engine.metrics("live")["daily_risk_committed"] == 7
+            else:
+                assert sdk.sent == [order["id"]]
 
     asyncio.run(workflow())
 
@@ -4756,7 +4849,7 @@ def test_retired_five_minute_round_cannot_enter_in_either_mode(rig):
     asyncio.run(workflow())
 
 
-@pytest.mark.parametrize("preview_change", [None, "window", "trend", "probability", "higher_offer", "better_offer",
+@pytest.mark.parametrize("preview_change", [None, "fee", "window", "trend", "probability", "higher_offer", "better_offer",
                                            "lower_market_confidence", "interrupted_confidence"])
 def test_funded_late_trend_reads_buying_power_and_rechecks_before_sending(rig, monkeypatch, preview_change):
     engine, sdk, now = rig
@@ -4790,7 +4883,7 @@ def test_funded_late_trend_reads_buying_power_and_rechecks_before_sending(rig, m
             elif preview_change == "interrupted_confidence":
                 late_trend_offer(engine, side="DOWN", offer=".50")
                 late_trend_offer(engine, side="DOWN")
-            return "0.01"
+            return "0.01" if preview_change == "fee" else "0.00"
 
         sdk.balance = refreshed_balance
         sdk.preview = venue_preview
@@ -4798,6 +4891,7 @@ def test_funded_late_trend_reads_buying_power_and_rechecks_before_sending(rig, m
         if preview_change not in (None, "better_offer"):
             assert not engine.state("live")["orders"] and not sdk.sent
             reason = {
+                "fee": "Estimated win chance must exceed 97.88%",
                 "window": "10:00 elapsed until 3:00 remaining", "trend": "fresh aligned trend",
                 "probability": "must exceed 97.20%", "higher_offer": "offer rose above the checked limit",
                 "lower_market_confidence": "must exceed 97.20%", "interrupted_confidence": "10 continuous seconds",
@@ -5133,7 +5227,7 @@ def test_funded_slow_trim_partial_reconciliation_and_restart(rig, tmp_path, side
     now[0] = market["end"] - 290
     async def workflow():
         await connect_and_arm_manual(engine)
-        sdk.preview_fee = ".01"
+        sdk.preview_fee = "0.00"
         await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"},
                        late_trend_rug_test=False, late_trend_slow_reversal=True)
         assert engine.funded_automation_status()["late_trend_slow_reversal"]

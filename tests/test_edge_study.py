@@ -345,22 +345,44 @@ def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_
     assert len(decisions) == 2 and all(D(r["fee_edge"]["edge"]) >= D(".01") for r in decisions)
 
 
-def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):
+def late_trend_capture(tmp_path, assets):
     start = 1797350400
-    market = dict(slug="eth-round", asset="ETH", minutes=15, start=start, end=start + 900,
-                  tick=".01", step=".01", minimum="1", target="2900")
     path = tmp_path / "late.jsonl"
     with path.open("w") as stream:
         def write(t, kind, data):
             stream.write(json.dumps(dict(received=t, kind=kind, data=data)) + "\n")
 
-        write(start, "market", market)
-        for elapsed in range(540, 631):
-            t = start + elapsed
-            write(t, "reference", dict(asset="ETH", time=t, close=3000 + elapsed / 100))
-            write(t, "book", dict(slug=market["slug"], time=t, observed=t, open=True, source="REST",
-                                  bid=[[".95", "50"]], ask=[[".97", "50"]]))
-        write(start + 903, "settlement", dict(slug=market["slug"], payout="1"))
+        for asset in assets:
+            slug = f"{asset}-round"
+            write(start, "market", dict(slug=slug, asset=asset, minutes=15, start=start, end=start + 900,
+                                        tick=".01", step=".01", minimum="1", target="2900"))
+            for elapsed in range(540, 631):
+                t = start + elapsed
+                write(t, "reference", dict(asset=asset, time=t, close=3000 + elapsed / 100))
+                write(t, "book", dict(slug=slug, time=t, observed=t, open=True, source="REST",
+                                      bid=[[".95", "50"]], ask=[[".97", "50"]]))
+            write(start + 903, "settlement", dict(slug=slug, payout="1"))
+            start += 1800
+    return path
+
+
+def test_late_trend_btc_only_keeps_skipped_eth_winner_in_comparison(tmp_path):
+    path = late_trend_capture(tmp_path, ["ETH", "BTC"])
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("late-trend-markets", session_pause=False)))
+    holdout = report["partitions"]["holdout"]
+    assert holdout["scored_rounds"] == 2
+    for scenario in holdout["scenarios"].values():
+        baseline, candidate = (scenario["arms"][key] for key in ("baseline", "btc_only"))
+        assert baseline["filled_entries"] == 2 and candidate["filled_entries"] == 1
+        assert candidate["net_by_market"] == {"BTC-round": baseline["net_by_market"]["BTC-round"]}
+        assert candidate["net_per_eligible_round"] == candidate["net"] / 2
+        assert scenario["comparisons"]["btc_only"]["net_improvement"] == -baseline["net_by_market"]["ETH-round"]
+        assert candidate["reconciled"] and baseline["reconciled"]
+
+
+def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):
+    path = late_trend_capture(tmp_path, ["ETH"])
     report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
                                 profile=Profile("late-trend-edge", session_pause=False)))
     arms = report["partitions"]["holdout"]["by_asset"]["ETH"]["scenarios"]["ordinary"]["arms"]

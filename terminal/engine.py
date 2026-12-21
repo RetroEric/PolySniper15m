@@ -1062,10 +1062,11 @@ class Engine:
             loss_check -= sum((reserve(num(o["qty"]) - num(o["filled"]), num(o["limit"]))
                                for o in active_orders if o["action"] == "buy" and (o.get("lookup_missing") or self.acknowledged_uncertain(o))), D(0))
         loss_limit = num(state.get("daily_loss_limit", DEFAULT_DAILY_LOSS_LIMIT))
-        # Snipe reserves the full downside of every holding and working buy once.
+        # Reserve the full downside of every holding and working buy once.
         # The display reset must not erase losses or the day's high-water mark.
         snipe_limit = min(loss_limit, SNIPE_SCALE_LOSS_LIMIT) if self.strategy_test(mode, "snipe_scale") else loss_limit
-        snipe_remaining = floor_step(max(D(0), snipe_limit - (daily_peak - daily) - basis - caps), CENT)
+        committed = daily_peak - daily + basis + caps
+        snipe_remaining = floor_step(max(D(0), snipe_limit - committed), CENT)
         allocation = self.funded_allocation() if mode == "live" else None
         cash = num(state["cash"]) if allocation is None else allocation + pnl - basis
         equity = None if pending else cash + sum(marks, D(0))
@@ -1075,7 +1076,7 @@ class Engine:
         return {"cash": cash, "available": budget_free, "equity": equity, "exposure": basis + caps, "reserved": caps,
                 "realized": pnl, "day": daily if reset_at is None else reported_day,
                 "day_pnl_reset_at": reset_at, "loss_check": loss_check,
-                "snipe_risk_remaining": snipe_remaining,
+                "daily_risk_committed": committed, "snipe_risk_remaining": snipe_remaining,
                 "daily_loss_limit": loss_limit, "daily_loss_reached": loss_check <= -loss_limit}
 
     def market_chaos_enabled(self, mode):
@@ -1158,6 +1159,46 @@ class Engine:
                 raise TradeError("KNN profitable exit is no longer available")
         order["send_by"] = deadline
 
+    def validate_late_trend_entry(self, order, market, book, now):
+        mode, slug = order["mode"], order["slug"]
+        self.sample_late_trend_confidence(slug, now=now)
+        starts_after = self.late_trend_start_after(mode, market)
+        require_late_trend_window(market, now, starts_after=starts_after)
+        if num(order["limit"]) > LATE_TREND_MAX_PRICE:
+            raise TradeError("Late Trend requires an offer of 98¢ or less")
+        history = self.reference[market["asset"]]
+        end = max(history, default=0)
+        if (not -1 <= now - end <= 5
+                or late_trend_signal(market, history, now, end, starts_after=starts_after) != order["side"]):
+            raise TradeError("Late Trend entry needs a fresh aligned trend")
+        session = self.automation if mode == "live" else None
+        spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
+        confidence = self.entry_confidence(mode, market, book, order["side"], now)
+        self.late_trend_quote(market, book, order["side"], spread, confidence=confidence,
+                              now=now, limit=num(order["limit"]), starts_after=starts_after, mode=mode)
+        quantity, price = num(order["qty"]), num(order["limit"])
+        depth = self.late_trend_entry_depth(order, book)
+        if depth < num(market["minimum"]):
+            raise TradeError("Executable offer depth at the entry limit is below the market minimum")
+        if quantity > 0:
+            preview_fee = num(order.get("funded_preview_fee", 0))
+            break_even = price + max(preview_fee, fee(quantity, price)) / quantity
+            if confidence <= break_even:
+                raise TradeError(f"Estimated win chance must exceed {break_even:.2%} after entry fees")
+            edge = confidence - break_even
+            if session and session.late_trend_edge_filter and market_key(market) == late_trend.MARKET:
+                if depth < quantity:
+                    raise TradeError("Insufficient depth at the entry limit for the checked size")
+                if edge < late_trend.MIN_EDGE:
+                    raise TradeError("After-fee edge is below 1¢ per contract")
+                if "decision" in order:
+                    order["decision"]["edge_check"] = {"confidence": confidence, "break_even": break_even, "edge": edge}
+            # Refresh at each validation, including the final pre-submit check.
+            order["late_trend_estimate"] = {
+                "time": now, "start_after": starts_after, "confidence": str(confidence),
+                "break_even": str(break_even), "edge": str(edge), "depth": str(depth),
+            }
+
     def validate(self, order):
         mode, slug = order["mode"], order["slug"]
         if order["action"] == "buy" and self.upgrade_pending:
@@ -1181,45 +1222,7 @@ class Engine:
         ):
             raise TradeError("1h Late Trend requires a fresh hourly paper order book")
         if order["action"] == "buy" and order["source"] == LATE_TREND:
-            self.sample_late_trend_confidence(slug, now=now)
-            starts_after = self.late_trend_start_after(mode, market)
-            require_late_trend_window(market, now, starts_after=starts_after)
-            if num(order["limit"]) > LATE_TREND_MAX_PRICE:
-                raise TradeError("Late Trend requires an offer of 98¢ or less")
-            history = self.reference[market["asset"]]
-            end = max(history, default=0)
-            if (not -1 <= now - end <= 5
-                    or late_trend_signal(market, history, now, end, starts_after=starts_after) != order["side"]):
-                raise TradeError("Late Trend entry needs a fresh aligned trend")
-            session = self.automation if mode == "live" else None
-            spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
-            confidence = self.entry_confidence(mode, market, book, order["side"], now)
-            self.late_trend_quote(market, book, order["side"], spread, confidence=confidence,
-                                  now=now, limit=num(order["limit"]), starts_after=starts_after, mode=mode)
-            quantity, price = num(order["qty"]), num(order["limit"])
-            depth = self.late_trend_entry_depth(order, book)
-            if depth < num(market["minimum"]):
-                raise TradeError("Executable offer depth at the entry limit is below the market minimum")
-            if quantity > 0:
-                entry_fee = fee(quantity, price)
-                required = price + entry_fee / quantity
-                if confidence <= required:
-                    raise TradeError(f"Estimated win chance must exceed {required:.2%} after rounded entry fees")
-                preview_fee = num(order.get("funded_preview_fee", 0))
-                break_even = price + max(preview_fee, entry_fee) / quantity
-                edge = confidence - break_even
-                if session and session.late_trend_edge_filter and market_key(market) == late_trend.MARKET:
-                    if depth < quantity:
-                        raise TradeError("Insufficient depth at the entry limit for the checked size")
-                    if edge < late_trend.MIN_EDGE:
-                        raise TradeError("After-fee edge is below 1¢ per contract")
-                    if "decision" in order:
-                        order["decision"]["edge_check"] = {"confidence": confidence, "break_even": break_even, "edge": edge}
-                # Refresh at each validation, including the final pre-submit check.
-                order["late_trend_estimate"] = {
-                    "time": now, "start_after": starts_after, "confidence": str(confidence),
-                    "break_even": str(break_even), "edge": str(edge), "depth": str(depth),
-                }
+            self.validate_late_trend_entry(order, market, book, now)
         elif order["action"] == "buy" and order["source"] == SNIPE:
             self.validate_snipe_entry(order, market, book)
         if order["expiry"] <= now or order["expiry"] > market["end"]:
@@ -1293,6 +1296,9 @@ class Engine:
         totals = self.metrics(mode)
         if totals["daily_loss_reached"]:
             raise TradeError("Daily loss limit reached")
+        if (mode == "live" and order["source"] == LATE_TREND
+                and needed + totals["daily_risk_committed"] > totals["daily_loss_limit"]):
+            raise TradeError("Late Trend order exceeds remaining daily risk budget")
         if order["source"] == SNIPE and needed > totals["snipe_risk_remaining"]:
             raise TradeError("Snipe order exceeds remaining daily risk budget")
         headroom = self.buying_headroom(mode, totals)
@@ -1558,7 +1564,19 @@ class Engine:
             raise SendBlocked("Funded session changed before submission")
         if market["end"] - self.clock() <= 10:
             raise SendBlocked("Round too close to expiry before submission")
-        if session is not None and order["source"] == SNIPE:
+        if session is not None and order["source"] == LATE_TREND:
+            # The submitting order is already reserved. Include any change during throttling.
+            totals = self.metrics("live")
+            if totals["daily_risk_committed"] > totals["daily_loss_limit"]:
+                raise SendBlocked("Late Trend order exceeds remaining daily risk budget")
+            # Feeds can change while the order waits for the venue throttle.
+            try:
+                now = self.clock()
+                self.require_stable_strategy_entry(order, market, now)
+                self.validate_late_trend_entry(order, market, book, now)
+            except TradeError as exc:
+                raise SendBlocked(str(exc)) from None
+        elif session is not None and order["source"] == SNIPE:
             # A lower offer can also mean the midpoint or executable depth collapsed during throttling.
             try:
                 self.validate_snipe_entry(order, market, book)
