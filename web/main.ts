@@ -52,6 +52,7 @@ type FundedAutomation = { active: false; reason: string } | {
   late_trend_early_test?: boolean;
   late_trend_rug_test?: boolean;
   late_trend_slow_reversal?: boolean;
+  late_trend_dynamic_sizing?: boolean;
   hypervisor_cap?: boolean; hypervisor_reference_balance?: Cash | null;
 };
 type State = {
@@ -141,7 +142,7 @@ const time = (value: number) => clockFormat.format(value * 1000);
 const clean = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] ?? char));
 const adash = '––';
 let state: State | undefined;
-let mode: Mode = 'live';
+let mode: Mode = new URLSearchParams(location.search).get('mode') === 'paper' ? 'paper' : 'live';
 let key = 'BTC-15';
 let tab = 'blotter';
 let csrf = '';
@@ -310,6 +311,11 @@ function changeMarket(value: string) {
   connect();
 }
 
+function renderMode() {
+  pressed('[data-mode]', 'mode', mode);
+  $<HTMLAnchorElement>('status-link').href = mode === 'paper' ? '/status?mode=paper' : '/status';
+}
+
 function changeMode(value: Mode) {
   if (mode === value) return;
   mode = value;
@@ -317,7 +323,11 @@ function changeMode(value: Mode) {
   $<HTMLDetailsElement>('volatility-control').open = false;
   editingPaperKnn = false;
   $<HTMLDetailsElement>('paper-knn-control').open = false;
-  pressed('[data-mode]', 'mode', mode);
+  const url = new URL(location.href);
+  if (mode === 'paper') url.searchParams.set('mode', mode);
+  else url.searchParams.delete('mode');
+  history.replaceState(null, '', url);
+  renderMode();
   connect();
 }
 
@@ -849,6 +859,7 @@ function renderSignals() {
       + (automation.max_spread == null ? '' : ` · ${cents(automation.max_spread)} max spread`)
       + (automation.late_trend_edge_filter ? ' · BTC 15m edge check' : '')
       + (automation.strategies.includes('late_trend') ? ` · Late Trend ${qty(automation.late_trend_percent)}% of buying power` : '')
+      + (automation.late_trend_dynamic_sizing ? ' · Confidence-based sizing' : '')
       + (automation.tests ?? []).map(name => ' · ' + clean(fundedTests.get(name)?.label ?? name)).join('')
       + (automation.knn_margin == null ? '' : ' · KNN ' + cents(automation.knn_margin))
       + (automation.hypervisor_cap ? ' · Hypervisor cap active' : '')
@@ -1338,7 +1349,7 @@ function renderFundedStrategyOptions() {
   const opening = draftStart != null && start.validity.valid ? draftStart : stability?.opens_after;
   const openingRule = auto.checked
     ? `Auto chooses a start between ${durationLabel(stability?.auto_min ?? 300)} and ${durationLabel(stability?.auto_max ?? 660)} elapsed for each round, with ${durationLabel(stability?.auto_default ?? 390)} as the default.`
-    : `Late Trend scans from ${durationLabel(opening ?? stability?.opens_after ?? 600)} elapsed.`;
+    : `Late Trend scans from ${durationLabel(opening ?? stability?.opens_after ?? 510)} elapsed.`;
   const dip = ceiling == null ? 'dip from above 98¢ into 95–98¢' : `dip from above ${cents(ceiling)} to ${cents(ceiling)} or less`;
   const thresholdRule = stability?.ramp_start_remaining != null
     ? `The threshold is ${percent(stability.open_confidence ?? null)} at ${durationLabel(stability.ramp_start_remaining)} or more remaining and falls linearly to ${percent(stability.close_confidence ?? null)} at the cutoff.`
@@ -1362,7 +1373,7 @@ function renderFundedStrategyOptions() {
   input('automation-late-trend-rug-test').disabled = !enabled || !hasRugTest;
 }
 for (const control of document.querySelectorAll<HTMLInputElement>(
-  '#automation-form input[type="checkbox"]:not(#automation-late-trend-start-auto, #automation-late-trend-edge)',
+  '#automation-form input[type="checkbox"]:not(#automation-late-trend-start-auto, #automation-late-trend-edge, #automation-hypervisor)',
 )) {
   if (!['strategy', 'market'].includes(control.name) && control.id !== 'automation-consent' && !control.closest('#automation-tests')) rememberCheckbox(control);
 }
@@ -1381,7 +1392,7 @@ function resetSessionLimit(id: string) {
   slider.oninput = update;
   update();
 }
-let fundedStartSaved = false;
+const savedFundedFields = new Set<string>();
 for (const id of ['automation-budget', 'automation-max-spread', 'automation-late-trend-percent', 'automation-late-trend-start']) {
   const control = input(id);
   const key = `roundline.funded-form.${id}`;
@@ -1389,18 +1400,43 @@ for (const id of ['automation-budget', 'automation-max-spread', 'automation-late
     const saved = localStorage.getItem(key);
     if (saved !== null) {
       control.value = saved;
-      if (id === 'automation-late-trend-start') fundedStartSaved = true;
+      savedFundedFields.add(id);
     }
   } catch { /* The form remains usable when browser storage is unavailable. */ }
   control.addEventListener('input', () => {
-    if (id === 'automation-late-trend-start') fundedStartSaved = true;
+    savedFundedFields.add(id);
     try { localStorage.setItem(key, control.value); }
     catch { /* Keep the current value for this page. */ }
   });
 }
-for (const control of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"], #automation-btc-15')) {
-  control.addEventListener('change', renderFundedStrategyOptions);
+// Keep Late Trend's session-wide defaults out of other strategies and saved schedules.
+const sessionEdits = new Set<string>();
+for (const id of ['automation-btc-15', 'automation-eth-15', 'automation-hypervisor', 'automation-hypervisor-reference']) {
+  input(id).addEventListener('input', () => sessionEdits.add(id));
 }
+function applySessionDefaults() {
+  const lateOnly = input('automation-late-trend').checked &&
+    document.querySelectorAll('#automation-form input[name="strategy"]:checked').length === 1;
+  const eth = input('automation-eth-15');
+  const cap = input('automation-hypervisor');
+  const reference = input('automation-hypervisor-reference');
+  const spread = input('automation-max-spread');
+  if (!sessionEdits.has('automation-btc-15') && !sessionEdits.has(eth.id)) eth.checked = lateOnly;
+  if (!sessionEdits.has(cap.id) && !sessionEdits.has(reference.id)) {
+    cap.checked = lateOnly && !!state?.funded_hypervisor_supported;
+    reference.value = cap.checked ? reference.defaultValue : '';
+  }
+  if (!savedFundedFields.has(spread.id)) spread.value = lateOnly ? spread.defaultValue : '2';
+  renderFundedHypervisorReference();
+}
+for (const control of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
+  control.addEventListener('change', () => {
+    input('automation-consent').checked = false;
+    applySessionDefaults();
+    renderFundedStrategyOptions();
+  });
+}
+input('automation-btc-15').addEventListener('change', renderFundedStrategyOptions);
 input('automation-late-trend-start').addEventListener('input', renderFundedStrategyOptions);
 input('automation-late-trend-start-auto').addEventListener('change', renderFundedStrategyOptions);
 $('automation-setup').addEventListener('click', () => {
@@ -1418,14 +1454,13 @@ $('automation-setup').addEventListener('click', () => {
   input('automation-consent').checked = false;
   resetSessionLimit('automation-max-orders');
   resetSessionLimit('automation-minutes');
-  input('automation-hypervisor').checked = false;
+  sessionEdits.clear();
+  applySessionDefaults();
   input('automation-late-trend-edge').checked = false;
-  input('automation-hypervisor-reference').value = '';
-  renderFundedHypervisorReference();
   const timing = state?.late_trend_stability;
   input('automation-late-trend-start-auto').checked = timing?.automatic === true;
-  if (!fundedStartSaved) {
-    input('automation-late-trend-start').value = durationLabel(timing?.manual_opens_after ?? timing?.opens_after ?? 600);
+  if (!savedFundedFields.has('automation-late-trend-start')) {
+    input('automation-late-trend-start').value = durationLabel(timing?.manual_opens_after ?? timing?.opens_after ?? 510);
   }
   renderFundedStrategyOptions();
   const budget = input('automation-budget');
@@ -1840,7 +1875,7 @@ shortcutSetting.addEventListener('change', showShortcutState);
 showShortcutState();
 
 pressed('[data-market]', 'market', key, 'selected');
-pressed('[data-mode]', 'mode', mode);
+renderMode();
 pressed('[data-chart]', 'chart', selectedChart);
 pressed('[data-range]', 'range', selectedRange);
 pressed('[data-tab]', 'tab', tab);

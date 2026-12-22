@@ -78,7 +78,8 @@ HOURLY_LATE_TREND = "late_trend_hourly"
 HOURLY_CASH_OUT = "1h Late Trend 45¢ cash-out"
 HOURLY_EXIT_BID = D(".45")
 LATE_TREND_MINUTES, LATE_TREND_CLOSE_BUFFER = 15, 180
-DEFAULT_LATE_TREND_START = 600
+DEFAULT_LATE_TREND_START = 510
+DEFAULT_LATE_TREND_SPREAD = D(".03")
 LATE_TREND_MAX_PRICE = D(".98")
 LATE_TREND_CONFIDENCE_RAMP_START = 300
 LATE_TREND_OPEN_CONFIDENCE, LATE_TREND_CLOSE_CONFIDENCE = D(".80"), D(".75")
@@ -89,7 +90,16 @@ MAX_LATE_TREND_START = LATE_TREND_MINUTES * 60 - LATE_TREND_CLOSE_BUFFER - LATE_
 RUG_LOOKBACK, RUG_CONFIRM = 10, 3
 RUG_MIN_INDEX_MOVE, RUG_NOISE_MULTIPLE = .0005, 5
 RUG_BID_DROP = D(".10")
-DEFAULT_LATE_TREND_PERCENT = D("1")
+DEFAULT_FUNDED_LATE_TREND_PERCENT = D("2")
+DEFAULT_FUNDED_LATE_TREND_BUDGET = D("2")
+DEFAULT_PAPER_SETTINGS = {
+    "strategy_spread": str(DEFAULT_LATE_TREND_SPREAD), "late_trend_percent": "3",
+    "late_trend_start_after": DEFAULT_LATE_TREND_START, "late_trend_momentum": True, "late_trend_dynamic_sizing": True,
+    "late_trend_rug_test": True, "late_trend_slow_reversal": True,
+    "hypervisor_enabled": True, "hypervisor_reference_balance": "1000",
+}
+# Keep historical comparisons independent of new installation preferences.
+REPLAY_PAPER_SETTINGS = {"late_trend_start_after": 600, "late_trend_percent": "1", "strategy_spread": ".02"}
 ETH_15_PAPER_ENTRY_CAP = D("5")
 log = logging.getLogger("roundline")
 
@@ -305,7 +315,7 @@ class ConfidenceStreak:
 class Ledger:
     """A single app worker owns the transaction journal for both isolated modes."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, paper_defaults=DEFAULT_PAPER_SETTINGS):
         self.conn = sqlite3.connect(path)
         self.save_ms = deque(maxlen=2048)
         self.funded_save_failed = False
@@ -330,6 +340,8 @@ class Ledger:
                 "cash": "100", "started": time.time(), "positions": {}, "orders": {},
                 "blotter": [], "events": [], "halt": False, "spent_depth": {}, "account": None,
             }
+            if row is None and mode == "paper":
+                self.data[mode].update(paper_defaults)
             for order in self.data[mode]["orders"].values():
                 if order["state"] == "submitting":
                     order["state"] = "uncertain"
@@ -734,7 +746,7 @@ class Engine:
         self.ledger.save("live")
 
     def paper_late_trend_percent(self):
-        return num(self.state("paper").get("late_trend_percent", DEFAULT_LATE_TREND_PERCENT))
+        return num(self.state("paper").get("late_trend_percent", DEFAULT_PAPER_SETTINGS["late_trend_percent"]))
 
     def set_paper_late_trend_percent(self, percent):
         self.state("paper")["late_trend_percent"] = str(percent)
@@ -899,12 +911,21 @@ class Engine:
             "hypervisor_reference_balance": session.hypervisor_reference_balance,
         }
 
-    async def arm_funded_automation(self, *, markets, strategies, budget, max_orders, duration_minutes,
-                                    late_trend_percent=DEFAULT_LATE_TREND_PERCENT, late_trend_rug_test=True,
-                                    late_trend_start_after=None, late_trend_start_auto=None, late_trend_slow_reversal=False,
-                                    late_trend_dynamic_sizing=False, hypervisor_cap=False,
-                                    hypervisor_reference_balance=None, max_spread=DEFAULT_STRATEGY_SPREAD,
+    async def arm_funded_automation(self, *, markets, strategies, budget=None, max_orders, duration_minutes,
+                                    late_trend_percent=DEFAULT_FUNDED_LATE_TREND_PERCENT, late_trend_rug_test=True,
+                                    late_trend_start_after=None, late_trend_start_auto=None, late_trend_slow_reversal=True,
+                                    late_trend_dynamic_sizing=True, hypervisor_cap=None,
+                                    hypervisor_reference_balance=None, max_spread=None,
                                     late_trend_edge_filter=False, schedule=None, tests=(), knn_margin=None):
+        late_only = strategies == {LATE_TREND}
+        if budget is None:
+            budget = min(DEFAULT_FUNDED_LATE_TREND_BUDGET, self.per_buy_limit("live")) if late_only else PER_ORDER
+        if max_spread is None:
+            max_spread = DEFAULT_LATE_TREND_SPREAD if late_only else DEFAULT_STRATEGY_SPREAD
+        if hypervisor_cap is None:
+            hypervisor_cap = late_only
+            if late_only and hypervisor_reference_balance is None:
+                hypervisor_reference_balance = D(100)
         tests = frozenset(tests)
         if tests - FUNDED_TESTS or any(not any(t.startswith(name + "_") for name in strategies) for t in tests):
             raise TradeError("Select the matching strategy for each funded test")
@@ -926,7 +947,6 @@ class Engine:
             raise TradeError("Maximum spread must be between 1¢ and 5¢ in whole cents")
         if late_trend_edge_filter and (LATE_TREND not in strategies or late_trend.MARKET not in markets):
             raise TradeError("The edge check requires BTC 15m and Late Trend")
-        late_only = strategies == {LATE_TREND}
         if not D(0) < budget <= self.per_buy_limit("live") \
                 or (max_orders is not None and (type(max_orders) is not int or not 1 <= max_orders <= 500)) \
                 or (duration_minutes is not None and (type(duration_minutes) is not int or not 1 <= duration_minutes <= 1440)) \
@@ -961,7 +981,8 @@ class Engine:
             str(uuid.uuid4()), frozenset(markets), frozenset(strategies), budget, max_orders,
             now, None if duration_minutes is None else now + duration_minutes * 60,
             late_trend_percent, late_trend_rug_test, starts_after,
-            late_trend_slow_reversal, late_trend_dynamic_sizing, hypervisor_cap, hypervisor_reference_balance,
+            LATE_TREND in strategies and late_trend_slow_reversal,
+            LATE_TREND in strategies and late_trend_dynamic_sizing, hypervisor_cap, hypervisor_reference_balance,
             late_trend_start_auto=LATE_TREND in strategies and automatic,
             max_spread=max_spread, late_trend_edge_filter=late_trend_edge_filter,
             schedule=dict(schedule) if schedule else None, tests=tests, knn_margin=knn_margin,

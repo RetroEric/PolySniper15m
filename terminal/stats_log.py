@@ -109,6 +109,24 @@ class StatsLog:
                                  (now - hours * 3600, now))
         return [json.loads(row[0]) for row in rows]
 
+    def paper_equity_points(self, start, end, interval):
+        # Select one existing sample per chart bucket before decoding any diagnostics.
+        rows = self.conn.execute("""
+            SELECT time, payload FROM diagnostic_stats WHERE bucket IN (
+                SELECT MAX(bucket) FROM diagnostic_stats
+                WHERE bucket BETWEEN ? AND ? AND time BETWEEN ? AND ?
+                GROUP BY bucket / ?
+            ) ORDER BY bucket
+        """, (int(start // INTERVAL), int(end // INTERVAL), start, end, interval // INTERVAL))
+        points = []
+        for stamp, payload in rows:
+            sample = json.loads(payload)
+            age = sample.get("worker_age_seconds")
+            metrics = sample["modes"]["paper"]["metrics"]
+            points.append({"bucket": int(stamp // interval), "time": stamp, "value": metrics.get("equity"),
+                           "worker_ok": None if age is None else int(0 <= age <= 15)})
+        return points
+
     async def run(self, engine):
         while True:
             try:

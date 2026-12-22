@@ -23,6 +23,7 @@ from terminal.engine import (
     HOURLY_LATE_TREND,
     LATE_TREND_HEDGE,
     MARKET_KEYS,
+    REPLAY_PAPER_SETTINGS,
     Engine,
     Ledger,
     TradeError,
@@ -105,7 +106,10 @@ class MockVenue:
 def rig(tmp_path, request):
     now = [START if getattr(request, "param", None) == "round_open" else START + 30]
     sdk = MockVenue()
-    engine = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    # Test individual signals without the optional Hypervisor, momentum or exit rules.
+    ledger = (Ledger(tmp_path / "engine.sqlite") if getattr(request, "param", None) == "new_setup"
+              else Ledger(tmp_path / "engine.sqlite", paper_defaults={"late_trend_percent": "1"}))
+    engine = Engine(ledger, sdk, clock=lambda: now[0])
     # Existing strategy scenarios isolate their own entry rules from the chaos pause.
     if getattr(request, "param", None) != "market_chaos_default":
         for mode in ("paper", "live"):
@@ -895,7 +899,8 @@ def test_replay_stream_uses_recorded_market_and_realized_fees(tmp_path, capsys):
             book(engine, bid=".98", ask=".99", slug=slug)
         finally:
             engine.ledger.conn.close()
-        replay = Engine(Ledger(tmp_path / "replay.sqlite"), feeds.DemoVenue(), demo=True, clock=lambda: clock[0])
+        ledger = Ledger(tmp_path / "replay.sqlite", paper_defaults=REPLAY_PAPER_SETTINGS)
+        replay = Engine(ledger, feeds.DemoVenue(), demo=True, clock=lambda: clock[0])
         replay.running.update({"scalp": True, "range_scalp": True})
         try:
             await feeds.replay(tmp_path / "capture.ndjson", replay, lambda stamp: clock.__setitem__(0, stamp))
@@ -1364,7 +1369,10 @@ def test_global_stock_calendar_uses_early_closes_holidays_and_off_market_hours()
 
 
 async def arm_auto(engine, **settings):
+    # Isolate the strategy under test at a fixed 1% unless a case requests other controls.
     kwargs = {"markets": {"BTC-15"}, "strategies": {"scalp"}, "budget": D("3.00"),
+              "late_trend_percent": D(1), "late_trend_dynamic_sizing": False, "hypervisor_cap": False,
+              "late_trend_slow_reversal": False, "max_spread": D(".02"),
               "max_orders": 6, "duration_minutes": 60}
     await engine.arm_funded_automation(**(kwargs | settings))
 
@@ -3613,6 +3621,111 @@ def late_trend_streak(engine, now, **quote):
         late_trend_offer(engine, **quote)
 
 
+@pytest.mark.parametrize("rig", ["new_setup"], indirect=True)
+def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_path):
+    engine, sdk, now = rig
+    sdk.preview_fee = "0"
+    assert not engine.live_armed and not any(engine.running.values())
+    paper = snapshot(engine, "paper", "BTC-15")
+    assert paper["spread"] == D(".03") and paper["paper_late_trend_percent"] == 3
+    assert paper["paper_late_trend_momentum"] and paper["paper_late_trend_dynamic_sizing"]
+    assert not paper["paper_late_trend_filter"] and not paper["paper_late_trend_hedge"]
+    assert paper["hypervisor"]["paper_enabled"] and paper["hypervisor"]["paper_reference_balance"] == 1000
+    assert paper["late_trend_stability"]["opens_after"] == 510 and not paper["late_trend_stability"]["automatic"]
+    app = create_app(tmp_path / "defaults.sqlite", supplied_engine=engine)
+    origin = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+            body = {"markets": list(MARKET_KEYS), "strategies": ["late_trend"], "max_orders": None,
+                    "duration_minutes": None, "confirmation": "ARM FUNDED AUTOMATION"}
+            path = "/api/funded-automation/arm"
+            assert (await client.post(path, headers=headers, json=body)).status_code == 409
+            await connect_and_arm_manual(engine)
+            response = await client.post(path, headers=headers, json=body)
+            assert response.status_code == 200
+            session = response.json()
+            assert session["max_orders"] is session["expires"] is None
+            assert session["budget"] == "2" and session["max_spread"] == "0.03"
+            assert session["late_trend_percent"] == "2" and session["late_trend_dynamic_sizing"]
+            assert session["late_trend_start_after"] == 510 and not session["late_trend_start_auto"]
+            assert session["hypervisor_cap"] and session["hypervisor_reference_balance"] == "100"
+            assert not session["tests"] and not session["late_trend_edge_filter"]
+            engine.set_paper_strategy("late_trend", True)
+            for elapsed in range(509, 521):
+                now[0] = START + elapsed
+                late_trend_offer(engine, offer=".86", spread=".03")
+                await engine.maintain()
+                for mode in ("paper", "live"):
+                    assert bool(engine.state(mode)["orders"]) == (elapsed == 520)
+            [simulated] = engine.state("paper")["orders"].values()
+            [funded] = engine.state("live")["orders"].values()
+            assert sdk.sent == [funded["id"]]
+            for order in (simulated, funded):
+                assert order["late_trend_slow_reversal"] and order["late_trend_rug_test"]
+                assert order["late_trend_estimate"]["start_after"] == 510
+            assert simulated["hypervisor"]["reference_balance"] == "1000"
+            assert simulated["late_trend_sizing"]["base_budget"] == 3
+            assert D("1.50") < simulated["late_trend_sizing"]["budget"] < 3
+            assert funded["hypervisor"]["reference_balance"] == "100"
+            assert 0 < D(funded["decision"]["budget"]) < D("1.50")
+
+    asyncio.run(workflow())
+
+
+def test_saved_late_trend_choices_survive_reopening_an_existing_journal(rig, tmp_path):
+    engine, sdk, now = rig
+    engine.state("paper").update(late_trend_momentum=False, late_trend_start_after=600, late_trend_rug_test=False,
+                                 late_trend_slow_reversal=False, strategy_spread=".01", hypervisor_enabled=False)
+    engine.ledger.save("paper")
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.state("paper") == engine.state("paper")
+        assert restored.paper_late_trend_percent() == 1 and restored.spread == D(".01")
+        assert not restored.paper_late_trend_momentum() and not restored.paper_slow_reversal()
+        assert restored.late_trend_start_after("paper") == 600 and not restored.late_trend_rug_test("paper")
+        assert restored.paper_hypervisor_reference_balance() is None
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_funded_late_trend_defaults_respect_account_ceiling_and_explicit_overrides(rig, tmp_path):
+    engine, sdk, _ = rig
+    engine.state("live").update(per_buy_limit="1.25", late_trend_start_after=640)
+    app = create_app(tmp_path / "overrides.sqlite", supplied_engine=engine)
+    origin = "http://127.0.0.1:8787"
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+            body = {"markets": ["BTC-15"], "strategies": ["late_trend"], "max_orders": 3,
+                    "duration_minutes": 10, "confirmation": "ARM FUNDED AUTOMATION",
+                    "late_trend_percent": "0.50", "max_spread": "0.01", "hypervisor_cap": False,
+                    "late_trend_dynamic_sizing": False, "late_trend_rug_test": False,
+                    "late_trend_slow_reversal": False}
+            path = "/api/funded-automation/arm"
+            for invalid in ({"budget": None}, {"max_spread": None}, {"hypervisor_cap": None}):
+                assert (await client.post(path, headers=headers, json=body | invalid)).status_code == 422
+            assert (await client.post(path, headers=headers, json=body | {"budget": "2"})).status_code == 409
+            response = await client.post(path, headers=headers, json=body)
+            assert response.status_code == 200
+            session = response.json()
+            assert session["budget"] == "1.25" and session["late_trend_start_after"] == 640
+            assert session["max_orders"] == 3 and session["expires"] == engine.clock() + 600
+            assert session["late_trend_percent"] == "0.50" and session["max_spread"] == "0.01"
+            assert not session["hypervisor_cap"] and session["hypervisor_reference_balance"] is None
+            assert not session["late_trend_dynamic_sizing"] and not session["late_trend_rug_test"]
+            assert not session["late_trend_slow_reversal"] and not sdk.sent
+
+    asyncio.run(workflow())
+
+
 @pytest.mark.parametrize("key", ["BTC-15", "ETH-15"])
 def test_book_fallback_checks_websocket_exchange_time(rig, key, monkeypatch):
     engine, sdk, now = rig
@@ -4264,8 +4377,9 @@ def test_funded_rug_cashout_uses_existing_exit_path_when_session_is_stopped(rig)
     (290, "UP", ".88", 2, True), (290, "DOWN", ".88", 2, True),
     (290, "DOWN", ".98", 2, False), (290, "DOWN", ".94", 100, True),
     (290, "UP", ".98", 100, True), (290, "UP", ".99", 100, False),
-    (301, "UP", ".88", 100, False), (300, "UP", ".88", 100, False),
-    (291, "UP", ".88", 100, False), (181, "UP", ".91", 100, True), (180, "UP", ".88", 100, False),
+    (391, "UP", ".88", 100, False), (390, "UP", ".88", 100, False),
+    (381, "UP", ".88", 100, False), (380, "UP", ".88", 100, True),
+    (181, "UP", ".91", 100, True), (180, "UP", ".88", 100, False),
 ])
 def test_late_trend_entry_requires_stable_confidence_inside_the_window(rig, mode, seconds_left, side, offer, offset, expected):
     engine, sdk, now = rig
@@ -4688,7 +4802,7 @@ def test_paper_spread_setting_reaches_strategy_order_check(rig, tmp_path, strate
 
 @pytest.mark.parametrize("minutes,left,direction,offset,expected", [
     (5, 290, 1, 0, None), (5, 90, 1, 0, None), (5, 11, -1, 0, None),
-    (15, 301, 1, 0, None), (15, 300, 1, 0, "UP"), (15, 181, -1, 0, "DOWN"), (15, 180, 1, 0, None),
+    (15, 391, 1, 0, None), (15, 390, 1, 0, "UP"), (15, 181, -1, 0, "DOWN"), (15, 180, 1, 0, None),
     (15, 240, 1, -40, None), (15, 240, -1, 40, None), (15, 240, 0, 10, None), (15, 240, 1, -31, None),
 ])
 def test_late_trend_requires_the_entry_window_and_alignment(rig, minutes, left, direction, offset, expected):
@@ -4721,7 +4835,7 @@ def test_late_trend_start_is_saved_and_controls_each_modes_entry(rig, tmp_path):
                 data = (await client.get(f"/api/state?mode={mode}&key=BTC-15")).json()
                 return data["late_trend_stability"]
 
-            assert (await timing("paper"))["opens_after"] == (await timing("live"))["opens_after"] == 600
+            assert (await timing("paper"))["opens_after"] == (await timing("live"))["opens_after"] == 510
             assert (await timing("paper"))["max_opens_after"] == 709
             for seconds_left, expected in [(360, ".80"), (300, ".80"), (240, ".775"), (180, ".75")]:
                 now[0] = market["end"] - seconds_left
@@ -4791,7 +4905,7 @@ def test_auto_late_trend_honors_learned_start_for_paper_and_funded(rig, tmp_path
 
             for mode in ("paper", "live"):
                 timing = snapshot(engine, mode, "BTC-15")["late_trend_stability"]
-                assert timing["automatic"] and timing["opens_after"] == 390 and timing["manual_opens_after"] == 600
+                assert timing["automatic"] and timing["opens_after"] == 390 and timing["manual_opens_after"] == 510
 
             early = market["start"] + 300
             # Match the feature vector at the first sample and give one candidate a better
@@ -5010,7 +5124,7 @@ def test_paper_late_trend_dynamic_sizing_waits_when_below_minimum(rig, tmp_path,
 
 
 @pytest.mark.parametrize("mode", ["paper", "live"])
-@pytest.mark.parametrize("seconds_left", [900, 301, 180, 179])
+@pytest.mark.parametrize("seconds_left", [900, 391, 180, 179])
 def test_late_trend_quote_and_submission_both_enforce_entry_window(rig, mode, seconds_left):
     engine, sdk, now = rig
     market = late_trend_market(engine)
@@ -5031,9 +5145,9 @@ def test_late_trend_quote_and_submission_both_enforce_entry_window(rig, mode, se
         now[0] = market["end"] - seconds_left
         engine.books.clear()
         fresh_book = late_trend_offer(engine)
-        with pytest.raises(TradeError, match="10:00 elapsed until 3:00 remaining"):
+        with pytest.raises(TradeError, match="8:30 elapsed until 3:00 remaining"):
             engine.late_trend_quote(market, fresh_book, "UP", D(".02"), confidence=D(".99"))
-        with pytest.raises(TradeError, match="10:00 elapsed until 3:00 remaining"):
+        with pytest.raises(TradeError, match="8:30 elapsed until 3:00 remaining"):
             await engine.submit(order, approved=True)
         assert not engine.state(mode)["orders"] and not sdk.sent
 
@@ -5104,7 +5218,7 @@ def test_funded_late_trend_reads_buying_power_and_rechecks_before_sending(rig, m
             assert not engine.state("live")["orders"] and not sdk.sent
             reason = {
                 "fee": "Estimated win chance must exceed 97.88%",
-                "window": "10:00 elapsed until 3:00 remaining", "trend": "fresh aligned trend",
+                "window": "8:30 elapsed until 3:00 remaining", "trend": "fresh aligned trend",
                 "probability": "must exceed 97.20%", "higher_offer": "offer rose above the checked limit",
                 "lower_market_confidence": "must exceed 97.20%", "interrupted_confidence": "10 continuous seconds",
             }

@@ -124,7 +124,8 @@ async def run(path, *, display=True):
                         await engine.halt("live", False)
                         await engine.arm_funded_automation(markets={"ETH-15"}, strategies={"late_trend"},
                             budget=D(10), max_orders=500, duration_minutes=60, late_trend_percent=D(10),
-                            late_trend_start_after=510, late_trend_rug_test=True, late_trend_slow_reversal=True)
+                            late_trend_start_after=510, late_trend_rug_test=True, late_trend_slow_reversal=True,
+                            late_trend_dynamic_sizing=False, hypervisor_cap=False, max_spread=D(".02"))
                         arms[name] = engine
                         peaks[name] = D(0)
             if now > start + 2400:

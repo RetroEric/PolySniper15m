@@ -7,7 +7,7 @@ from pathlib import Path
 
 from terminal import feeds, knn_exit
 from terminal.late_trend_study import PaperSettlements, apply_tick, replay_ticks
-from terminal.engine import Engine, Ledger, STRATEGIES
+from terminal.engine import Engine, Ledger, REPLAY_PAPER_SETTINGS, STRATEGIES
 
 
 async def replay_capture(path, engine, venue, clock):
@@ -37,7 +37,7 @@ def compare(path, cutoff, strategy, margin):
     results = {}
     for arm in ("baseline", "knn"):
         clock = [0.]
-        ledger = Ledger(":memory:")
+        ledger = Ledger(":memory:", paper_defaults=REPLAY_PAPER_SETTINGS)
         try:
             venue = PaperSettlements() if capture else feeds.DemoVenue()
             engine = Engine(ledger, venue, demo=True, clock=lambda: clock[0],

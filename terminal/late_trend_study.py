@@ -10,7 +10,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from .engine import D, EXPOSURE, LATE_TREND, Engine, Ledger, TradeError, jsonify, validate_late_trend_start
+from .engine import D, EXPOSURE, LATE_TREND, REPLAY_PAPER_SETTINGS, Engine, Ledger, TradeError, jsonify, validate_late_trend_start
 from .venue import Venue, VenueError, num
 
 
@@ -25,7 +25,7 @@ class PaperSettlements:
 
 
 def make_arm(path, settlements, clock, *, budget, starts_after, guard=False):
-    engine = Engine(Ledger(path), settlements, demo=True, clock=clock, late_trend_journal=False,
+    engine = Engine(Ledger(path, paper_defaults=REPLAY_PAPER_SETTINGS), settlements, demo=True, clock=clock, late_trend_journal=False,
                     paper_eth15_entry_guard=guard)
     engine.running[LATE_TREND] = True
     engine.state("paper").update(

@@ -46,7 +46,7 @@ from . import (
 )
 from .engine import (
     AUTO_CASH_OUT_PRICE,
-    DEFAULT_LATE_TREND_PERCENT,
+    DEFAULT_FUNDED_LATE_TREND_PERCENT,
     DEFAULT_STRATEGY_SPREAD,
     ET,
     EXPOSURE,
@@ -63,6 +63,7 @@ from .engine import (
     MAX_FUNDED_EXPOSURE,
     MAX_LATE_TREND_START,
     MAX_STRATEGY_SPREAD,
+    REPLAY_PAPER_SETTINGS,
     RETIRED_MARKET_KEYS,
     SNIPE,
     STRATEGIES,
@@ -258,16 +259,18 @@ class FundedAutomationArm(Strict):
     schedule: dict[StrategyName, str] | None = None
     markets: set[Key] = Field(min_length=1, max_length=len(MARKET_KEYS))
     strategies: set[StrategyName] = Field(min_length=1, max_length=len(STRATEGIES))
-    budget: Decimal = Field(default=Decimal(10), gt=0, le=MAX_FUNDED_PER_BUY, decimal_places=2)
+    # Resolve omitted session controls in the engine using the strategies and current
+    # account ceiling. Explicit null is invalid for each of these three controls.
+    budget: Decimal = Field(default=None, gt=0, le=MAX_FUNDED_PER_BUY, decimal_places=2)
+    max_spread: StrategySpread = Field(default=None)
+    hypervisor_cap: bool = Field(default=None, strict=True)
     max_orders: int | None = Field(ge=1, le=500)
     duration_minutes: int | None = Field(ge=1, le=1440)
-    max_spread: StrategySpread = DEFAULT_STRATEGY_SPREAD
     late_trend_edge_filter: bool = Field(default=False, strict=True)
-    late_trend_percent: BalancePercent = DEFAULT_LATE_TREND_PERCENT
+    late_trend_percent: BalancePercent = DEFAULT_FUNDED_LATE_TREND_PERCENT
     late_trend_rug_test: bool = True
-    late_trend_slow_reversal: bool = False
-    late_trend_dynamic_sizing: bool = False
-    hypervisor_cap: bool = Field(default=False, strict=True)
+    late_trend_slow_reversal: bool = True
+    late_trend_dynamic_sizing: bool = True
     hypervisor_reference_balance: HypervisorReferenceBalance | None = None
     late_trend_start_after: LateTrendStartTime | None = None
     late_trend_start_auto: bool | None = Field(default=None, strict=True)
@@ -981,14 +984,15 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         return json_response(snapshot(engine, mode, key))
 
     @app.get("/api/status/live")
-    async def status_live(request: Request, engine: E):
-        return json_response(status.live(engine, request.app.state.status_history))
+    async def status_live(request: Request, engine: E, mode: Mode = "live"):
+        return json_response(status.live(engine, request.app.state.status_history, mode))
 
     @app.get("/api/status/history")
-    async def status_history(request: Request, engine: E, hours: int = 24):
+    async def status_history(request: Request, engine: E, hours: int = 24, mode: Mode = "live"):
         if hours not in status.RANGES:
             raise HTTPException(422, "Use 1, 4, 12, 24, 72, or 168 hours.")
-        return json_response(status.history(engine, request.app.state.status_history, hours))
+        store = request.app.state.stats_log if mode == "paper" else request.app.state.status_history
+        return json_response(status.history(engine, store, hours, mode))
 
     @app.get("/api/status/context")
     async def status_context(request: Request):
@@ -1617,7 +1621,8 @@ def run_replay(path, *, baseline=False, strategy=None, knn_margin=None):
         clock[0] = timestamp
 
     with tempfile.TemporaryDirectory(prefix="roundline-replay-") as work:
-        engine = Engine(Ledger(Path(work) / "replay.sqlite"), feeds.DemoVenue(), demo=True, clock=lambda: clock[0],
+        ledger = Ledger(Path(work) / "replay.sqlite", paper_defaults=REPLAY_PAPER_SETTINGS)
+        engine = Engine(ledger, feeds.DemoVenue(), demo=True, clock=lambda: clock[0],
                         paper_scalp_guard=not baseline, late_trend_journal=False, knn_margin=knn_margin)
         engine.running.update(dict.fromkeys((strategy,) if strategy else STRATEGY_PROFILES, True))
         try:
@@ -1668,7 +1673,8 @@ def replay_late_trend_arm(path, db, *, market, edge=False, dynamic=False, journa
     def clock_set(timestamp):
         clock[0] = timestamp
 
-    engine = Engine(Ledger(db), feeds.DemoVenue(), demo=True, clock=lambda: clock[0], late_trend_journal=journal,
+    engine = Engine(Ledger(db, paper_defaults=REPLAY_PAPER_SETTINGS), feeds.DemoVenue(), demo=True,
+                    clock=lambda: clock[0], late_trend_journal=journal,
                     late_trend_comparison_market=market)
     engine.running[LATE_TREND] = True
     engine.state("paper")["late_trend_edge_filter"] = edge

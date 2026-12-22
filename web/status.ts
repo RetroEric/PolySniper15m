@@ -2,18 +2,22 @@ import './styles.css';
 import './status.css';
 
 type Amount = string | number | null;
+type Mode = 'paper' | 'live';
 type Point = { time: number; value: Amount; bucket?: number; worker_ok?: number | null };
 type Round = { key: string; slug: string | null; start: number | null; end: number | null; current: boolean;
   status: string; has_position: boolean; detail: string | null };
 type Log = { time: number; key: string | null; severity: string; message: string; slug: string | null; detail?: string };
+type Balance = { time: number; balance: Amount; buying_power: Amount };
 type Live = {
   readiness_issues?: string[];
-  now: number; demo: boolean; heartbeat: number | null; worker: string; gate: string; session_reason: string;
-  session: { started: number; expires: number | null } | null; positions: number; unresolved: number;
-  basis: Amount; reserved: Amount; account: { time: number; balance: Amount; buying_power: Amount } | null;
-  account_connected: boolean; balance_failed: boolean; rounds: Round[]; logs: Log[];
-};
-type History = { start: number; end: number; balances: Point[]; profit: Point[]; profit_start: number | null;
+  now: number; demo: boolean; heartbeat: number | null; worker: string; gate: string;
+  positions: number; unresolved: number; basis: Amount; reserved: Amount; rounds: Round[]; logs: Log[];
+} & (
+  | { mode: 'paper'; strategies: string[]; scheduled: string | null; account: Balance & { cash: Amount } }
+  | { mode: 'live'; session: { started: number; expires: number | null } | null; session_reason: string;
+      account: Balance | null; account_connected: boolean; balance_failed: boolean }
+);
+type History = { mode: Mode; start: number; end: number; balances: Point[]; profit: Point[]; profit_start: number | null;
   day: Amount; performance: { start: number | null; end: number; rating: string; count: number; pnl: Amount; drawdown: Amount } };
 type Feed<T> = { status: string; fetched: number | null; data: T | null };
 type Context = {
@@ -25,6 +29,26 @@ type Context = {
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
 const text = (id: string, value: string) => { $(id).textContent = value; };
+const paper = new URLSearchParams(location.search).get('mode') === 'paper';
+const mode = paper ? 'paper' : 'live';
+const label = paper ? 'Paper' : 'Funded';
+const strategyNames: Record<string, string> = { late_trend: 'Late Trend', snipe: 'Snipe', scalp: 'Scalping', range_scalp: 'Range Scalping' };
+const balanceLabel = paper ? 'Paper equity' : 'Exchange balance';
+document.title = `${label} · ${document.title}`;
+$(mode + '-mode').setAttribute('aria-current', 'page');
+$('summary').setAttribute('aria-label', label + ' account summary');
+text('balance-heading', balanceLabel);
+text('balance-chart-heading', balanceLabel);
+$('balance-chart').setAttribute('aria-label', balanceLabel + ' history in US dollars');
+$('profit-chart').setAttribute('aria-label', label + ' cumulative realized profit and loss in US dollars');
+text('automation-heading', paper ? 'Paper bots' : 'Funded automation');
+text('rounds-heading', label + ' market activity');
+text('logs-heading', label + ' activity log');
+if (paper) {
+  $('paper-cash').hidden = false;
+  text('available-heading', 'Available cash');
+  for (const link of document.querySelectorAll<HTMLAnchorElement>('.topbar a')) link.search = '?mode=paper';
+}
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, value?: string, className?: string) {
   const node = document.createElement(tag);
   if (value !== undefined) node.textContent = value;
@@ -116,7 +140,7 @@ function renderLogs(force = false) {
     item.append(summary, element('p', [row.slug, row.detail].filter(Boolean).join(' · ') || meta, 'muted'));
     return item;
   });
-  list.replaceChildren(...(nodes.length ? nodes : [element('p', 'No funded events match these filters.', 'small muted')]));
+  list.replaceChildren(...(nodes.length ? nodes : [element('p', `No ${label} events match these filters.`, 'small muted')]));
   list.scrollTop = follow || force ? 0 : previousTop + list.scrollHeight - previousHeight;
 }
 $('severity').addEventListener('change', () => renderLogs(true));
@@ -135,16 +159,27 @@ function renderClock() {
   const worker = lost ? 'Connection lost' : live.worker;
   $('worker-status').className = 'status ' + (worker === 'Online' ? 'online' : 'warn');
   text('worker-label', [worker, live.heartbeat && stamp(live.heartbeat)].filter(Boolean).join(' · '));
-  const session = live.session;
-  if (lost) {
+  if (live.mode === 'paper') {
+    const strategies = live.strategies.map(name => strategyNames[name] ?? name);
+    const status = !strategies.length ? 'Off' : live.gate === 'Open' ? 'Active' : 'Paused';
+    text('automation', lost ? 'Last known ' + status.toLowerCase() : status);
+    text('automation-meta', [
+      strategies.join(', ') || 'No bots enabled', live.gate === 'Open' ? '' : live.gate,
+      live.scheduled && `Scheduled now · ${strategyNames[live.scheduled] ?? live.scheduled}`,
+      lost && stamp(live.now),
+    ].filter(Boolean).join(' · '));
+  } else if (lost) {
+    const session = live.session;
     text('automation', session ? 'Last known active' : 'Last known off');
     text('automation-meta', `Entries last known ${live.gate.toLowerCase()} · ${stamp(live.now)}`);
-    return;
+  } else {
+    const session = live.session;
+    text('automation', session ? 'Active' : live.demo ? 'Offline demo' : 'Off');
+    text('automation-meta', session
+      ? `Entries ${live.gate.toLowerCase()} · Running ${duration(now - session.started, true)} · ${session.expires === null ? 'Unlimited time' : `Ends ${tickFormat.format(session.expires * 1000)} ET`}`
+      : `Entries ${live.gate.toLowerCase()}${live.session_reason === 'Off' ? '' : ` · ${live.session_reason}`}`);
   }
-  text('automation', session ? 'Active' : live.demo ? 'Offline demo' : 'Off');
-  text('automation-meta', session
-    ? `Entries ${live.gate.toLowerCase()} · Running ${duration(now - session.started, true)} · ${session.expires === null ? 'Unlimited time' : `Ends ${tickFormat.format(session.expires * 1000)} ET`}`
-    : `Entries ${live.gate.toLowerCase()}${live.session_reason === 'Off' ? '' : ` · ${live.session_reason}`}`);
+  if (lost) return;
   for (const timer of document.querySelectorAll<HTMLElement>('[data-ends]')) {
     timer.textContent = duration(Number(timer.dataset.ends) - now);
   }
@@ -152,13 +187,18 @@ function renderClock() {
 function renderLive() {
   if (!live) {
     text('worker-label', 'Connection lost');
+    for (const id of ['balance-meta', 'automation-meta', 'log-meta']) text(id, 'Connection lost');
     $('worker-status').className = 'status warn';
     return;
   }
   const account = live.account;
   text('balance', money(account?.balance ?? null));
   text('buying-power', money(account?.buying_power ?? null));
-  if (account) {
+  if (live.mode === 'paper') {
+    text('cash', money(live.account.cash));
+    text('balance-meta', lost ? `Stale · ${stamp(live.now)}` : account?.balance == null
+      ? 'Waiting for a quote or settlement' : live.demo ? 'Simulated · Offline demo' : 'Cash plus marked positions');
+  } else if (account) {
     const state = lost || !live.account_connected || live.balance_failed || serverNow() - account.time > 330 ? 'Stale' : 'Confirmed';
     text('balance-meta', `${state} · ${stamp(account.time)}`);
   } else {
@@ -180,7 +220,9 @@ function renderLive() {
 }
 async function pollLive() {
   try {
-    live = await read<Live>('/api/status/live');
+    const next = await read<Live>(`/api/status/live?mode=${mode}`);
+    if (next.mode !== mode) throw new Error('Unexpected account mode');
+    live = next;
     clockOffset = live.now - Date.now() / 1000;
     lost = false;
   } catch {
@@ -308,17 +350,20 @@ for (const [id, step] of [['balance-chart', false], ['profit-chart', true]] as c
 async function loadHistory() {
   const request = ++historyRequest;
   try {
-    const next = await read<History>(`/api/status/history?hours=${historyRange}`);
+    const next = await read<History>(`/api/status/history?hours=${historyRange}&mode=${mode}`);
+    if (next.mode !== mode) throw new Error('Unexpected account mode');
     if (request !== historyRequest) return;
     history = next;
     setAmount('day-pnl', history.day);
-    text('pnl-meta', history.day === null ? 'Requires 24h of funded journal coverage' : `PolySniper15m trades · ${stamp(history.end)}`);
-    text('balance-chart-meta', `Through ${stamp(history.end)}`);
+    text('pnl-meta', history.day === null ? `Requires 24h of ${label} journal coverage` : `${label} trades · ${stamp(history.end)}`);
+    const latest = history.balances.at(-1);
+    text('balance-chart-meta', latest ? `Last snapshot · ${stamp(latest.time)}` : '');
     text('profit-chart-meta', history.profit_start === null ? 'Journal unavailable' : `From ${stamp(history.profit_start)}`);
-    text('balance-empty', history.balances.some((point) => point.value !== null) ? '' : 'No balance snapshots in this range');
-    text('profit-empty', history.profit.length ? '' : 'No funded journal for this range');
+    text('balance-empty', history.balances.some((point) => point.value !== null) ? ''
+      : paper ? 'No equity snapshots in this range' : 'No balance snapshots in this range');
+    text('profit-empty', history.profit.length ? '' : `No ${label} journal for this range`);
     const period = history.performance;
-    text('performance-period', period.start === null ? 'No funded journal' : `${stamp(period.start)} to ${stamp(period.end)}`);
+    text('performance-period', period.start === null ? `No ${label} journal` : `${stamp(period.start)} to ${stamp(period.end)}`);
     text('rating', period.rating);
     setAmount('week-pnl', period.pnl);
     text('drawdown', money(period.drawdown));
@@ -326,10 +371,10 @@ async function loadHistory() {
     plots();
   } catch {
     if (request !== historyRequest) return;
-    const label = history ? `Stale · ${stamp(history.end)}` : 'History unavailable';
-    text('balance-chart-meta', label);
-    text('profit-chart-meta', label);
-    if (!history) text('pnl-meta', 'Funded journal unavailable');
+    const error = history ? `Stale · ${stamp(history.end)}` : 'History unavailable';
+    text('balance-chart-meta', error);
+    text('profit-chart-meta', error);
+    if (!history) text('pnl-meta', `${label} journal unavailable`);
   }
 }
 $('ranges').addEventListener('click', (event) => {

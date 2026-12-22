@@ -1,11 +1,14 @@
-"""Read-only projections and dashboard history for the funded account."""
+"""Read-only projections and dashboard history for Paper and Funded."""
 
 import asyncio
 import time
 from collections import defaultdict
 from decimal import Decimal
 
-from .engine import FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, reserve, usable_book
+from .engine import (
+    FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, MARKET_KEYS, elapsed_label, reserve,
+    scheduled_strategy, usable_book,
+)
 from .venue import VenueError, num
 
 SAMPLE_SECONDS = 300
@@ -70,12 +73,12 @@ class StatusHistory:
             await asyncio.sleep(SAMPLE_SECONDS - engine.clock() % SAMPLE_SECONDS)
 
 
-def history(engine, store, hours):
+def history(engine, store, hours, mode="live"):
     now = engine.clock()
     start = now - hours * 3600
-    journal = engine.state("live")
+    journal = engine.state(mode)
     account = journal.get("account")
-    coverage = journal["started"] if account else None
+    coverage = journal["started"] if mode == "paper" or account else None
     rows = sorted((row for row in journal["blotter"] if row["time"] <= now), key=lambda row: row["time"])
     if rows:
         coverage = min(coverage or rows[0]["time"], rows[0]["time"])
@@ -101,8 +104,9 @@ def history(engine, store, hours):
         rating = "Profitable" if cumulative > 0 else "Losing" if cumulative < 0 else "Flat"
     day_start = now - 86400
     return {
-        "start": start, "end": now,
-        "balances": store.points(account, start, now),
+        "mode": mode, "start": start, "end": now,
+        "balances": (store.paper_equity_points(max(start, coverage), now, SAMPLE_SECONDS) if mode == "paper"
+                     else store.points(account, start, now)),
         "profit": profit, "profit_start": profit_start,
         "day": sum((num(row["pnl"]) for row in rows if row["time"] >= day_start), ZERO)
         if coverage is not None and coverage <= day_start else None,
@@ -111,7 +115,8 @@ def history(engine, store, hours):
     }
 
 
-def round_activity(engine, session, journal, orders, now):
+def round_activity(engine, session, journal, orders, now, *, paper_strategies=None):
+    paper = paper_strategies is not None
     positions = journal["positions"]
     blotter = defaultdict(list)
     for row in journal["blotter"]:
@@ -124,8 +129,8 @@ def round_activity(engine, session, journal, orders, now):
         if event.get("decision") == "skipped":
             skips[event["slug"]] = event
 
-    keys = set(session.markets if session else FUNDED_MARKET_KEYS)
-    rounds = {engine.active[key]: key for key in FUNDED_MARKET_KEYS if key in keys and key in engine.active}
+    keys = set(session.markets if session else MARKET_KEYS if paper else FUNDED_MARKET_KEYS)
+    rounds = {slug: key for key, slug in engine.active.items() if key in keys}
     rounds.update((order["slug"], order["key"]) for order in orders)
     rounds.update((slug, position["key"]) for slug, position in positions.items())
     for slug, event in skips.items():
@@ -152,7 +157,7 @@ def round_activity(engine, session, journal, orders, now):
         elif pending[slug]:
             label, details = "Order pending", pending[slug][0]["state"]
         elif position:
-            settlement = engine.position_settlement("live", position, now=now, has_active_order=False)
+            settlement = engine.position_settlement("paper" if paper else "live", position, now=now, has_active_order=False)
             label = settlement["status"] if settlement else "Position open"
             if label == "Awaiting account reconciliation" and now >= position["end"] + 600:
                 continue
@@ -166,6 +171,18 @@ def round_activity(engine, session, journal, orders, now):
             label, details = "Entry missed", skip["message"]
         elif not current or end is not None and end <= now:
             label = "Round ended"
+        elif paper_strategies:
+            signal = max((s for (market_key, name), s in engine.signals.items()
+                          if market_key == key and name in paper_strategies and s["slug"] == slug),
+                         default=None, key=lambda s: s["time"])
+            label = "Waiting for entry"
+            details = signal["status"] if signal else None
+            if paper_strategies == {LATE_TREND} and market:
+                opening = engine.late_trend_start_after("paper", market)
+                if now < market["start"] + opening:
+                    label, details = "Waiting for Late Trend", f"Scans from {elapsed_label(opening)} elapsed"
+                elif now >= market["end"] - LATE_TREND_CLOSE_BUFFER:
+                    label, details = "Entry window closed", None
         elif session and key in session.markets and engine.live_armed and not journal["halt"]:
             label = "Waiting for entry"
             signal = max((s for s in engine.funded_signals.values() if s["slug"] == slug),
@@ -187,7 +204,7 @@ def unresolved(order):
     return order["state"] in {"uncertain", "submitting"} or bool(order.get("lookup_missing"))
 
 
-def readiness_issues(engine):
+def readiness_issues(engine, mode="live"):
     """Local checks only. No venue requests and no wait for the trading lock."""
     issues = []
     now = engine.clock()
@@ -195,21 +212,22 @@ def readiness_issues(engine):
         issues.append("Worker restarting")
     if engine.maintenance_seen is None or not 0 <= now - engine.maintenance_seen <= 15:
         issues.append("Waiting for a successful maintenance cycle")
-    if engine.ledger.funded_save_failed:
+    if mode == "live" and engine.ledger.funded_save_failed:
         issues.append("Funded journal write failed. Restart and reconcile before resuming")
     if getattr(engine.venue, "blocked_until", 0) > time.monotonic():
         issues.append("Exchange rate limit in effect")
-    journal = engine.state("live")
-    orders = engine.active_orders("live")
-    if engine.venue.signer is None and (engine.account_expected or orders or journal["positions"]):
-        issues.append("Funded account disconnected")
-    if any(o["state"] == "uncertain" or o.get("lookup_missing") for o in orders):
-        issues.append("Funded order awaiting reconciliation")
-    if any(o.get("cancel_pending") for o in orders):
-        issues.append("Funded entry cancellation awaiting confirmation")
-    if any(p.get("settlement_pending") for p in journal["positions"].values()):
-        issues.append("Funded settlement awaiting account verification")
-    for key in FUNDED_MARKET_KEYS:
+    if mode == "live":
+        journal = engine.state("live")
+        orders = engine.active_orders("live")
+        if engine.venue.signer is None and (engine.account_expected or orders or journal["positions"]):
+            issues.append("Funded account disconnected")
+        if any(o["state"] == "uncertain" or o.get("lookup_missing") for o in orders):
+            issues.append("Funded order awaiting reconciliation")
+        if any(o.get("cancel_pending") for o in orders):
+            issues.append("Funded entry cancellation awaiting confirmation")
+        if any(p.get("settlement_pending") for p in journal["positions"].values()):
+            issues.append("Funded settlement awaiting account verification")
+    for key in MARKET_KEYS if mode == "paper" else FUNDED_MARKET_KEYS:
         slug = engine.active.get(key)
         market, book = engine.markets.get(slug), engine.books.get(slug)
         if (not market or not market["start"] <= now < market["end"] or not usable_book(book, now)
@@ -226,7 +244,7 @@ def activity_log(journal, orders):
     result = []
     for event in journal["events"]:
         message = event["message"]
-        key = event.get("key") or next((key for key in FUNDED_MARKET_KEYS if message.startswith(key + " ")), None)
+        key = event.get("key") or next((key for key in MARKET_KEYS if message.startswith(key + " ")), None)
         lowered = message.lower()
         severity = "Warning" if any(word in lowered for word in ("waiting", "skipped", "unavailable", "stopped")) else "Info"
         if any(word in lowered for word in ("failed", "error", "uncertain", "http 404", "rejected")):
@@ -244,13 +262,36 @@ def activity_log(journal, orders):
     return sorted(result, key=lambda event: event["time"], reverse=True)[:250]
 
 
-def live(engine, store):
+def live(engine, store, mode="live"):
     now = engine.clock()
     seen = engine.maintenance_seen
-    journal = engine.state("live")
+    journal = engine.state(mode)
+    orders = engine.active_orders(mode)
+    summary = {
+        "mode": mode, "now": now, "demo": engine.demo, "heartbeat": seen,
+        "readiness_issues": readiness_issues(engine, mode),
+        "worker": "Restarting" if engine.restarting else "Starting" if seen is None else "Online" if 0 <= now - seen <= 15 else "Stale",
+        "positions": len(journal["positions"]), "unresolved": sum(unresolved(row) for row in orders),
+        "logs": activity_log(journal, orders),
+    }
+    if mode == "paper":
+        metrics = engine.metrics(mode)
+        enabled = [name for name, running in engine.running.items() if running]
+        scheduled = scheduled_strategy(journal.get("schedule"), now)
+        scanning = {name for name in enabled if scheduled in (None, name)}
+        gate = ("Paused" if journal["halt"] else "Daily loss limit reached" if metrics["daily_loss_reached"]
+                else "Outside schedule" if enabled and not scanning else "Open")
+        if gate != "Open":
+            scanning.clear()
+        return {
+            **summary, "gate": gate, "strategies": enabled, "scheduled": scheduled,
+            "basis": metrics["exposure"] - metrics["reserved"], "reserved": metrics["reserved"],
+            "account": {"time": now, "balance": metrics["equity"], "cash": metrics["cash"],
+                        "buying_power": metrics["available"]},
+            "rounds": round_activity(engine, None, journal, orders, now, paper_strategies=scanning),
+        }
     session = engine.automation
     active = session if session and (session.expires is None or session.expires > now) else None
-    orders = engine.active_orders("live")
     basis = sum((num(p["basis"]) for p in journal["positions"].values()), ZERO)
     reserved = sum((reserve(num(row["qty"]) - num(row["filled"]), num(row["limit"]))
                     for row in orders if row["action"] == "buy"), ZERO)
@@ -259,15 +300,11 @@ def live(engine, store):
         # The regular worker can obtain a newer balance while reconciling or placing orders.
         account = {"time": engine.account_seen, "balance": engine.account_balance, "buying_power": engine.account}
     return {
-        "now": now, "demo": engine.demo, "heartbeat": seen,
-        "readiness_issues": readiness_issues(engine),
-        "worker": "Restarting" if engine.restarting else "Starting" if seen is None else "Online" if 0 <= now - seen <= 15 else "Stale",
+        **summary,
         "gate": "Halted" if journal["halt"] else "Armed" if engine.live_armed else "Disarmed",
         "session": {"started": active.started, "expires": active.expires} if active else None,
         "session_reason": "Session expired" if session and active is None else engine.automation_reason,
-        "positions": len(journal["positions"]), "unresolved": sum(unresolved(row) for row in orders),
         "basis": basis, "reserved": reserved, "account": account,
         "account_connected": engine.venue.signer is not None, "balance_failed": store.failed,
         "rounds": round_activity(engine, active, journal, orders, now),
-        "logs": activity_log(journal, orders),
     }

@@ -1,7 +1,10 @@
 .status-shell { padding-bottom: 36px; }
 .status-nav { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px 18px; color: var(--muted); font-size: 12px; }
 .status-nav a:hover, .status-nav [aria-current] { color: var(--accent); }
-.status-intro { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin: 26px 0 18px; }
+.status-intro { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 26px 0 18px; }
+.status-intro .segmented a { padding: 7px 12px; border-radius: 4px; font-size: 12px; font-weight: 650; color: var(--muted); }
+.status-intro .segmented a:hover { color: var(--ink); }
+.status-intro .segmented [aria-current] { background: #30214d; color: #e3ccff; }
 .status-summary, .status-round-list { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .status-tile { display: grid; align-content: start; padding: 14px 16px; gap: 6px; min-height: 106px; }
 .status-tile h2, .status-funds dt, .status-performance dt { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0; }
@@ -11,7 +14,7 @@
 .status-funds dd { font-size: 12px; margin: 0; }
 .status-panel-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
 .status-rounds, .status-chart-panel, .status-performance, .status-log-panel, .status-context-panel { padding: 13px 15px; }
-.status-round-list { margin-top: 10px; }
+.status-round-list { margin-top: 10px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
 .status-market { min-width: 0; border-radius: 7px; border: 1px solid var(--edge); padding: 9px 10px; background: var(--surface); }
 .status-market > div:first-child { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
 .status-market-state { font-weight: 650; margin: 2px 0; }

@@ -15,11 +15,11 @@ from research.score_funded_guard import drawdown, lower_bound
 from terminal import knn_exit, late_trend
 from terminal.engine import (
     ACTIVE,
-    DEFAULT_LATE_TREND_START,
     DEFAULT_STRATEGY_SPREAD,
     LATE_TREND,
     LATE_TREND_CLOSE_BUFFER,
     RANGE_LOOKBACK,
+    REPLAY_PAPER_SETTINGS,
     SNIPE,
     SNIPE_CLOSE_BUFFER,
     SNIPE_ENTRY_DELAY,
@@ -84,7 +84,7 @@ class Profile:
     name: str = "late-trend"
     budget: Decimal = D(3)
     spread: Decimal = DEFAULT_STRATEGY_SPREAD
-    late_start: int = DEFAULT_LATE_TREND_START
+    late_start: int = REPLAY_PAPER_SETTINGS["late_trend_start_after"]
     rug: bool = False
     slow: bool = False
     session_pause: bool = True
@@ -167,7 +167,7 @@ class ReplayLedger(Ledger):
 
 class StudyEngine(Engine):
     def __init__(self, clock, payouts, spot, log, partition, scenario, arm, limits, profile=Profile()):
-        super().__init__(ReplayLedger(":memory:"), ReplayVenue(payouts), clock=clock,
+        super().__init__(ReplayLedger(":memory:", paper_defaults=REPLAY_PAPER_SETTINGS), ReplayVenue(payouts), clock=clock,
                          late_trend_journal=False)
         self.profile = profile
         strategies = (arm,) if profile.name == "schedule" and arm != "baseline" else profile.strategies
@@ -649,7 +649,7 @@ class Study:
             if max(data["time"], data.get("observed", data["time"])) > now:
                 return False
             book = {**data, **{side: [(num(p), num(q)) for p, q in data[side]] for side in ("bid", "ask")}}
-            if depth_ready(book, now) and late_trend_window_open(market, now):
+            if depth_ready(book, now) and late_trend_window_open(market, now, starts_after=self.profile.late_start):
                 self.observed.add(slug)
             for engine in engines:
                 engine.update_book(book)

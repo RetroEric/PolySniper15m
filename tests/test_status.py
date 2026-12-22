@@ -35,7 +35,7 @@ def test_isolated_authenticated_status(tmp_path):
         async with (app.router.lifespan_context(app),
                     httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client):
             assert (await client.get("/status")).headers["location"] == "/login"
-            for path in ("live", "history", "context"):
+            for path in ("live", "history", "context", "live?mode=paper", "history?mode=paper"):
                 assert (await client.get(f"/api/status/{path}")).status_code == 401
             login = await client.post("/login", data={"username": "operator", "password": password},
                                headers={"Origin": base})
@@ -53,6 +53,7 @@ def test_isolated_authenticated_status(tmp_path):
             response = await client.get("/api/status/live")
             assert response.headers["Cache-Control"] == "no-store"
             data = response.json()
+            assert data["mode"] == "live"
             assert data["session"]["started"] == NOW - 20
             assert data["worker"] == "Online"
             assert [(row["slug"], row["status"]) for row in data["rounds"]] == [
@@ -81,10 +82,111 @@ def test_isolated_authenticated_status(tmp_path):
             assert journal["positions"]["expired"]["settlement_pending"]
             assert journal["orders"]["earlier"]["state"] == "uncertain"
             assert (await client.get("/api/status/history?hours=2")).status_code == 422
+            for path in ("live", "history"):
+                assert (await client.get(f"/api/status/{path}?mode=invalid")).status_code == 422
+                response = await client.get(f"/api/status/{path}?mode=paper")
+                assert response.status_code == 200 and response.json()["mode"] == "paper"
+                assert response.headers["Cache-Control"] == "no-store"
+                assert "previous" not in response.text
             assert (await client.get("/api/status/context")).json()["month"] == "2026-12"
 
     asyncio.run(workflow())
     engine.ledger.conn.close()
+
+
+def test_paper_status_uses_only_simulation_and_respects_schedule_and_pauses(tmp_path):
+    now = [NOW]
+    engine = make_engine(tmp_path, now)
+    engine.maintenance_seen = NOW
+    engine.account_expected = True
+    engine.account = engine.account_balance = Decimal("8765")
+    engine.event("live", "Private funded event")
+    engine.event("paper", "Paper activity")
+    engine.active["BTC-15"] = "current"
+    engine.markets["current"] = {"start": NOW - 630, "end": NOW + 270}
+    engine.running["late_trend"] = True
+    engine.signals["BTC-15", "late_trend"] = {"slug": "current", "status": "Waiting for trend", "time": NOW}
+    engine.signals["BTC-15", "snipe"] = {"slug": "current", "status": "Disabled", "time": NOW + 1}
+    engine.funded_signals["BTC-15", "late_trend"] = {"slug": "current", "status": "Private funded signal", "time": NOW}
+    journal = engine.state("paper")
+    journal["cash"] = "42"
+    journal["positions"]["past"] = {
+        "key": "ETH-15", "slug": "past", "end": NOW - 1200, "qty": "2", "side": "DOWN",
+        "basis": "1.25", "settlement_pending": True,
+    }
+    journal["orders"]["open"] = {
+        "key": "ETH-15", "slug": "working", "state": "partial", "created": NOW - 30,
+        "action": "buy", "qty": "3", "filled": "1", "limit": ".5", "side": "UP",
+    }
+
+    def read():
+        return status.live(engine, None, "paper")
+
+    try:
+        data = read()
+        assert data["strategies"] == ["late_trend"] and data["gate"] == "Open"
+        assert data["account"] == {"time": NOW, "balance": None, "cash": 42, "buying_power": Decimal("40.96")}
+        assert data["basis"] == Decimal("1.25") and data["reserved"] == Decimal("1.04")
+        assert data["positions"] == 1 and data["unresolved"] == 0
+        assert "8765" not in str(data) and "funded" not in str(data).lower()
+        assert any(row["message"] == "Paper activity" for row in data["logs"])
+        rounds = {row["slug"]: row for row in data["rounds"]}
+        assert rounds["past"]["status"] == "Awaiting settlement"
+        assert rounds["working"]["status"] == "Order pending"
+        assert rounds["current"]["detail"] == "Waiting for trend"
+        journal["schedule"] = {"snipe": "08:00", "late_trend": "16:30"}
+        assert read()["gate"] == "Outside schedule" and read()["rounds"][0]["status"] == "Monitoring"
+        journal["schedule"] = None
+        journal["halt"] = True
+        assert read()["gate"] == "Paused" and read()["rounds"][0]["status"] == "Monitoring"
+        journal["halt"] = False
+        journal["daily_loss_limit"] = "1"
+        assert read()["gate"] == "Daily loss limit reached"
+        del journal["daily_loss_limit"]
+        engine.markets["current"]["start"] = NOW - 300
+        assert read()["rounds"][0]["detail"] == "Scans from 8:30 elapsed"
+        engine.markets["current"]["start"] = NOW - 630
+        now[0] += 90
+        assert read()["rounds"][0]["status"] == "Entry window closed"
+        assert read()["worker"] == "Stale"
+        assert "Funded account disconnected" in status.readiness_issues(engine)
+    finally:
+        engine.ledger.conn.close()
+
+
+def test_paper_history_uses_existing_equity_samples_and_only_realized_exits(tmp_path):
+    from terminal.stats_log import StatsLog
+
+    now = [NOW]
+    engine = make_engine(tmp_path, now)
+    store = StatsLog(engine.ledger.conn)
+    journal = engine.state("paper")
+    journal["started"] = NOW - 86400
+    engine.state("live")["blotter"] = [{"time": NOW, "pnl": "900"}]
+    journal["blotter"] = [{"time": NOW - 10, "pnl": "4.25"}, {"time": NOW, "pnl": "-1.50"}]
+    try:
+        store.sample(engine)
+        engine.set_paper_equity(Decimal("125"))
+        now[0] += 60
+        engine.maintenance_seen = now[0]
+        store.sample(engine)
+        now[0] += 540
+        journal["positions"]["expired"] = {"slug": "expired", "end": NOW, "basis": "1"}
+        store.sample(engine)
+        result = status.history(engine, StatsLog(engine.ledger.conn), 24, "paper")
+        assert result["balances"] == [
+            {"bucket": NOW // 300, "time": NOW + 60, "value": "125", "worker_ok": 1},
+            {"bucket": NOW // 300 + 2, "time": NOW + 600, "value": None, "worker_ok": 0},
+        ]
+        assert result["day"] == result["profit"][-1]["value"] == Decimal("2.75")
+        assert result["performance"]["drawdown"] == Decimal("1.50")
+        assert result["performance"]["count"] == 2
+        journal["started"] = NOW - 60
+        assert status.history(engine, store, 1, "paper")["day"] is None
+        now[0] += 3601
+        assert status.history(engine, store, 1, "paper")["balances"] == []
+    finally:
+        engine.ledger.conn.close()
 
 
 def test_balance_history_gap_restart_and_realized_pnl(tmp_path):

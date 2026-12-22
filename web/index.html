@@ -38,7 +38,7 @@
       <a href="#market-depth">Order book</a>
       <a href="#strategies">Strategies</a>
       <a href="#trade-journal">Journal</a>
-      <a href="/status" aria-label="Status and Account">Status<span> &amp; Account</span> ↗</a>
+      <a id="status-link" href="/status" aria-label="Status and Account">Status<span> &amp; Account</span> ↗</a>
     </nav>
 
     <div class="workspace">
@@ -226,7 +226,7 @@
             <div id="paper-times"></div>
             <button type="button" class="secondary" id="save-cycle">Save schedule</button>
           </details>
-          <div id="paper-strategy-control" class="signal-settings"><label for="spread-limit">Maximum spread</label><div class="field"><input id="spread-limit" type="number" min="1" max="5" step="1" value="2" required><i>¢</i></div></div>
+          <div id="paper-strategy-control" class="signal-settings"><label for="spread-limit">Maximum spread</label><div class="field"><input id="spread-limit" type="number" min="1" max="5" step="1" value="3" required><i>¢</i></div></div>
           <div id="paper-snipe-scale-control" class="signal-settings" hidden><label for="paper-snipe-scale">Snipe scale-in test</label><input id="paper-snipe-scale" type="checkbox" aria-describedby="paper-snipe-scale-help"></div>
           <p id="paper-snipe-scale-help" class="signal-settings" hidden>Up to $5 on aligned prices. After 15s, add once up to half the filled cost ($2.50 max) if the position can sell for a profit and momentum strengthens. Keeps the 85¢ target. Daily risk up to $20 within your limits. Use one Snipe test at a time.</p>
           <div id="paper-snipe-recovery-control" class="signal-settings" hidden><label for="paper-snipe-recovery">Snipe recovery sizing</label><input id="paper-snipe-recovery" type="checkbox" aria-describedby="paper-snipe-recovery-help"></div>
@@ -239,12 +239,12 @@
           <p id="paper-snipe-runner-help" class="signal-settings" hidden>New Paper entries can use up to $5 within your limits. With aligned prices at 85¢, try to recover the full entry cost after fees and target 99¢ with the rest. Reversals can still exit earlier.</p>
           <form id="paper-late-trend-control" class="signal-settings">
             <label for="paper-late-trend-percent">Late Trend size</label>
-            <div class="late-trend-size"><div class="field"><input id="paper-late-trend-percent" type="number" min=".01" max="100" step=".01" value="1" required><i>%</i></div><button id="save-late-trend-percent" type="submit" class="secondary" disabled>Save</button></div>
+            <div class="late-trend-size"><div class="field"><input id="paper-late-trend-percent" type="number" min=".01" max="100" step=".01" value="3" required><i>%</i></div><button id="save-late-trend-percent" type="submit" class="secondary" disabled>Save</button></div>
           </form>
           <form id="paper-late-trend-start-control" class="signal-settings" hidden>
             <label for="paper-late-trend-start">Late Trend start (mm:ss elapsed)</label>
             <label><input id="paper-late-trend-start-auto" type="checkbox"> Auto-adjust start</label>
-            <div class="late-trend-size"><div id="paper-late-trend-manual-start" class="field"><input id="paper-late-trend-start" type="text" pattern="[0-9]{1,2}:[0-5][0-9]" maxlength="5" value="10:00" autocomplete="off" required></div><button id="save-paper-late-trend-start" type="submit" class="secondary" aria-label="Save Late Trend start time" disabled>Save</button></div>
+            <div class="late-trend-size"><div id="paper-late-trend-manual-start" class="field"><input id="paper-late-trend-start" type="text" pattern="[0-9]{1,2}:[0-5][0-9]" maxlength="5" value="08:30" autocomplete="off" required></div><button id="save-paper-late-trend-start" type="submit" class="secondary" aria-label="Save Late Trend start time" disabled>Save</button></div>
             <p id="paper-late-trend-start-status" class="small muted" aria-live="polite" hidden></p>
           </form>
           <div id="paper-late-trend-sizing-control" class="signal-settings" hidden><label for="paper-late-trend-dynamic-sizing">Late Trend dynamic sizing</label><input id="paper-late-trend-dynamic-sizing" type="checkbox" aria-describedby="paper-late-trend-sizing-help"></div>
@@ -403,7 +403,7 @@
       <div class="dialog-body automation-form">
         <fieldset><legend>Markets</legend><div class="automation-options">
           <label><input id="automation-btc-15" type="checkbox" name="market" value="BTC-15" checked> BTC 15m</label>
-          <label><input id="automation-eth-15" type="checkbox" name="market" value="ETH-15"> ETH 15m</label>
+          <label><input id="automation-eth-15" type="checkbox" checked name="market" value="ETH-15"> ETH 15m</label>
         </div></fieldset>
         <fieldset><legend>Strategies</legend><div class="automation-options strategy-options">
           <label id="automation-snipe-control" hidden><input id="automation-snipe" type="checkbox" name="strategy" value="snipe" disabled><span>Snipe (experimental)<small>From 20 seconds after open, a fresh midpoint of 65% or higher qualifies for entry checks. Two minutes of fresh index history are required. In a range, the price to beat must favor the trade by more than one standard deviation from the mean. Drawdown from today’s realized peak, open costs and pending buys reduce the daily risk budget.</small></span></label>
@@ -423,7 +423,7 @@
         <fieldset id="live-times" class="daily-cycle"></fieldset>
         <div class="automation-limits">
           <label><span>Max per buy</span><div class="field"><i>$</i><input id="automation-budget" type="number" min=".01" max="10" step=".01" value="2" required></div></label>
-          <label><span>Maximum spread</span><div class="field"><input id="automation-max-spread" type="number" min="1" max="5" step="1" value="2" required><i>¢</i></div></label>
+          <label><span>Maximum spread</span><div class="field"><input id="automation-max-spread" type="number" min="1" max="5" step="1" value="3" required><i>¢</i></div></label>
           <div class="session-limit">
             <label for="automation-max-orders">Order attempts</label><output id="automation-max-orders-value" for="automation-max-orders">Unlimited</output>
             <input id="automation-max-orders" type="range" min="1" max="501" step="1" value="501">
@@ -433,24 +433,24 @@
             <input id="automation-minutes" type="range" min="1" max="1441" step="1" value="1441">
           </div>
         </div>
-        <label id="automation-hypervisor-control" class="automation-consent" hidden><input id="automation-hypervisor" type="checkbox"> Apply the hypervisor entry cap to this funded session</label>
+        <label id="automation-hypervisor-control" class="automation-consent" hidden><input id="automation-hypervisor" type="checkbox" checked> Apply the hypervisor entry cap to this funded session</label>
         <div id="automation-hypervisor-reference-control" hidden>
           <label for="automation-hypervisor-reference">Leveraged Account reference balance ($)</label>
-          <div class="field"><input id="automation-hypervisor-reference" type="number" min="0.01" max="999999999999.99" step="0.01" placeholder="Default" aria-describedby="automation-hypervisor-reference-help" disabled></div>
+          <div class="field"><input id="automation-hypervisor-reference" type="number" value="100" min="0.01" max="999999999999.99" step="0.01" placeholder="Default" aria-describedby="automation-hypervisor-reference-help" disabled></div>
           <p id="automation-hypervisor-reference-help" class="small muted">Optional sizing balance for backup capital. Orders still use verified exchange buying power and the session and risk limits.</p>
         </div>
         <div id="automation-late-trend-size" hidden>
           <label for="automation-late-trend-percent" class="small muted">Late Trend size (% of buying power)</label>
-          <div class="field"><input id="automation-late-trend-percent" type="number" min=".01" max="100" step=".01" value="1" required disabled><i>%</i></div>
+          <div class="field"><input id="automation-late-trend-percent" type="number" min=".01" max="100" step=".01" value="2" required disabled><i>%</i></div>
           <div id="automation-late-trend-start-control" hidden>
             <label for="automation-late-trend-start" class="small muted">Late Trend start (mm:ss elapsed)</label>
             <label id="automation-late-trend-start-auto-control" class="automation-consent"><input id="automation-late-trend-start-auto" type="checkbox" disabled> Auto-adjust start</label>
-            <div id="automation-late-trend-manual-start" class="field"><input id="automation-late-trend-start" type="text" pattern="[0-9]{1,2}:[0-5][0-9]" maxlength="5" value="10:00" autocomplete="off" required disabled></div>
+            <div id="automation-late-trend-manual-start" class="field"><input id="automation-late-trend-start" type="text" pattern="[0-9]{1,2}:[0-5][0-9]" maxlength="5" value="08:30" autocomplete="off" required disabled></div>
           </div>
           <p id="automation-late-trend-help" class="small muted"></p>
           <label id="automation-late-trend-test-control" class="automation-consent" hidden><input id="automation-late-trend-test" type="checkbox" disabled> Test entry from 7:00 remaining on strong trends</label>
-          <label id="automation-late-trend-slow-control" class="automation-consent" hidden><input id="automation-late-trend-slow" type="checkbox" disabled> Slow-reversal exit on new funded Late Trend positions</label>
-          <label id="automation-late-trend-sizing-control" class="automation-consent" hidden><input id="automation-late-trend-sizing" type="checkbox" disabled> Use confidence-based Late Trend sizing</label>
+          <label id="automation-late-trend-slow-control" class="automation-consent" hidden><input id="automation-late-trend-slow" type="checkbox" checked disabled> Slow-reversal exit on new funded Late Trend positions</label>
+          <label id="automation-late-trend-sizing-control" class="automation-consent" hidden><input id="automation-late-trend-sizing" type="checkbox" checked disabled> Use confidence-based Late Trend sizing</label>
           <label id="automation-late-trend-edge-control" class="automation-consent" hidden><input id="automation-late-trend-edge" type="checkbox" disabled> Require at least 1¢ of estimated after-fee edge on BTC 15m (experimental)</label>
           <label id="automation-late-trend-rug-control" class="automation-consent" hidden><input id="automation-late-trend-rug-test" type="checkbox" checked disabled> Automatic rug cash-out on new Late Trend positions</label>
         </div>
