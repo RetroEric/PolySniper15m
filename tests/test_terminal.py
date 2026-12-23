@@ -3788,6 +3788,60 @@ def test_late_trend_funded_uses_post_balance_quote_and_displayed_depth(rig, capa
     asyncio.run(workflow())
 
 
+def test_funded_late_trend_cannot_arm_on_conflicting_buying_power(rig):
+    engine, sdk, _ = rig
+
+    async def overlapping_balance():
+        engine.update_account_balance(AccountBalance(D(0)))
+        return AccountBalance(D(75))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        sdk.balance = overlapping_balance
+        with pytest.raises(TradeError, match="Buying power changed"):
+            await arm_auto(engine, strategies={"late_trend"})
+        assert engine.account == 0 and engine.automation is None and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("snapshot,stream", [("75", "40"), ("40", "75"), ("75", "75")])
+def test_funded_late_trend_handles_balance_update_while_fetching_power(rig, snapshot, stream):
+    engine, sdk, now = rig
+    now[0] = late_trend_market(engine)["end"] - 250
+    sdk.preview_fee = "0"
+
+    async def overlapping_balance():
+        # The stream and the outstanding REST request need not have distinct local timestamps.
+        engine.update_account_balance(AccountBalance(D(stream), D(81)))
+        return AccountBalance(D(snapshot), D(80))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"late_trend"}, max_orders=1)
+        sdk.balance = overlapping_balance
+        late_trend_streak(engine, now, offer=".80")
+        await engine.maintain()
+        assert (engine.account, engine.account_balance) == (D(stream), D(81))
+        if snapshot != stream:
+            assert not sdk.previews and not sdk.sent and not engine.state("live")["orders"]
+            assert "Buying power changed" in engine.funded_signals["BTC-15", "late_trend"]["status"]
+
+            async def settled_balance():
+                return AccountBalance(D(stream), D(81))
+
+            sdk.balance = settled_balance
+            for _ in range(6):
+                now[0] += 1
+                late_trend_offer(engine, offer=".80")
+                await engine.maintain()
+        [order] = engine.state("live")["orders"].values()
+        assert sdk.sent == [order["id"]]
+        assert D(order["qty"]) == estimate_size(D(stream) / 100, D(".80"), D(".01"))
+
+    asyncio.run(workflow())
+
+
 @pytest.mark.parametrize("stage", ["account", "dispatch"])
 @pytest.mark.parametrize("power,allowed", [("40", False), ("80", True)])
 def test_funded_late_trend_respects_balance_updates_before_signing(rig, stage, power, allowed):
@@ -4544,6 +4598,8 @@ def test_funded_late_trend_uses_session_spread_and_rechecks_optional_edge(rig, m
 @pytest.mark.parametrize("side", ["UP", "DOWN"])
 @pytest.mark.parametrize("change,reason", [
     ("reversal", "fresh aligned trend"),
+    ("future index", "fresh aligned trend"),
+    ("batched dip", "10 continuous seconds"),
     ("dip", "10 continuous seconds"),
     ("spread", "spread limit"),
     ("lower", "at the entry limit"),
@@ -4559,6 +4615,17 @@ def test_funded_late_trend_rechecks_signal_after_throttling(rig, side, change, r
         now[0] += 1
         if change == "reversal":
             late_trend_index(engine, now[0], direction=-1 if side == "UP" else 1)
+        elif change == "future index":
+            late_trend_index(engine, now[0] + 1, direction=1 if side == "UP" else -1,
+                             offset=100 if side == "UP" else -100)
+        elif change == "batched dip":
+            last = engine.reference["BTC"][now[0] - 1]["close"]
+            direction = 1 if side == "UP" else -1
+            now[0] += 1
+            engine.update_reference({"BTC": [
+                {"time": now[0] - 1, "close": last - 11 * direction},
+                {"time": now[0], "close": last + 2 * direction},
+            ]})
         elif change == "dip":
             late_trend_offer(engine, side=side, offer=".50")
             late_trend_offer(engine, side=side)
@@ -4573,7 +4640,7 @@ def test_funded_late_trend_rechecks_signal_after_throttling(rig, side, change, r
         await arm_auto(engine, strategies={"late_trend"})
         sdk.preview_fee = "0"
         sdk.place = delayed_place
-        late_trend_streak(engine, now, side=side)
+        late_trend_streak(engine, now, side=side, offset=1000 if change == "batched dip" else 100)
         await engine.maintain()
         [order] = engine.state("live")["orders"].values()
         assert sdk.previews and order["side"] == side
@@ -4732,6 +4799,79 @@ def test_late_trend_restarts_the_streak_after_interruption(rig, monkeypatch, int
         assert entry["side"] == side
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("dip", [False, True])
+def test_late_trend_checks_intermediate_reference_closes_in_a_batch(rig, side, dip):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 290
+    direction = 1 if side == "UP" else -1
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"late_trend"})
+        sdk.preview_fee = "0"
+        engine.running["late_trend"] = True
+        late_trend_streak(engine, now, side=side, offer=".88", offset=1000)
+        start = now[0]
+        last = engine.reference["BTC"][start]["close"]
+        now[0] += 2
+        # Newest first. The 30s trend can break for one close and recover by the next.
+        engine.update_reference({"BTC": [
+            {"time": start + 2, "close": last + 2 * direction},
+            {"time": start + 1, "close": last + (-11 if dip else 1) * direction},
+        ]})
+        assert strategy_signals(market, engine.reference["BTC"], (), now[0])["late_trend"] == side
+        await engine.maintain()
+        if dip:
+            assert not engine.state("paper")["orders"] and not sdk.previews and not sdk.sent
+            assert engine.late_trend_stable_seconds(market, side, now[0]) == 0
+            for elapsed in range(1, 11):
+                now[0] += 1
+                engine.update_reference({"BTC": [{"time": now[0], "close": last + (elapsed + 2) * direction}]})
+                current = engine.books[market["slug"]]
+                engine.update_book({**current, "time": now[0]})
+                await engine.maintain()
+                assert bool(engine.state("paper")["orders"]) == bool(sdk.sent) == (elapsed == 10)
+        assert len(sdk.sent) == len(engine.state("paper")["orders"]) == 1
+
+    asyncio.run(workflow())
+
+
+def test_late_trend_batch_checks_confidence_even_when_the_trend_holds(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 324
+    late_trend_streak(engine, now, offer=".70", offset=6)
+    assert engine.late_trend_stable_seconds(market, "UP", now[0]) == 10
+    now[0] += 2
+    engine.update_reference({"BTC": [{"time": now[0] - 1, "close": 60033}, {"time": now[0], "close": 60034}]})
+    quote = engine.books[market["slug"]]
+    assert engine.late_trend_confidence(market, quote, "UP", now[0] - 1) < D(".80")
+    assert engine.late_trend_confidence(market, quote, "UP", now[0]) > D(".80")
+    assert engine.late_trend_stable_seconds(market, "UP", now[0]) == 0
+    assert "10 continuous seconds" in engine.late_trend_decision(market)["reason"]
+
+
+def test_late_trend_batch_only_resets_momentum_when_baseline_stays_aligned(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    engine.set_paper_late_trend_momentum(True)
+    start = market["end"] - 290
+    # A steady rise slows down in the last ten seconds.
+    engine.reference["BTC"] = {start + i: {"close": 60990 + 3 * (i + 10)} for i in range(-70, -10)}
+    for elapsed in range(-10, 1):
+        now[0] = start + elapsed
+        engine.reference["BTC"][now[0]] = {"close": 61000 + elapsed}
+        book(engine, bid=".87", ask=".88")
+    assert engine.late_trend_stable_seconds(market, "UP", now[0], mode="paper") == 10
+    now[0] += 2
+    # The first close ties the one ten seconds earlier, then the index recovers.
+    engine.update_reference({"BTC": [{"time": start + 1, "close": 60991}, {"time": start + 2, "close": 61002}]})
+    assert engine.late_trend_stable_seconds(market, "UP", now[0], mode="paper") == 0
+    assert engine.late_trend_stable_seconds(market, "UP", now[0], mode="live") == 12
 
 
 @pytest.mark.parametrize("side", ["UP", "DOWN"])
@@ -4950,6 +5090,21 @@ def test_auto_late_trend_honors_learned_start_for_paper_and_funded(rig, tmp_path
             assert restored.late_trend_start_after(mode, market) == opening
     finally:
         restored.ledger.conn.close()
+
+
+def test_auto_timing_shadow_quotes_are_independent_of_funded_momentum(rig, monkeypatch):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    monkeypatch.setattr(stock_sessions, "adjacent_events", lambda _: (None, None))
+    asyncio.run(connect_and_arm_manual(engine))
+    asyncio.run(arm_auto(engine, strategies={"late_trend"}, tests={"late_trend_momentum"}))
+    now[0] = market["start"] + 310
+    # Only the 50/50 timing baseline clears the threshold at this offer.
+    late_trend_streak(engine, now, offer=".65")
+    assert engine.late_trend_stable_seconds(market, "UP", now[0], starts_after=300, mode="live") == 0
+    shadow = engine.ledger.late_trend_timing.observations[market["slug"]]
+    assert shadow.quotes[300][0] == "UP"
+    assert not sdk.sent and not engine.state("paper")["orders"]
 
 
 @pytest.mark.parametrize("gapped", [False, True])
@@ -6219,6 +6374,95 @@ def test_retired_manual_buy_limits_are_canceled(rig):
         assert not engine.state("paper")["positions"] and not engine.state("live")["positions"]
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("case", [
+    "sale", "partial", "addition", "duplicate", "missing_page", "wrong_fee", "early", "working",
+    "nonflat", "mixed", "bad_credit", "wrong_id", "zero_fill", "wrong_net", "missing_time", "duplicate_resolution", "wrong_basis",
+])
+def test_automatic_outside_trade_reconciliation(rig, tmp_path, case):
+    engine, sdk, now = rig
+    state = engine.state("live")
+    slug = "btc-15-test"
+    down = case in ("addition", "partial", "bad_credit", "duplicate_resolution")
+    side = "DOWN" if down else "UP"
+    position = {"slug": slug, "key": "BTC-15", "side": side, "qty": "2", "basis": "1.02",
+                "entry_gross": "1", "source": "manual", "end": START + 900, "exits": {}}
+    state["positions"][slug] = position
+    state["orders"]["entry"] = {"slug": slug, "side": side, "action": "buy", "filled": "2",
+                                "gross": "1", "fees": ".02", "venue_id": "app", "state": "filled"}
+    if case == "wrong_basis":
+        position["basis"] = "1.03"
+    if case == "zero_fill":
+        state["orders"]["other"] = state["orders"]["entry"] | {"venue_id": "other", "filled": "0",
+                                                               "state": "canceled"}
+    sdk.payout = D(0 if down else 1)
+    now[0] = START + 901
+    cash = D(state["cash"])
+
+    def trade(key, entry, qty, px, fee, second):
+        execution = {"id": "exec-" + key, "lastShares": qty, "lastPx": px,
+                     "commissionNotionalCollected": fee,
+                     "order": {"id": key, "marketSlug": slug,
+                               "side": "ORDER_SIDE_BUY" if entry != down else "ORDER_SIDE_SELL"}}
+        if second:
+            execution["transactTime"] = utc(START + second)
+        return {"trade": {"marketSlug": slug, "state": "TRADE_STATE_NEW", "isAggressor": entry,
+                          "aggressorExecution" if entry else "passiveExecution": execution}}
+
+    entry = trade("unknown" if case == "wrong_id" else "app", True, "2", ".5",
+                  ".03" if case == "wrong_fee" else ".02", 20)
+    addition = case in ("addition", "bad_credit")
+    outside = [trade("other", addition, "1" if down else "2", ".2" if down else ".8", ".01",
+                     10 if case == "early" else None if case == "missing_time" else 30)]
+    if case == "duplicate":
+        outside *= 2
+    if case == "mixed":
+        outside.append(trade("third", True, "1", ".5", ".01", 40))
+    resolutions = []
+    if down or case == "wrong_net":
+        size = 3 if addition else 1
+        resolutions.append({"positionResolution": {"marketSlug": slug, "beforePosition": {
+            "netPositionDecimal": str(-size), "qtyBoughtDecimal": "0" if addition else "1",
+            "qtySoldDecimal": "3" if addition else "2", "bodPositionDecimal": "0",
+            "baseCost": ".5", "realized": "0"}, "afterPosition": {
+                "netPositionDecimal": "0", "realized": "0" if case == "bad_credit" else str(size - .5)}}})
+
+    async def request(method, path, *, signed, params):
+        assert signed and method == "GET" and path == "/v1/portfolio/activities"
+        assert params["marketSlug"] == slug
+        if params["types"] == "ACTIVITY_TYPE_POSITION_RESOLUTION":
+            return {"activities": resolutions * (2 if case == "duplicate_resolution" else 1), "eof": True}
+        if not params.get("cursor"):
+            return {"activities": outside, "nextCursor": "next"}
+        return {"activities": [entry], "eof": case != "missing_page"}
+
+    venue = object.__new__(Venue)
+    venue.request, venue.net, venue.open_ids = request, sdk.net, sdk.open_ids
+    sdk.check_resolution, sdk.reconcile_outside = venue.check_resolution, venue.reconcile_outside
+    sdk.working = {"working"} if case == "working" else set()
+    sdk.remote_net = D(case == "nonflat")
+    engine.ledger.save("live")
+    asyncio.run(engine.manage_position("live", position))
+    restored = Ledger(tmp_path / "engine.sqlite")
+    try:
+        saved = restored.data["live"]
+        if case not in ("sale", "partial", "addition"):
+            assert saved["positions"][slug]["settlement_pending"]
+            assert not saved["blotter"] and D(saved["cash"]) == cash
+            return
+        assert not saved["positions"]
+        rows = saved["blotter"]
+        assert rows[-1]["outside_execution_ids"] == ["exec-other"]
+        assert [r["reason"] for r in rows] == {
+            "sale": ["External sale"], "partial": ["External sale", "Settlement"],
+            "addition": ["Settlement"]}[case]
+        proceeds = {"sale": D("1.59"), "partial": D("1.79"), "addition": D(2)}[case]
+        assert D(saved["cash"]) == cash + proceeds
+        assert sum(D(row["pnl"]) for row in rows) == proceeds - D("1.02")
+        assert saved["orders"] == state["orders"] and not sdk.sent
+    finally:
+        restored.conn.close()
 
 
 def test_funded_settlement_requires_attributable_account_credit(rig, tmp_path):

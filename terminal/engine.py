@@ -441,6 +441,7 @@ class Engine:
         self.account_expected = False
         self.account_balance = None
         self.account_seen = 0.0
+        self.balance_generation = 0
         self.maintenance_seen = None
         self.private_online = False
         self.live_armed = False
@@ -676,13 +677,26 @@ class Engine:
         self.account = balance.buying_power
         self.account_balance = balance.current_balance
         self.account_seen = self.clock()
+        self.balance_generation += 1
+
+    async def check_buying_power(self):
+        """Keep concurrent private updates and require agreement before relying on a balance."""
+        generation = self.balance_generation
+        balance = await self.venue.balance()
+        if generation == self.balance_generation:
+            self.update_account_balance(balance)
+        elif self.account != balance.buying_power:
+            # The REST response and private update have no shared sequence number.
+            raise TradeError("Buying power changed during the balance check")
 
     async def refresh_funded_balance(self):
         if self.demo or self.venue.signer is None or not self.state("live")["account"]:
             raise TradeError("Connect a verified funded account first")
         try:
             async with asyncio.timeout(5):
-                self.update_account_balance(await self.venue.balance())
+                await self.check_buying_power()
+        except TradeError:
+            raise
         except (VenueError, TimeoutError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
             raise TradeError("Could not refresh the Polymarket US balance") from exc
 
@@ -965,7 +979,9 @@ class Engine:
         if totals["daily_loss_reached"]:
             raise TradeError("Daily loss limit reached")
         try:
-            self.update_account_balance(await self.venue.balance())
+            await self.check_buying_power()
+        except TradeError:
+            raise
         except (VenueError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
             raise TradeError("Could not verify exchange buying power for funded automation") from exc
         if generation != self.disarm_generation or not self.live_armed or self.state("live")["halt"]:
@@ -1213,8 +1229,7 @@ class Engine:
             raise TradeError("Late Trend requires an offer of 98¢ or less")
         history = self.reference[market["asset"]]
         end = max(history, default=0)
-        if (not -1 <= now - end <= 5
-                or late_trend_signal(market, history, now, end, starts_after=starts_after) != order["side"]):
+        if late_trend_signal(market, history, now, end, starts_after=starts_after) != order["side"]:
             raise TradeError("Late Trend entry needs a fresh aligned trend")
         session = self.automation if mode == "live" else None
         spread = self.spread if mode == "paper" else session.max_spread if session else DEFAULT_STRATEGY_SPREAD
@@ -1426,17 +1441,16 @@ class Engine:
         self.validate(order)
         return order
 
-    async def check_account(self, order, *, balance=None):
+    async def check_account(self, order, *, balance_checked=False):
         expected = self.state("live")["positions"].get(order["slug"])
         expected_net = num(expected["qty"]) * (1 if expected["side"] == "UP" else -1) if expected else D(0)
         try:
-            if order["action"] == "buy" and balance is None:
-                balance = await self.venue.balance()
-            # A private-stream update during either lookup must supersede this snapshot.
-            if balance is not None:
-                self.update_account_balance(balance)
+            if order["action"] == "buy" and not balance_checked:
+                await self.check_buying_power()
             remote_net = await self.venue.net(order["slug"])
             remote_orders = await self.venue.open_ids(order["slug"])
+        except TradeError:
+            raise
         except (ValueError, KeyError, ArithmeticError, TypeError, AttributeError):
             raise TradeError("Could not verify the exchange account response for this round") from None
         if remote_net != expected_net or remote_orders:
@@ -2026,7 +2040,7 @@ class Engine:
                 if any(o["state"] in {"uncertain", "submitting"} and not self.acknowledged_uncertain(o)
                        for o in self.active_orders(mode)):
                     raise TradeError("Reconcile the unresolved funded order first")
-                self.update_account_balance(await self.venue.balance())
+                await self.check_buying_power()
                 if generation != self.pause_generation:
                     raise TradeError("Funded entries paused during the balance check")
                 self.live_armed = True
@@ -2171,7 +2185,8 @@ class Engine:
         return late_trend.side_probability(forecast, side)
 
     def momentum_enabled(self, mode, market):
-        return market_key(market) in {"BTC-15", "ETH-15"} and self.strategy_test(mode, "late_trend_momentum")
+        return (mode is not None and market_key(market) in {"BTC-15", "ETH-15"}
+                and self.strategy_test(mode, "late_trend_momentum"))
 
     def entry_confidence(self, mode, market, book, side, now):
         if self.momentum_enabled(mode, market):
@@ -2202,34 +2217,42 @@ class Engine:
             self.live_trend_streaks.pop(key, None)
             return
         latest = max(history, default=0)
-        side = late_trend_signal(market, history, now, latest, starts_after=0) if -1 <= now - latest <= 5 else None
-        confidence = self.late_trend_confidence(market, book, side, now) if side else None
-        source_times = latest, book["time"]
-        threshold = late_trend_threshold(market["end"] - now)
-        self.update_confidence_streak(self.late_trend_streaks, key, slug, side,
-                                      confidence is not None and confidence > threshold, now, source_times)
-        if self.momentum_enabled("live", market):
-            live_confidence = self.entry_confidence("live", market, book, side, now) if side else None
-            self.update_confidence_streak(self.live_trend_streaks, key, slug, side,
-                                          live_confidence is not None and live_confidence > threshold,
-                                          now, source_times)
-        if self.momentum_enabled("paper", market):
-            paper_confidence = self.entry_confidence("paper", market, book, side, now) if side else None
-            self.update_confidence_streak(self.paper_trend_streaks, key, slug, side,
-                                          paper_confidence is not None and paper_confidence > threshold,
-                                          now, source_times)
+        previous = self.late_trend_streaks.get(key)
+        if (previous and previous.slug == slug and 0 <= now - previous.latest <= CONFIDENCE_SAMPLE_GAP
+                and 0 <= previous.latest - previous.source_times[0] <= 5 and 0 <= now - latest <= 5):
+            # One poll can contain several closes. Check each with the book at receipt,
+            # without backdating the streak or recording intermediate quotes as entries.
+            for stamp in range(previous.source_times[0] + 1, latest):
+                self.sample_late_trend_close(market, book, history, stamp, now)
+        side, confidence = self.sample_late_trend_close(market, book, history, latest, now)
         if slug in timing.observations and (0 <= now - latest <= 5 and 0 <= now - book["time"] <= 5
                 and 0 <= now - book.get("observed", book["time"]) <= 5 and reference_window(history, latest)
                 and late_trend.market_midpoint(book) is not None):
             self.observe_late_trend_timing(market, book, side, confidence, now)
+
+    def sample_late_trend_close(self, market, book, history, stamp, now):
+        key, slug = market_key(market), market["slug"]
+        side = late_trend_signal(market, history, now, stamp, starts_after=0)
+        confidence = self.late_trend_confidence(market, book, side, stamp) if side else None
+        source_times = stamp, book["time"]
+        threshold = late_trend_threshold(market["end"] - now)
+        self.update_confidence_streak(self.late_trend_streaks, key, slug, side,
+                                      confidence is not None and confidence > threshold, now, source_times)
+        for mode, streaks in (("live", self.live_trend_streaks), ("paper", self.paper_trend_streaks)):
+            if self.momentum_enabled(mode, market):
+                adjusted = self.entry_confidence(mode, market, book, side, stamp) if side else None
+                self.update_confidence_streak(streaks, key, slug, side, adjusted is not None and adjusted > threshold,
+                                              now, source_times)
+        return side, confidence
 
     def observe_late_trend_timing(self, market, book, side, confidence, now):
         candidate = None
         earliest = late_trend_timing.STARTS[0]
         if side and confidence is not None and confidence > late_trend_threshold(market["end"] - now):
             try:
+                # Shared timing history always uses the baseline forecast and streak.
                 price = self.late_trend_quote(market, book, side, DEFAULT_STRATEGY_SPREAD,
-                                              confidence=confidence, now=now, starts_after=earliest)
+                                              confidence=confidence, now=now, starts_after=earliest, mode=None)
             except TradeError:
                 pass
             else:
@@ -2498,8 +2521,7 @@ class Engine:
         history = self.reference.get("BTC", {})
         index_up = late_trend.up_probability(history, market.get("target"), market["end"], now)
         latest = max(history, default=0)
-        signal = (late_trend_signal(market, history, now, latest, starts_after=starts_after)
-                  if -1 <= now - latest <= 5 else None)
+        signal = late_trend_signal(market, history, now, latest, starts_after=starts_after)
         side = signal or (None if index_up is None else "UP" if index_up >= .5 else "DOWN")
         book = self.books.get(slug)
         fresh = usable_book(book, now) and now - book["time"] <= 5
@@ -2530,7 +2552,7 @@ class Engine:
                       f"Entry window opens {elapsed_label(starts_after)} into the round")
         elif not fresh:
             reason = "Waiting for a fresh, open order book for this round"
-        elif not -1 <= now - latest <= 5:
+        elif not 0 <= now - latest <= 5:
             reason = "Waiting for a fresh index reading"
         elif not signal:
             reason = "Waiting for the required trend to align with the price to beat"
@@ -2820,10 +2842,8 @@ class Engine:
                     checking_quote = False
                     self.next_funded_scan[scan] = self.clock() + (1 if name == SNIPE else 6)
                     async with asyncio.timeout(5):
-                        balance = None
                         if name == LATE_TREND:
-                            balance = await self.venue.balance()
-                            self.update_account_balance(balance)
+                            await self.check_buying_power()
                             market, book = self.market_orderable(slug)
                             now = self.clock()
                             candidate["time"] = now
@@ -2853,7 +2873,7 @@ class Engine:
                         if session.expires is not None:
                             order["expiry"] = min(order["expiry"], int(session.expires))
                         self.validate_funded_entry(order, session)
-                        await self.check_account(order, balance=balance)
+                        await self.check_account(order, balance_checked=name == LATE_TREND)
                         if session.hypervisor_cap:
                             self.validate_funded_entry(order, session)
                         await self.preview_funded(order, manual=False)
@@ -3177,12 +3197,15 @@ class Engine:
             quantity = num(position["qty"])
             held_payout = payout if position["side"] == "UP" else 1 - payout
             recovered_entry = False
+            adjustment = None
             if mode == "live":
                 check = ResolutionCheck.UNAVAILABLE
                 if self.venue.signer is not None:
                     turnover = {"BID": D(0), "ASK": D(0)}
+                    market_orders = []
                     for order in self.state(mode)["orders"].values():
                         if order["slug"] == slug:
+                            market_orders.append(order)
                             filled = num(order["filled"])
                             turnover[yes_side(order)] += filled
                             if filled and order["action"] == "buy" and order.get("recovered"):
@@ -3193,7 +3216,13 @@ class Engine:
                                 slug, quantity if position["side"] == "UP" else -quantity,
                                 turnover["BID"], turnover["ASK"], held_payout, recovered_entry=recovered_entry,
                             )
-                    except (TimeoutError, VenueError, ValueError, ArithmeticError, TypeError, KeyError):
+                            if (check in (ResolutionCheck.MISSING, ResolutionCheck.POSITION_MISMATCH)
+                                    and all(o.get("venue_id") for o in market_orders if num(o["filled"]))):
+                                adjustment = await self.venue.reconcile_outside(
+                                    position, market_orders, held_payout, check)
+                                if adjustment:
+                                    check = ResolutionCheck.CONFIRMED
+                    except (TimeoutError, VenueError, ValueError, ArithmeticError, TypeError, KeyError, AttributeError):
                         check = ResolutionCheck.UNAVAILABLE
                 if check != ResolutionCheck.CONFIRMED:
                     self.settlement_attempts[mode, slug] = now + 120
@@ -3207,7 +3236,17 @@ class Engine:
                         self.ledger.save(mode)
                     return
             settlement_time = {"closed_at": position["end"]} if recovered_entry else {}
-            self.dispose(mode, slug, quantity, quantity * held_payout, D(0), "Settlement", **settlement_time)
+            if adjustment:
+                reduced, gross, fees, execution_ids = adjustment
+                if reduced:
+                    self.dispose(mode, slug, reduced, gross, fees, "External sale")
+                    quantity -= reduced
+                self.event(mode, f"{position['key']} reconciled signed outside trades · {reduced} sold",
+                           key=position["key"], slug=slug)
+            if quantity:
+                self.dispose(mode, slug, quantity, quantity * held_payout, D(0), "Settlement", **settlement_time)
+            if adjustment:
+                self.state(mode)["blotter"][-1]["outside_execution_ids"] = execution_ids
             self.ledger.save(mode)
             self.record("settlement", {"slug": slug, "payout": payout})
             return
@@ -3654,7 +3693,8 @@ def range_signal(market, history, midpoints, now, end):
 
 
 def late_trend_signal(market, history, now, end, *, starts_after=DEFAULT_LATE_TREND_START):
-    if not late_trend_window_open(market, now, starts_after=starts_after):
+    # The forecast and momentum check cannot use a future-dated reference close.
+    if not 0 <= now - end <= 5 or not late_trend_window_open(market, now, starts_after=starts_after):
         return None
     return aligned_late_trend(market, history, end)
 

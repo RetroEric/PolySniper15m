@@ -418,41 +418,154 @@ class Venue:
         """Verify account ownership, turnover and cash credit before releasing basis."""
         return await self.check_resolution(slug, signed_qty, bought, sold, payout) == ResolutionCheck.CONFIRMED
 
-    async def check_resolution(self, slug, signed_qty, bought, sold, payout, *, recovered_entry=False):
+    async def check_resolution(self, slug, signed_qty, bought, sold, payout, *, recovered_entry=False,
+                               require_zero_open=False):
         params = {"marketSlug": segment(slug), "types": "ACTIVITY_TYPE_POSITION_RESOLUTION", "limit": 100}
         seen = set()
+        row = None
         while True:
             page = await self.request("GET", "/v1/portfolio/activities", signed=True, params=params)
             for activity in page["activities"]:
-                row = activity.get("positionResolution", {})
-                if row.get("marketSlug") != slug:
+                candidate = activity["positionResolution"]
+                if candidate["marketSlug"] != slug:
                     continue
-                before, after = row["beforePosition"], row["afterPosition"]
-                remote_qty = num(before["netPositionDecimal"])
-                remote_bought, remote_sold = num(before["qtyBoughtDecimal"]), num(before["qtySoldDecimal"])
-                matches_turnover = (remote_qty, remote_bought, remote_sold) == (signed_qty, bought, sold)
-                if recovered_entry and not matches_turnover:
-                    # An order verified by ID can share a payout with outside entries on the same side.
-                    # Require the entire account position to have gone straight from entry to settlement.
-                    opening_position = before.get("bodPositionDecimal")
-                    matches_turnover = (opening_position is not None and num(opening_position) == 0 and (
-                        (0 < signed_qty == bought < remote_qty == remote_bought and sold == remote_sold == 0)
-                        or (0 < -signed_qty == sold < -remote_qty == remote_sold and bought == remote_bought == 0)))
-                if not matches_turnover or num(after["netPositionDecimal"]) != 0:
-                    return ResolutionCheck.POSITION_MISMATCH
-                base = (num(before["baseCost"]) if before.get("baseCost") is not None
-                        else num(before["cost"]) - num(before.get("fees") or 0))
-                credit = num(after["realized"]) - num(before["realized"]) + base
-                if abs(credit - abs(remote_qty) * payout) <= Decimal(".0001"):
-                    return ResolutionCheck.CONFIRMED
-                return ResolutionCheck.CREDIT_MISMATCH
+                if row is not None:
+                    return ResolutionCheck.UNAVAILABLE
+                row = candidate
             cursor = page.get("nextCursor")
             if page.get("eof") is True:
-                return ResolutionCheck.MISSING
+                if cursor:
+                    return ResolutionCheck.UNAVAILABLE
+                break
             if not cursor or cursor in seen:
                 return ResolutionCheck.UNAVAILABLE
             seen.add(cursor)
             params["cursor"] = cursor
+        if row is None:
+            return ResolutionCheck.MISSING
+        before, after = row["beforePosition"], row["afterPosition"]
+        if require_zero_open and num(before["bodPositionDecimal"]) != 0:
+            return ResolutionCheck.POSITION_MISMATCH
+        remote_qty = num(before["netPositionDecimal"])
+        remote_bought, remote_sold = num(before["qtyBoughtDecimal"]), num(before["qtySoldDecimal"])
+        matches_turnover = (remote_qty, remote_bought, remote_sold) == (signed_qty, bought, sold)
+        if recovered_entry and not matches_turnover:
+            # An order verified by ID can share a payout with outside entries on the same side.
+            # Require the entire account position to have gone straight from entry to settlement.
+            opening_position = before.get("bodPositionDecimal")
+            matches_turnover = (opening_position is not None and num(opening_position) == 0 and (
+                (0 < signed_qty == bought < remote_qty == remote_bought and sold == remote_sold == 0)
+                or (0 < -signed_qty == sold < -remote_qty == remote_sold and bought == remote_bought == 0)))
+        if not matches_turnover or num(after["netPositionDecimal"]) != 0:
+            return ResolutionCheck.POSITION_MISMATCH
+        base = (num(before["baseCost"]) if before.get("baseCost") is not None
+                else num(before["cost"]) - num(before.get("fees") or 0))
+        credit = num(after["realized"]) - num(before["realized"]) + base
+        if abs(credit - abs(remote_qty) * payout) <= Decimal(".0001"):
+            return ResolutionCheck.CONFIRMED
+        return ResolutionCheck.CREDIT_MISMATCH
+
+    async def outside_fills(self, slug):
+        """Read complete account-side execution history or reject the entire batch."""
+        params = {"marketSlug": segment(slug), "types": "ACTIVITY_TYPE_TRADE", "limit": 100}
+        fills, cursors = {}, set()
+        for _ in range(5):
+            page = await self.request("GET", "/v1/portfolio/activities", signed=True, params=params)
+            for activity in page["activities"]:
+                trade = activity["trade"]
+                if (trade["marketSlug"] != slug or trade["state"] != "TRADE_STATE_NEW"
+                        or type(trade["isAggressor"]) is not bool):
+                    raise ValueError("Unverified trade")
+                execution = trade["aggressorExecution" if trade["isAggressor"] else "passiveExecution"]
+                order = execution["order"]
+                key = segment(execution["id"])
+                qty, price = num(execution["lastShares"]), num(execution["lastPx"])
+                fees = num(execution["commissionNotionalCollected"])
+                if (key in fills or order["marketSlug"] != slug or qty <= 0 or not 0 < price < 1
+                        or fees < 0 or order["side"] not in ("ORDER_SIDE_BUY", "ORDER_SIDE_SELL")):
+                    raise ValueError("Inconsistent execution")
+                stamp = execution.get("transactTime") or trade.get("transactTime") or trade.get("createTime")
+                fills[key] = (segment(order["id"]), order["side"] == "ORDER_SIDE_BUY", qty, price, fees,
+                              epoch(stamp) if stamp else None)
+            cursor = page.get("nextCursor")
+            if page.get("eof") is True and not cursor:
+                return fills
+            if not cursor or cursor in cursors or page.get("eof") is True:
+                break
+            cursors.add(cursor)
+            params["cursor"] = cursor
+        raise ValueError("Incomplete trade history")
+
+    async def reconcile_outside(self, position, orders, payout, check):
+        """Attribute only one-way additions or reductions of an expired app holding."""
+        slug, up = position["slug"], position["side"] == "UP"
+        quantity = num(position["qty"])
+        known = {}
+        unfilled = set()
+        for order in orders:
+            if not num(order["filled"]):
+                unfilled.add(order.get("venue_id"))
+                continue
+            key = segment(order["venue_id"])
+            if key in known or order["side"] != position["side"]:
+                return None
+            known[key] = order
+        if not known or await self.net(slug) or await self.open_ids(slug):
+            return None
+        fills = await self.outside_fills(slug)
+        totals = {key: [Decimal(0)] * 3 for key in known}
+        bought = sold = added = reduced = gross = fees = Decimal(0)
+        outside, app_times, sale_times = [], [], []
+        for execution_id, (key, bid, qty, price, fee, stamp) in fills.items():
+            if bid:
+                bought += qty
+            else:
+                sold += qty
+            value = qty * (price if up else 1 - price)
+            if key in unfilled:
+                return None
+            if key in known:
+                if bid != (yes_side(known[key]) == "BID"):
+                    return None
+                total = totals[key]
+                total[0] += qty
+                total[1] += value
+                total[2] += fee
+                app_times.append(stamp)
+            else:
+                outside.append(execution_id)
+                if bid == up:
+                    added += qty
+                else:
+                    reduced += qty
+                    gross += value
+                    fees += fee
+                    sale_times.append(stamp)
+        for key, order in known.items():
+            if totals[key] != [num(order[field]) for field in ("filled", "gross", "fees")]:
+                return None
+        if all(order["action"] == "buy" for order in known.values()):
+            entry = sum(total[1] for total in totals.values())
+            basis = entry + sum(total[2] for total in totals.values())
+            if entry != num(position["entry_gross"]) or basis != num(position["basis"]):
+                return None
+        net = bought - sold if up else sold - bought
+        if not outside or net != quantity + added - reduced or reduced > quantity:
+            return None
+        # Outside entries mixed with sales make ownership of the remaining lots ambiguous.
+        if added and (reduced or any(o["action"] != "buy" for o in known.values())):
+            return None
+        if reduced and (None in app_times or None in sale_times or max(app_times) >= min(sale_times)
+                        or max(sale_times) > position["end"]):
+            return None
+        if net:
+            result = await self.check_resolution(slug, net if up else -net, bought, sold, payout,
+                                                 require_zero_open=True)
+            if result != ResolutionCheck.CONFIRMED:
+                return None
+        elif check != ResolutionCheck.MISSING:
+            return None
+        return reduced, gross, fees, outside
 
     async def balance(self, *, signer=None):
         data = await self.request("GET", "/v1/account/balances", signed=True, signer=signer)
