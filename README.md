@@ -518,7 +518,7 @@ The new comparisons require at least 30 scored date buckets and 95% window and a
 
 ### Automatic funded reconciliation
 
-After expiry, the connected worker retries pending holdings every two minutes once a public payout is available and local orders have resolved. If the signed settlement is missing or turnover differs, the worker checks signed market executions, current holdings and open orders. The account must be flat in that market with no working orders. The worker matches each filled app order by exchange ID, direction, quantity, gross and fees. It reads at most five pages of trades per attempt.
+After expiry, the connected worker retries pending holdings every two minutes once a public payout is available and local orders have resolved. If the signed settlement is missing or turnover differs, the worker checks signed market executions, current holdings and open orders. The account must be flat in that market with no working orders. The worker matches each filled app order by exchange ID, direction, quantity, gross and fees. Each settlement or trade history lookup reads at most five pages. Malformed pages, repeated cursors or a missing end marker leave the holding pending for retry.
 
 - Extra purchases on the same side with no sales can share a verified settlement. Only the app quantity receives credit.
 - Outside sales after the app’s fills appear as **External sale** at the combined execution price, including fees in P&L. A partial sale requires a verified settlement for the remainder. The worker records the outside execution IDs on the final blotter row and saves the result together with the updated position and cash. External sales count on the reconciliation date.

@@ -418,29 +418,40 @@ class Venue:
         """Verify account ownership, turnover and cash credit before releasing basis."""
         return await self.check_resolution(slug, signed_qty, bought, sold, payout) == ResolutionCheck.CONFIRMED
 
-    async def check_resolution(self, slug, signed_qty, bought, sold, payout, *, recovered_entry=False,
-                               require_zero_open=False):
-        params = {"marketSlug": segment(slug), "types": "ACTIVITY_TYPE_POSITION_RESOLUTION", "limit": 100}
-        seen = set()
-        row = None
-        while True:
+    async def _activity_history(self, slug, activity_type):
+        """Return complete market history, distinguishing empty from unverifiable."""
+        params = {"marketSlug": segment(slug), "types": activity_type, "limit": 100}
+        rows, seen = [], set()
+        for _ in range(5):
             page = await self.request("GET", "/v1/portfolio/activities", signed=True, params=params)
-            for activity in page["activities"]:
-                candidate = activity["positionResolution"]
-                if candidate["marketSlug"] != slug:
-                    continue
-                if row is not None:
-                    return ResolutionCheck.UNAVAILABLE
-                row = candidate
+            if not isinstance(page, dict) or not isinstance(page.get("activities"), list):
+                return None
+            rows.extend(page["activities"])
             cursor = page.get("nextCursor")
-            if page.get("eof") is True:
-                if cursor:
-                    return ResolutionCheck.UNAVAILABLE
-                break
-            if not cursor or cursor in seen:
-                return ResolutionCheck.UNAVAILABLE
+            eof = page.get("eof", False)
+            if type(eof) is not bool:
+                return None
+            if eof:
+                return rows if cursor in (None, "") else None
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in seen:
+                return None
             seen.add(cursor)
             params["cursor"] = cursor
+        return None
+
+    async def check_resolution(self, slug, signed_qty, bought, sold, payout, *, recovered_entry=False,
+                               require_zero_open=False):
+        activities = await self._activity_history(slug, "ACTIVITY_TYPE_POSITION_RESOLUTION")
+        if activities is None:
+            return ResolutionCheck.UNAVAILABLE
+        row = None
+        for activity in activities:
+            candidate = activity["positionResolution"]
+            if candidate["marketSlug"] != slug:
+                continue
+            if row is not None:
+                return ResolutionCheck.UNAVAILABLE
+            row = candidate
         if row is None:
             return ResolutionCheck.MISSING
         before, after = row["beforePosition"], row["afterPosition"]
@@ -467,34 +478,27 @@ class Venue:
 
     async def outside_fills(self, slug):
         """Read complete account-side execution history or reject the entire batch."""
-        params = {"marketSlug": segment(slug), "types": "ACTIVITY_TYPE_TRADE", "limit": 100}
-        fills, cursors = {}, set()
-        for _ in range(5):
-            page = await self.request("GET", "/v1/portfolio/activities", signed=True, params=params)
-            for activity in page["activities"]:
-                trade = activity["trade"]
-                if (trade["marketSlug"] != slug or trade["state"] != "TRADE_STATE_NEW"
-                        or type(trade["isAggressor"]) is not bool):
-                    raise ValueError("Unverified trade")
-                execution = trade["aggressorExecution" if trade["isAggressor"] else "passiveExecution"]
-                order = execution["order"]
-                key = segment(execution["id"])
-                qty, price = num(execution["lastShares"]), num(execution["lastPx"])
-                fees = num(execution["commissionNotionalCollected"])
-                if (key in fills or order["marketSlug"] != slug or qty <= 0 or not 0 < price < 1
-                        or fees < 0 or order["side"] not in ("ORDER_SIDE_BUY", "ORDER_SIDE_SELL")):
-                    raise ValueError("Inconsistent execution")
-                stamp = execution.get("transactTime") or trade.get("transactTime") or trade.get("createTime")
-                fills[key] = (segment(order["id"]), order["side"] == "ORDER_SIDE_BUY", qty, price, fees,
-                              epoch(stamp) if stamp else None)
-            cursor = page.get("nextCursor")
-            if page.get("eof") is True and not cursor:
-                return fills
-            if not cursor or cursor in cursors or page.get("eof") is True:
-                break
-            cursors.add(cursor)
-            params["cursor"] = cursor
-        raise ValueError("Incomplete trade history")
+        activities = await self._activity_history(slug, "ACTIVITY_TYPE_TRADE")
+        if activities is None:
+            raise ValueError("Incomplete trade history")
+        fills = {}
+        for activity in activities:
+            trade = activity["trade"]
+            if (trade["marketSlug"] != slug or trade["state"] != "TRADE_STATE_NEW"
+                    or type(trade["isAggressor"]) is not bool):
+                raise ValueError("Unverified trade")
+            execution = trade["aggressorExecution" if trade["isAggressor"] else "passiveExecution"]
+            order = execution["order"]
+            key = segment(execution["id"])
+            qty, price = num(execution["lastShares"]), num(execution["lastPx"])
+            fees = num(execution["commissionNotionalCollected"])
+            if (key in fills or order["marketSlug"] != slug or qty <= 0 or not 0 < price < 1
+                    or fees < 0 or order["side"] not in ("ORDER_SIDE_BUY", "ORDER_SIDE_SELL")):
+                raise ValueError("Inconsistent execution")
+            stamp = execution.get("transactTime") or trade.get("transactTime") or trade.get("createTime")
+            fills[key] = (segment(order["id"]), order["side"] == "ORDER_SIDE_BUY", qty, price, fees,
+                          epoch(stamp) if stamp else None)
+        return fills
 
     async def reconcile_outside(self, position, orders, payout, check):
         """Attribute only one-way additions or reductions of an expired app holding."""

@@ -6377,6 +6377,7 @@ def test_retired_manual_buy_limits_are_canceled(rig):
 
 
 @pytest.mark.parametrize("case", [
+    "invalid_history", "excess_pages", "invalid_cursor",
     "sale", "partial", "addition", "duplicate", "missing_page", "wrong_fee", "early", "working",
     "nonflat", "mixed", "bad_credit", "wrong_id", "zero_fill", "wrong_net", "missing_time", "duplicate_resolution", "wrong_basis",
 ])
@@ -6428,10 +6429,19 @@ def test_automatic_outside_trade_reconciliation(rig, tmp_path, case):
             "baseCost": ".5", "realized": "0"}, "afterPosition": {
                 "netPositionDecimal": "0", "realized": "0" if case == "bad_credit" else str(size - .5)}}})
 
+    resolution_pages = []
+
     async def request(method, path, *, signed, params):
         assert signed and method == "GET" and path == "/v1/portfolio/activities"
         assert params["marketSlug"] == slug
         if params["types"] == "ACTIVITY_TYPE_POSITION_RESOLUTION":
+            resolution_pages.append(params.get("cursor"))
+            if case == "invalid_history":
+                return {"activities": {}, "eof": True}
+            if case == "invalid_cursor":
+                return {"activities": [], "eof": True, "nextCursor": False}
+            if case == "excess_pages" and len(resolution_pages) <= 5:
+                return {"activities": [], "nextCursor": str(len(resolution_pages))}
             return {"activities": resolutions * (2 if case == "duplicate_resolution" else 1), "eof": True}
         if not params.get("cursor"):
             return {"activities": outside, "nextCursor": "next"}
@@ -6447,6 +6457,10 @@ def test_automatic_outside_trade_reconciliation(rig, tmp_path, case):
     restored = Ledger(tmp_path / "engine.sqlite")
     try:
         saved = restored.data["live"]
+        if case == "excess_pages":
+            assert resolution_pages == [None, "1", "2", "3", "4"]
+        if case in ("invalid_history", "invalid_cursor", "excess_pages"):
+            assert saved["positions"][slug]["settlement_issue"] == ResolutionCheck.UNAVAILABLE
         if case not in ("sale", "partial", "addition"):
             assert saved["positions"][slug]["settlement_pending"]
             assert not saved["blotter"] and D(saved["cash"]) == cash
