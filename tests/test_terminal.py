@@ -2977,6 +2977,8 @@ def test_funded_automation_http_boundary_and_independent_paper_state(rig, tmp_pa
             assert (await client.post(path, headers=headers, json=payload | {"budget": "10.01"})).status_code == 409
             assert (await client.post(path, headers=headers, json=payload | {"max_spread": ".06"})).status_code == 422
             assert (await client.post(path, headers=headers, json=payload | {"late_trend_edge_filter": True})).status_code == 409
+            invalid = payload | {"tests": ["late_trend_offer_band"]}
+            assert (await client.post(path, headers=headers, json=invalid)).status_code == 409
             armed = await client.post(path, headers=headers, json=payload)
             assert armed.json()["active"] and not any(engine.running.values())
             assert armed.json()["budget"] == "10"
@@ -3630,6 +3632,7 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
     assert paper["spread"] == D(".03") and paper["paper_late_trend_percent"] == 3
     assert paper["paper_late_trend_momentum"] and paper["paper_late_trend_dynamic_sizing"]
     assert not paper["paper_late_trend_filter"] and not paper["paper_late_trend_hedge"]
+    assert not paper["paper_late_trend_offer_band"] and "late_trend_offer_band" in paper["funded_tests"]
     assert paper["hypervisor"]["paper_enabled"] and paper["hypervisor"]["paper_reference_balance"] == 1000
     assert paper["late_trend_stability"]["opens_after"] == 510 and not paper["late_trend_stability"]["automatic"]
     app = create_app(tmp_path / "defaults.sqlite", supplied_engine=engine)
@@ -3654,6 +3657,7 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
             assert session["late_trend_start_after"] == 510 and not session["late_trend_start_auto"]
             assert session["hypervisor_cap"] and session["hypervisor_reference_balance"] == "100"
             assert not session["tests"] and not session["late_trend_edge_filter"]
+            assert not session["late_trend_offer_band"]
             engine.set_paper_strategy("late_trend", True)
             for elapsed in range(509, 521):
                 now[0] = START + elapsed
@@ -3665,6 +3669,7 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
             [funded] = engine.state("live")["orders"].values()
             assert sdk.sent == [funded["id"]]
             for order in (simulated, funded):
+                assert order["late_trend_offer_band"] is False
                 assert order["late_trend_slow_reversal"] and order["late_trend_rug_test"]
                 assert order["late_trend_estimate"]["start_after"] == 510
             assert simulated["hypervisor"]["reference_balance"] == "1000"
@@ -3676,8 +3681,36 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
     asyncio.run(workflow())
 
 
+def test_offer_band_http_settings_are_mode_and_session_specific(rig, tmp_path):
+    engine, sdk, _ = rig
+    app = create_app(tmp_path / "settings.sqlite", supplied_engine=engine)
+    origin = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+            path = "/api/paper-late-trend-offer-band"
+            assert (await client.post(path, json={"enabled": True})).status_code == 403
+            assert (await client.post(path, headers=headers, json={"enabled": True})).status_code == 200
+            assert (await client.get("/api/state?mode=paper")).json()["paper_late_trend_offer_band"]
+            await connect_and_arm_manual(engine)
+            body = {"strategies": ["late_trend"], "markets": ["ETH-15"], "max_orders": None,
+                    "duration_minutes": None, "confirmation": "ARM FUNDED AUTOMATION"}
+            for tests in (["late_trend_offer_band"], []):
+                result = await client.post("/api/funded-automation/arm", headers=headers, json=body | {"tests": tests})
+                assert result.json()["late_trend_offer_band"] == bool(tests)
+                await client.post("/api/funded-automation/disarm", headers=headers, json={})
+            assert engine.strategy_test("paper", "late_trend_offer_band") and not sdk.sent
+
+    asyncio.run(workflow())
+
+
 def test_saved_late_trend_choices_survive_reopening_an_existing_journal(rig, tmp_path):
     engine, sdk, now = rig
+    assert not engine.strategy_test("paper", "late_trend_offer_band")
+    engine.set_paper_late_trend_offer_band(True)
     engine.state("paper").update(late_trend_momentum=False, late_trend_start_after=600, late_trend_rug_test=False,
                                  late_trend_slow_reversal=False, strategy_spread=".01", hypervisor_enabled=False)
     engine.ledger.save("paper")
@@ -3686,6 +3719,8 @@ def test_saved_late_trend_choices_survive_reopening_an_existing_journal(rig, tmp
         assert restored.state("paper") == engine.state("paper")
         assert restored.paper_late_trend_percent() == 1 and restored.spread == D(".01")
         assert not restored.paper_late_trend_momentum() and not restored.paper_slow_reversal()
+        assert restored.strategy_test("paper", "late_trend_offer_band")
+        assert not restored.strategy_test("live", "late_trend_offer_band")
         assert restored.late_trend_start_after("paper") == 600 and not restored.late_trend_rug_test("paper")
         assert restored.paper_hypervisor_reference_balance() is None
     finally:
@@ -4056,7 +4091,8 @@ def test_late_trend_hold_requires_fresh_favorable_reference(rig):
 
 @pytest.mark.parametrize("mode", ["paper", "live"])
 @pytest.mark.parametrize("side", ["UP", "DOWN"])
-def test_late_trend_positions_cash_out_at_99_cents(rig, mode, side):
+@pytest.mark.parametrize("offer,band", [(".97", False), (".85", True)])
+def test_late_trend_positions_cash_out_at_99_cents(rig, mode, side, offer, band):
     engine, sdk, now = rig
     market = late_trend_market(engine)
     now[0] = market["end"] - 290
@@ -4065,15 +4101,17 @@ def test_late_trend_positions_cash_out_at_99_cents(rig, mode, side):
         if mode == "live":
             sdk.preview_fee = "0.00"
             await connect_and_arm_manual(engine)
-            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"},
+                           tests={"late_trend_offer_band"} if band else set())
         else:
             engine.running["late_trend"] = True
-        late_trend_streak(engine, now, side=side)
+            engine.set_paper_late_trend_offer_band(band)
+        late_trend_streak(engine, now, side=side, offer=offer)
         await engine.maintain()
         [entry] = engine.state(mode)["orders"].values()
         assert entry["source"] == "late_trend"
         if mode == "live":
-            sdk.report = ("filled", D(entry["qty"]), D(".97"), D(".01"))
+            sdk.report = ("filled", D(entry["qty"]), D(offer), D(".01"))
             sdk.remote_net = D(entry["qty"]) * (1 if side == "UP" else -1)
             await engine.maintain()
         assert engine.state(mode)["positions"][market["slug"]]["source"] == "late_trend"
@@ -4467,6 +4505,78 @@ def test_late_trend_entry_requires_stable_confidence_inside_the_window(rig, mode
                 assert D(".85") < confidence < D(".95")
         else:
             assert not orders and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("side,outside,boundary", [("UP", ".79", ".80"), ("DOWN", ".91", ".90")])
+def test_late_trend_offer_band_is_independent_and_can_enter_later(rig, mode, side, outside, boundary):
+    engine, sdk, now = rig
+    now[0] = START + 550
+    sdk.preview_fee = "0"
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"late_trend"}, tests={"late_trend_offer_band"} if mode == "live" else set())
+        engine.set_paper_late_trend_offer_band(mode == "paper")
+        engine.running["late_trend"] = True
+        late_trend_streak(engine, now, side=side, offer=outside)
+        await engine.maintain()
+        other = "live" if mode == "paper" else "paper"
+        [unfiltered] = engine.state(other)["orders"].values()
+        assert not unfiltered["late_trend_offer_band"] and D(unfiltered["limit"]) == D(outside)
+        assert not engine.state(mode)["orders"]
+        signals = engine.signals if mode == "paper" else engine.funded_signals
+        assert "80¢ to 90¢" in signals["BTC-15", "late_trend"]["status"]
+        if mode == "live":
+            assert not sdk.previews and not sdk.sent and not engine.funded_automation_status()["attempts"]
+        else:
+            assert "80¢ to 90¢" in engine.late_trend_decision(engine.markets["btc-15-test"])["reason"]
+        now[0] += 1
+        late_trend_offer(engine, side=side, offer=boundary)
+        await engine.maintain()
+        [entry] = engine.state(mode)["orders"].values()
+        assert entry["late_trend_offer_band"] and entry["side"] == side and D(entry["limit"]) == D(boundary)
+        assert len(sdk.sent) == 1
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("stage", ["preview", "dispatch"])
+def test_funded_offer_band_rechecks_falling_down_offer(rig, stage):
+    engine, sdk, now = rig
+    now[0] = START + 560
+    place = sdk.place
+
+    async def preview(order, *, manual=True):
+        if stage == "preview":
+            late_trend_offer(engine, side="DOWN", offer=".79")
+        return "0"
+
+    async def delayed(order, *, before_send):
+        assert stage == "dispatch"
+        late_trend_offer(engine, side="DOWN", offer=".79")
+        return await place(order, before_send=before_send)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"late_trend"}, tests={"late_trend_offer_band"})
+        sdk.preview, sdk.place = preview, delayed
+        late_trend_streak(engine, now, side="DOWN", offer=".81")
+        market = engine.markets["btc-15-test"]
+        with pytest.raises(TradeError, match="80¢ to 90¢"):
+            engine.late_trend_quote(market, engine.books[market["slug"]], "DOWN", D(".02"),
+                                    confidence=D(".99"), limit=D(".91"))
+        await engine.maintain()
+        assert not sdk.sent and not engine.metrics("live")["reserved"]
+        if stage == "preview":
+            assert not engine.state("live")["orders"]
+            assert "80¢ to 90¢" in engine.funded_signals["BTC-15", "late_trend"]["status"]
+        else:
+            [entry] = engine.state("live")["orders"].values()
+            assert entry["state"] == "rejected" and entry["dispatch_block"] == "local_check"
+            assert "80¢ to 90¢" in entry["message"]
 
     asyncio.run(workflow())
 

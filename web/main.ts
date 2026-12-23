@@ -98,6 +98,7 @@ type State = {
   paper_snipe_runner?: boolean;
   paper_snipe_scale?: boolean;
   paper_late_trend_momentum?: boolean;
+  paper_late_trend_offer_band?: boolean;
   paper_late_trend_hedge?: boolean;
   pause_during_market_chaos: boolean;
   market_chaos_reason: string | null;
@@ -190,6 +191,7 @@ const paperStrategyTests = [
   { id: 'paper-snipe-edge-filter', field: 'paper_snipe_edge_filter', label: 'Snipe after-fee filter' },
   { id: 'paper-snipe-runner', field: 'paper_snipe_runner', label: 'Snipe runner test' },
   { id: 'paper-late-trend-momentum', field: 'paper_late_trend_momentum', label: 'Late Trend momentum test' },
+  { id: 'paper-late-trend-offer-band', field: 'paper_late_trend_offer_band', label: 'Late Trend 80–90¢ offer test' },
   { id: 'paper-late-trend-hedge', field: 'paper_late_trend_hedge', label: 'Late Trend partial hedge' },
 ] as const;
 const savingPaperStrategyTests = new Set<string>();

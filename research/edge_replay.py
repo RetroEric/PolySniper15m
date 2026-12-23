@@ -52,6 +52,7 @@ PROFILES = {
     "late-trend": ARMS,
     "late-trend-edge": ("baseline", "fee_edge"),
     "late-trend-markets": ("baseline", "btc_only"),
+    "late-trend-offer-band": ("baseline", "offer_band"),
     "snipe": ("baseline", "no_target", "settlement_only"),
     "snipe-reversal": ("baseline", "full_reversal"),
     "snipe-runner": ("baseline", "runner"),
@@ -186,6 +187,8 @@ class StudyEngine(Engine):
             self.state("paper")["snipe_trend"] = True
         if profile.name == "snipe-edge" and arm == "fee_edge":
             self.state("paper")["snipe_edge_filter"] = True
+        if arm == "offer_band":
+            self.state("paper")["late_trend_offer_band"] = True
         if arm == "runner":
             # A retained position consumes risk capacity. Let each arm size its own entries.
             self.state("paper")["snipe_runner"] = True
@@ -807,6 +810,10 @@ class Study:
                                            bool(eligible) and eligible == paired,
                                            window_coverage,
                                            spot_coverage if arm in {"spot", "combined"} else None)
+                if self.profile.name == "late-trend-offer-band":
+                    rounds = arms[arm]["closed_rounds"]
+                    comparisons[arm]["gates"]["win_rate_target"] = (
+                        rounds > 0 and arms[arm]["winning_rounds"] / rounds >= .75)
             scenarios[scenario] = dict(arms=arms, comparisons=comparisons)
         status = {}
         for arm in self.arms[1:]:
@@ -860,6 +867,11 @@ class Study:
                     open_positions=len(positions), unresolved_basis_usd=sum((num(p["basis"]) for p in positions), D(0)),
                     working_orders=len(engine.active_orders("paper")),
                     cash_difference=cash_difference, reconciled=reconciled)
+        if self.profile.name == "late-trend-offer-band":
+            completed = net_round.keys() - state["positions"].keys()
+            wins = sum(net_round[slug] > 0 for slug in completed)
+            arm.update(winning_rounds=wins, closed_rounds=len(completed),
+                       win_pct=round(100 * wins / len(completed), 2) if completed else None)
         if markets is not None:
             skips = Counter()
             for (slug, reason), count in engine.skip_counts.items():

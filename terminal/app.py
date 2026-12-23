@@ -458,6 +458,7 @@ def snapshot(engine, mode, key):
         "paper_late_trend_rug_test": engine.late_trend_rug_test("paper"),
         "paper_late_trend_slow_reversal": engine.paper_slow_reversal(),
         "paper_late_trend_momentum": engine.paper_late_trend_momentum(),
+        "paper_late_trend_offer_band": engine.strategy_test("paper", "late_trend_offer_band"),
         "paper_late_trend_hedge": engine.paper_late_trend_hedge(),
         "pause_during_market_chaos": engine.market_chaos_enabled(mode),
         "market_chaos_reason": engine.market_chaos_reason(mode, market, now) if market else None,
@@ -1331,6 +1332,12 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     async def paper_late_trend_momentum(body: LateTrendTest, engine: E):
         async with mutate(engine):
             engine.set_paper_late_trend_momentum(body.enabled)
+        return {"ok": True}
+
+    @app.post("/api/paper-late-trend-offer-band")
+    async def paper_late_trend_offer_band(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            engine.set_paper_late_trend_offer_band(body.enabled)
         return {"ok": True}
 
     @app.post("/api/paper-late-trend-hedge")

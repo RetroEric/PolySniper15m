@@ -345,7 +345,7 @@ def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_
     assert len(decisions) == 2 and all(D(r["fee_edge"]["edge"]) >= D(".01") for r in decisions)
 
 
-def late_trend_capture(tmp_path, assets):
+def late_trend_capture(tmp_path, assets, *, cheaper_after=None):
     start = 1797350400
     path = tmp_path / "late.jsonl"
     with path.open("w") as stream:
@@ -359,8 +359,10 @@ def late_trend_capture(tmp_path, assets):
             for elapsed in range(540, 631):
                 t = start + elapsed
                 write(t, "reference", dict(asset=asset, time=t, close=3000 + elapsed / 100))
+                bid, ask = ((".84", ".86") if cheaper_after is not None and elapsed >= cheaper_after
+                            else (".95", ".97"))
                 write(t, "book", dict(slug=slug, time=t, observed=t, open=True, source="REST",
-                                      bid=[[".95", "50"]], ask=[[".97", "50"]]))
+                                      bid=[[bid, "50"]], ask=[[ask, "50"]]))
             write(start + 903, "settlement", dict(slug=slug, payout="1"))
             start += 1800
     return path
@@ -379,6 +381,27 @@ def test_late_trend_btc_only_keeps_skipped_eth_winner_in_comparison(tmp_path):
         assert candidate["net_per_eligible_round"] == candidate["net"] / 2
         assert scenario["comparisons"]["btc_only"]["net_improvement"] == -baseline["net_by_market"]["ETH-round"]
         assert candidate["reconciled"] and baseline["reconciled"]
+
+
+@pytest.mark.parametrize("cheaper_after", [None, 620])
+def test_late_trend_offer_band_replays_skips_and_later_qualifying_quotes(tmp_path, cheaper_after):
+    path = late_trend_capture(tmp_path, ["ETH"], cheaper_after=cheaper_after)
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("late-trend-offer-band", session_pause=False)))
+    holdout = report["partitions"]["holdout"]
+    assert holdout["scored_rounds"] == 1 and holdout["status"]["offer_band"] == "insufficient_evidence"
+    for scenario in holdout["scenarios"].values():
+        baseline, candidate = (scenario["arms"][key] for key in ("baseline", "offer_band"))
+        assert baseline["filled_entries"] == 1 and baseline["reconciled"] and candidate["reconciled"]
+        gates = scenario["comparisons"]["offer_band"]["gates"]
+        if cheaper_after is None:
+            assert candidate["closed_rounds"] == candidate["filled_entries"] == 0
+            assert candidate["win_pct"] is None and not gates["win_rate_target"]
+            assert candidate["net_per_eligible_round"] == 0
+        else:
+            assert candidate["closed_rounds"] == candidate["winning_rounds"] == 1
+            assert candidate["win_pct"] == 100 and gates["win_rate_target"]
+            assert candidate["net"] > baseline["net"] > 0
 
 
 def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):

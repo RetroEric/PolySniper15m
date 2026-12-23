@@ -51,7 +51,7 @@ SNIPE_RANGE_SECONDS = 120
 SNIPE, SNIPE_TAKE_PROFIT = "snipe", "Snipe take profit"
 FUNDED_TESTS = frozenset({
     "snipe_scale", "snipe_recovery", "snipe_runner", "snipe_trend", "snipe_edge_filter",
-    "late_trend_momentum", "late_trend_hedge",
+    "late_trend_momentum", "late_trend_hedge", "late_trend_offer_band",
 })
 SNIPE_RECOVER = "Snipe cost recovery"
 SNIPE_REVERSAL, SNIPE_FAST_REVERSAL = "Snipe reversal", "Snipe high-velocity reversal"
@@ -81,6 +81,7 @@ LATE_TREND_MINUTES, LATE_TREND_CLOSE_BUFFER = 15, 180
 DEFAULT_LATE_TREND_START = 510
 DEFAULT_LATE_TREND_SPREAD = D(".03")
 LATE_TREND_MAX_PRICE = D(".98")
+LATE_TREND_OFFER_LOW, LATE_TREND_OFFER_HIGH = D(".80"), D(".90")
 LATE_TREND_CONFIDENCE_RAMP_START = 300
 LATE_TREND_OPEN_CONFIDENCE, LATE_TREND_CLOSE_CONFIDENCE = D(".80"), D(".75")
 LATE_TREND_FULL_SIZE_CONFIDENCE = D(".95")
@@ -823,6 +824,11 @@ class Engine:
         self.state("paper")["late_trend_momentum"] = enabled
         self.paper_trend_streaks.clear()
         self.event("paper", f"Late Trend momentum test {'enabled' if enabled else 'disabled'}")
+        self.ledger.save("paper")
+
+    def set_paper_late_trend_offer_band(self, enabled):
+        self.state("paper")["late_trend_offer_band"] = enabled
+        self.event("paper", f"Late Trend 80–90¢ offer test {'enabled' if enabled else 'disabled'}")
         self.ledger.save("paper")
 
     def paper_late_trend_hedge(self):
@@ -2310,6 +2316,11 @@ class Engine:
             raise TradeError("Late Trend requires an offer of 98¢ or less")
         if limit is not None and price > limit:
             raise TradeError("Entry offer rose above the checked limit")
+        worst_price = price if limit is None else limit
+        # The shared timing study (mode=None) always samples the baseline policy.
+        if (mode is not None and self.strategy_test(mode, "late_trend_offer_band")
+                and not LATE_TREND_OFFER_LOW <= price <= worst_price <= LATE_TREND_OFFER_HIGH):
+            raise TradeError("Late Trend offer test requires an offer and buy limit from 80¢ to 90¢")
         if self.momentum_enabled(mode, market) and not late_trend.confirms_direction(
                 self.reference[market["asset"]], side, now):
             raise TradeError("Waiting for the 10-second index move to confirm the trend")
@@ -2318,7 +2329,6 @@ class Engine:
         threshold = late_trend_threshold(market["end"] - now)
         if confidence <= threshold:
             raise TradeError("Estimated win chance is at or below the current threshold")
-        worst_price = price if limit is None else limit
         required = worst_price + FEE * worst_price * (1 - worst_price)
         if confidence <= required:
             raise TradeError(f"Estimated win chance must exceed {required:.2%} at the entry limit")
@@ -2646,6 +2656,7 @@ class Engine:
             if risk_plan and risk_plan.get("snipe_scale"):
                 order["snipe_stage"] = risk_plan["stage"]
         if late:
+            order["late_trend_offer_band"] = self.strategy_test(mode, "late_trend_offer_band")
             order["late_trend_execution"] = {"displayed_depth": str(depth),
                                              "budget_quantity": str(requested)}
             if mode == "paper":

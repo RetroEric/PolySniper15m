@@ -55,6 +55,7 @@ def snapshot(engine):
                         "late_trend_rug_test": engine.late_trend_rug_test(mode),
                         "late_trend_slow_reversal": state.get("late_trend_slow_reversal", False),
                         "late_trend_momentum": engine.paper_late_trend_momentum(),
+                        "late_trend_offer_band": engine.strategy_test(mode, "late_trend_offer_band"),
                         "late_trend_hedge": state.get("late_trend_hedge", False),
                         "hypervisor_enabled": state.get("hypervisor_enabled", False),
                         "hypervisor_reference_balance": engine.paper_hypervisor_reference_balance()}

@@ -105,6 +105,7 @@ def test_context_export_from_existing_ledger(tmp_path):
     paper["snipe_recovery"] = True
     paper["snipe_trend"] = True
     paper["snipe_edge_filter"] = True
+    paper["late_trend_offer_band"] = True
     paper["orders"]["trend"] = dict(slug="other-round", action="buy", state="expired", filled="0",
                                     snipe_range=dict(mean=100, regime="RANGE", private=secret),
                                     snipe_edge=dict(probability=".72", break_even=".68", edge=".04", private=secret),
@@ -116,6 +117,7 @@ def test_context_export_from_existing_ledger(tmp_path):
     live["events"] = [{"message": secret}]
     live["orders"][secret] = {"id": secret, "venue_id": secret, "message": secret, "state": "filled",
                               "slug": "test-round", "action": "buy", "filled": "2", "source": "late_trend",
+                              "late_trend_offer_band": False,
                               "decision": dict(confidence=".92", private=secret),
                               "late_trend_estimate": dict(edge=".01", private=secret)}
     live["positions"]["test-round"] = {"slug": "test-round", "qty": "2", "basis": "1", "end": now + 60, "private": secret}
@@ -172,6 +174,7 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_recovery"] == {"deficit": ".15"}
         assert samples[1]["modes"]["paper"]["settings"]["snipe_trend"] is True
         assert samples[1]["modes"]["paper"]["settings"]["snipe_edge_filter"] is True
+        assert samples[1]["modes"]["paper"]["settings"]["late_trend_offer_band"] is True
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_range"] == {"mean": 100, "regime": "RANGE"}
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_edge"] == {
             "probability": ".72", "break_even": ".68", "edge": ".04"}
@@ -185,6 +188,7 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert "journaled_at" not in entry and "send_by" not in entry
         assert entry["late_trend_signal"] == {"confidence": ".92"}
         assert entry["late_trend_estimate"] == {"edge": ".01"}
+        assert entry["late_trend_offer_band"] is False
         assert not archive.read("live/exits.ndjson")
         assert json.loads(archive.read("live/positions.ndjson"))["qty"] == "2"
         assert stats["modes"]["live"]["entry_orders"]["with_fills"] == 1
@@ -300,6 +304,28 @@ def test_late_edge_bands_require_one_matched_buy_and_combine_partial_exits():
     assert bands(buy)["unknown"]["rounds"] == 1
     half = matched | {"filled": "1"}
     assert bands(half)["unknown"]["rounds"] == bands(half, half)["unknown"]["rounds"] == 1
+
+
+def test_late_trend_scorecard_groups_actual_start_and_recorded_offer_test():
+    leg = dict(slug="round", key="ETH-15", source="late_trend", qty="1", time=1800000000, pnl=".1")
+    buy = dict(slug="round", action="buy", source="late_trend", filled="2", gross="1.70", limit=".85")
+
+    def scores(*entries):
+        return round_scorecard([leg, leg], entries, [])["breakdowns"]
+
+    current = buy | {"decision": {"start_after": 390}, "late_trend_estimate": {"start_after": 510},
+                     "late_trend_offer_band": True}
+    groups = scores(current)
+    assert groups["late_trend_start"]["08:30"]["wins"] == 1
+    assert groups["late_trend_offer_band"]["enabled"]["rounds"] == 1
+    legacy = scores(buy | {"late_trend_signal": {"start_after": 390}})
+    assert legacy["late_trend_start"]["06:30"]["rounds"] == 1
+    assert legacy["late_trend_offer_band"]["unknown"]["rounds"] == 1
+    assert scores(current | {"late_trend_offer_band": False})["late_trend_offer_band"]["disabled"]["wins"] == 1
+    half = current | {"filled": "1"}
+    for incomplete in (scores(buy), scores(half), scores(half, half)):
+        for field in ("late_trend_start", "late_trend_offer_band"):
+            assert incomplete[field]["unknown"]["rounds"] == 1
 
 
 def test_snipe_regime_uses_initial_filled_buy_once_and_never_backfills():
