@@ -446,6 +446,153 @@ def test_99_cent_cash_out_keeps_the_remainder_for_another_qualifying_bid(rig):
     asyncio.run(workflow())
 
 
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_late_trend_partial_cash_out_uses_new_depth_only_and_survives_restart(rig, tmp_path, side):
+    import io
+    from zipfile import ZipFile
+
+    from terminal.trade_context import build
+
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    position = slow_position(engine, market, now[0], side, qty="12.22")
+    cash_out_book(engine, side, ".99", size=".78")
+    asyncio.run(engine.maintain())
+    [first] = engine.state("paper")["orders"].values()
+    assert first["state"] == "canceled" and D(position["qty"]) == D("11.44")
+
+    # Even a second pass on the same quote must not create a zero-fill IOC.
+    with pytest.raises(TradeError, match="executable bid"):
+        engine.draft(order_payload(action="sell", side=side, limit=".99"), source="99¢ cash-out")
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        restored.active["BTC-15"] = slug
+        restored.markets[slug] = market
+        now[0] += .5
+        cash_out_book(restored, side, ".99")
+        asyncio.run(restored.maintain())
+        state = restored.state("paper")
+        assert len(state["orders"]) == 1
+        now[0] += .5
+        cash_out_book(restored, side, ".98")
+        asyncio.run(restored.maintain())
+        assert len(state["orders"]) == 1
+        now[0] += 1
+        cash_out_book(restored, side, ".99")
+        asyncio.run(restored.maintain())
+        assert not state["positions"]
+        assert [D(row["qty"]) for row in state["blotter"]] == [D(".78"), D("11.44")]
+        assert all(D(row["exit"]) == D(".99") for row in state["blotter"])
+    finally:
+        restored.ledger.conn.close()
+
+    with ZipFile(io.BytesIO(build(tmp_path / "engine.sqlite", now[0], False, None))) as archive:
+        first, retry = map(json.loads, archive.read("paper/orders.ndjson").splitlines())
+        assert D(first["cash_out_depth"]) == D(".78") and D(retry["cash_out_depth"]) == 20
+        assert retry["trigger_book_time"] > first["trigger_book_time"]
+        for row in map(json.loads, archive.read("paper/exits.ndjson").splitlines()):
+            assert row["late_trend_slow_reversal"] is True and row["late_trend_rug_test"] is False
+
+
+def test_paper_late_trend_partial_cash_out_can_use_the_next_qualifying_snapshot(rig):
+    engine, _, now = rig
+    position = slow_position(engine, late_trend_market(engine), now[0])
+    for size in ("2", "1", "10"):
+        cash_out_book(engine, "UP", ".99", size=size)
+        asyncio.run(engine.maintain())
+        now[0] += 1
+    state = engine.state("paper")
+    assert [D(order["qty"]) for order in state["orders"].values()] == [10, 8, 7]
+    assert position["slug"] not in state["positions"]
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+def test_funded_late_trend_partial_cash_out_waits_for_terminal_report_and_new_book(rig, side):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    position = slow_position(engine, market, now[0], side)
+    live = engine.state("live")
+    live["account"] = "account"
+    live["positions"][slug] = engine.state("paper")["positions"].pop(slug)
+    direction = 1 if side == "UP" else -1
+    sdk.remote_net = D(10) * direction
+
+    async def workflow():
+        cash_out_book(engine, side, ".99", size="2")
+        await engine.maintain()
+        [first] = live["orders"].values()
+        sdk.remote_net = D(8) * direction
+        sdk.report = ("partial", D(2), D(".99"), D(0))
+        now[0] += 1
+        await engine.maintain()
+        assert D(position["qty"]) == 8
+        engine.apply_order_report(first, first["venue_id"], ("expired", *sdk.report[1:]))
+        await engine.maintain()
+        assert sdk.sent == [first["id"]]
+        now[0] += 1
+        cash_out_book(engine, side, ".99")
+        await engine.maintain()
+        first, retry = live["orders"].values()
+        assert sdk.sent == [first["id"], retry["id"]]
+        assert D(retry["qty"]) == 8 and D(retry["limit"]) == D(".99")
+        sdk.report = ("filled", D(8), D(".99"), D(0))
+        await engine.maintain()
+        assert not live["positions"] and sum(D(row["qty"]) for row in live["blotter"]) == 10
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("block", ["working", "net", "hold", "bid", "zero fill", "no report"])
+def test_funded_late_trend_fast_cash_out_retry_keeps_safeguards(rig, block):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    slow_position(engine, market, now[0])
+    live = engine.state("live")
+    live["account"] = "account"
+    live["positions"][slug] = engine.state("paper")["positions"].pop(slug)
+    sdk.remote_net = D(10)
+    filled = D(0) if block == "zero fill" else D(2)
+    place = sdk.place
+
+    async def receipt(order, *, before_send):
+        if sdk.sent:
+            if block == "bid":
+                cash_out_book(engine, "UP", ".98")
+            return await place(order, before_send=before_send)
+        result = await place(order, before_send=before_send)
+        report = ("canceled", filled, D(".99"), D(0))
+        return result if block == "no report" else OrderPlacement(result.id, report)
+
+    async def workflow():
+        sdk.place = receipt
+        cash_out_book(engine, "UP", ".99", size="2")
+        await engine.maintain()
+        [first] = live["orders"].values()
+        now[0] += 2
+        cash_out_book(engine, "UP", ".99")
+        if block == "working":
+            sdk.working = {"outside-order"}
+        if block == "hold":
+            engine.reference["BTC"] = {now[0]: {"close": 60200}}
+        if block == "no report":
+            sdk.report = ("partial", filled, D(".99"), D(0))
+        if block != "net":
+            sdk.remote_net -= filled
+        await engine.maintain()
+        assert sdk.sent == [first["id"]]
+        assert D(live["positions"][slug]["qty"]) == 10 - filled
+        if block == "bid":
+            _, retry = live["orders"].values()
+            assert retry["dispatch_block"] == "local_check"
+        else:
+            assert len(live["orders"]) == 1
+
+    asyncio.run(workflow())
+
+
 def test_funded_99_cent_cash_out_rechecks_bid_after_account_verification(rig, monkeypatch):
     engine, sdk, now = rig
 

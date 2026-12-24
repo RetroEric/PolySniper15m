@@ -415,6 +415,63 @@ def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):
     assert arms["baseline"]["calibration"]["samples"] == arms["fee_edge"]["calibration"]["samples"] == 1
 
 
+def test_smollm_replay_makes_one_decision_and_keeps_the_same_controls(tmp_path):
+    path = late_trend_capture(tmp_path, ["BTC", "ETH"], cheaper_after=540)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        data = row["data"]
+        if row["kind"] == "market":
+            start = data["start"]
+        elapsed = row["received"] - start
+        if row["kind"] == "book" and elapsed < 606:
+            data.update(bid=[[".82", "50"]], ask=[[".84", "50"]])
+        if row["kind"] == "reference" and data["asset"] == "ETH":
+            # Prior half-minute down, current half-minute strongly up, last 10s slightly down.
+            # This differs from always accepting an improving contract midpoint.
+            if elapsed < 570:
+                data["close"] = 3006.5 - (elapsed - 540) / 30
+            elif 600 <= elapsed <= 610:
+                data["close"] = 3005.99 - (elapsed - 599) / 1000
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    output = io.StringIO()
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
+                                profile=Profile("late-trend-smollm", session_pause=False)))
+    holdout = result["partitions"]["holdout"]
+    assert holdout["status"]["smollm"] == "insufficient_evidence"
+    assert holdout["scored_rounds"] == 2
+    assert len(result["profile"]["smollm"]["votes"]) == 27
+    for scenario in holdout["scenarios"].values():
+        arms = scenario["arms"]
+        assert arms["baseline"]["filled_entries"] == arms["contract_momentum"]["filled_entries"] == 2
+        assert arms["smollm"]["filled_entries"] == 1
+        assert arms["smollm"]["net_by_market"] == {"BTC-round": arms["baseline"]["net_by_market"]["BTC-round"]}
+        assert arms["smollm"]["entry_skip_events"]["smollm_veto"] == 1
+        assert arms["smollm"]["momentum_decisions"] == 2
+        assert arms["smollm"]["differences_from_contract_rule"] == 1
+        assert not scenario["comparisons"]["smollm"]["gates"]["beats_contract_momentum"]
+        assert all(arms[a]["reconciled"] for a in ("baseline", "contract_momentum", "smollm"))
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    model = [row for row in events if row["kind"] == "momentum_decision" and row["arm"] == "smollm"]
+    assert len(model) == 4
+    assert all(row["reference_time"] < row["time"] and row["book_time"] <= row["time"] for row in model)
+    assert {row["signals"]: row["allow"] for row in model} == {
+        "positive positive positive": True, "negative negative positive": False,
+    }
+
+
+@pytest.mark.parametrize("price,limit,reason", [(None, 3, "fee_or_depth_edge"), (540, 1, "market_exposure_limit")])
+def test_smollm_never_overrides_earlier_gates(tmp_path, price, limit, reason):
+    path = late_trend_capture(tmp_path, ["ETH"], cheaper_after=price)
+    output = io.StringIO()
+    result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(limit), D(6), D(10)), output, "test",
+                                profile=Profile("late-trend-smollm", session_pause=False)))
+    assert '"momentum_decision"' not in output.getvalue()
+    for scenario in result["partitions"]["holdout"]["scenarios"].values():
+        for arm in ("smollm", "contract_momentum", "baseline"):
+            assert scenario["arms"][arm]["entry_orders"] == 0
+            assert scenario["arms"][arm]["entry_skip_events"][reason] > 0
+
+
 @pytest.mark.parametrize("model_reply", [
     "not json",
     '{"observations":[{"statement":"Unsupported","evidence":["unknown"]}]}',

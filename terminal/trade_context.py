@@ -16,10 +16,11 @@ from .late_trend import MIN_EDGE
 from .stats_log import INTERVAL, RETENTION, timing_summary
 from .venue import num
 
-EXIT = "time slug key side qty entry exit fees pnl source reason held_seconds"
+EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds "
+        "late_trend_rug_test late_trend_slow_reversal")
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
          "submitted_at journaled_at send_by acknowledged_at dispatch_block snipe_budget snipe_stage snipe_trend "
-         "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band")
+         "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band trigger_book_time cash_out_depth")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
@@ -130,6 +131,31 @@ def snipe_entry_regime(entries):
     return regime if regime in ("RANGE", "TRANSITION", "UPWARD TREND", "DOWNWARD TREND") else "unknown"
 
 
+def late_trend_settings(entries):
+    # Paper follow-up buys can share a setting even when their forecasts differ.
+    if len(entries) > 1:
+        times = [o.get("created") for o in entries]
+        if (not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times)
+                or len(set(times)) != len(entries) or any(num(o.get("gross", 0)) <= 0 for o in entries)):
+            return "unknown", "unknown"
+    starts, offer_tests = set(), set()
+    for order in entries:
+        estimate = order.get("late_trend_estimate")
+        signal = order.get("decision") or order.get("late_trend_signal")
+        seconds = estimate.get("start_after") if isinstance(estimate, dict) else None
+        if seconds is None and isinstance(signal, dict):
+            seconds = signal.get("start_after")
+        valid = type(seconds) is int and 0 <= seconds <= MAX_LATE_TREND_START
+        starts.add(f"{seconds // 60:02d}:{seconds % 60:02d}" if valid else "unknown")
+        enabled = order.get("late_trend_offer_band")
+        if isinstance(enabled, bool):
+            offer_tests.add("enabled" if enabled else "disabled")
+        else:
+            offer_tests.add("unknown")
+    return (starts.pop() if len(starts) == 1 else "unknown",
+            offer_tests.pop() if len(offer_tests) == 1 else "unknown")
+
+
 def round_scorecard(rows, orders, positions):
     rounds = {}
     buys = defaultdict(list)
@@ -160,19 +186,11 @@ def round_scorecard(rows, orders, positions):
                 groups["snipe_entry_regime", regime].append(row)
             if source == LATE_TREND:
                 band = start = offer_test = "unknown"
-                if row["deployed"] is not None and len(entries) == 1:
-                    buy = entries[0]
-                    estimate = buy.get("late_trend_estimate") or {}
-                    if estimate.get("edge") is not None:
+                if row["deployed"] is not None:
+                    start, offer_test = late_trend_settings(entries)
+                    estimate = entries[0].get("late_trend_estimate")
+                    if len(entries) == 1 and isinstance(estimate, dict) and estimate.get("edge") is not None:
                         band = "at_least_1c" if num(estimate["edge"]) >= MIN_EDGE else "below_1c"
-                    signal = buy.get("decision") or buy.get("late_trend_signal")
-                    seconds = estimate.get("start_after")
-                    if seconds is None and isinstance(signal, dict):
-                        seconds = signal.get("start_after")
-                    if type(seconds) is int and 0 <= seconds <= MAX_LATE_TREND_START:
-                        start = f"{seconds // 60:02d}:{seconds % 60:02d}"
-                    if isinstance(enabled := buy.get("late_trend_offer_band"), bool):
-                        offer_test = "enabled" if enabled else "disabled"
                 groups["late_trend_edge", band].append(row)
                 groups["late_trend_start", start].append(row)
                 groups["late_trend_offer_band", offer_test].append(row)
@@ -293,7 +311,11 @@ def build(path, now, demo, revision):
                       "Late Trend signal is the original forecast. Estimate is the last validated limit plus fee comparison.",
                       "The late_trend_edge breakdown needs one matched filled buy with an estimate. Other rounds are unknown.",
                       "late_trend_start uses the validated elapsed start (mm:ss), falling back to the original signal.",
-                      "late_trend_offer_band groups rounds by the recorded test setting. Both require one matched buy.",
+                      "late_trend_offer_band groups rounds by the recorded test setting.",
+                      "Each setting must agree across all matched filled buys. Ambiguous rounds stay unknown.",
+                      "Late Trend exit flags describe the holding's enabled rules. Missing flags are unknown.",
+                      "For 99¢ sales, trigger_book_time and cash_out_depth describe the last qualifying book check.",
+                      "Depth is the quantity at or above the sell limit. It does not guarantee a fill.",
                       "Capital uses reconciled entry quantities, including buy fees. Rebate credits are unverified in this export.",
                       "Expired positions retain their original basis while funded settlement is pending.",
                       "Net already includes fees. Drawdown uses cumulative net by exit time from zero, excluding open risk.",

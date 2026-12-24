@@ -328,6 +328,36 @@ def test_late_trend_scorecard_groups_actual_start_and_recorded_offer_test():
             assert incomplete[field]["unknown"]["rounds"] == 1
 
 
+def test_late_trend_scale_ins_require_agreement_for_each_setting():
+    leg = dict(slug="round", key="ETH-15", source="late_trend", qty="1", time=1800000000, pnl=".1")
+    buy = dict(slug="round", action="buy", source="late_trend", filled="1", gross=".85", fees=".01",
+               created=10, late_trend_estimate={"start_after": 510, "edge": ".03"}, late_trend_offer_band=True)
+    second = buy | {"created": 20, "late_trend_estimate": {}, "late_trend_signal": {"start_after": 510}}
+
+    def groups(later):
+        orders = [later, buy, buy | {"filled": "0", "late_trend_offer_band": False}]
+        return round_scorecard([leg, leg | {"pnl": "-.5"}], orders, [])["breakdowns"]
+
+    matched = groups(second)
+    assert matched["late_trend_start"]["08:30"]["rounds"] == 1
+    enabled = matched["late_trend_offer_band"]["enabled"]
+    assert enabled["losses"] == 1 and str(enabled["net_usd"]) == "-0.4"
+    assert str(enabled["deployed_usd_matched_rounds"]) == "1.72"
+    assert matched["late_trend_edge"]["unknown"]["rounds"] == 1
+    for flag in (False, 1, None):
+        mixed = groups(second | {"late_trend_offer_band": flag})
+        assert mixed["late_trend_offer_band"]["unknown"]["rounds"] == 1
+        assert mixed["late_trend_start"]["08:30"]["rounds"] == 1
+    for start in (390, 510.0, None):
+        mixed = groups(second | {"late_trend_signal": {"start_after": start}})
+        assert mixed["late_trend_start"]["unknown"]["rounds"] == 1
+        assert mixed["late_trend_offer_band"]["enabled"]["rounds"] == 1
+    for invalid in ({"created": 10}, {"created": None}, {"gross": "0"}, {"filled": ".5"}):
+        incomplete = groups(second | invalid)
+        for field in ("late_trend_start", "late_trend_offer_band"):
+            assert incomplete[field]["unknown"]["rounds"] == 1
+
+
 def test_snipe_regime_uses_initial_filled_buy_once_and_never_backfills():
     leg = dict(slug="round", key="ETH-15", source="snipe", qty="1", time=1800000000, pnl=".2")
     buy = dict(slug="round", action="buy", source="snipe", filled="1", gross=".7", created=10)

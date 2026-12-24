@@ -1284,10 +1284,11 @@ class Engine:
         if order["source"] == AUTO_CASH_OUT:
             if self.late_trend_hold(position, market, now):
                 raise TradeError("Late Trend distance qualifies to hold through settlement")
-            bids = self.paper_depth(order, book) if mode == "paper" else levels_for(book, order["side"], "sell")
-            if (order["kind"] != "immediate" or limit < AUTO_CASH_OUT_PRICE or not -1 <= now - book["time"] <= 5
-                    or not bids or bids[0][0] < limit):
+            depth = self.cash_out_depth(mode, position, book, now, limit)
+            if order["kind"] != "immediate" or limit < AUTO_CASH_OUT_PRICE or not depth:
                 raise TradeError("The 99¢ cash-out needs a fresh executable bid at the sell limit")
+            order["trigger_book_time"] = book["time"]
+            order["cash_out_depth"] = str(depth)
             order["send_by"] = min(order["expiry"], book["time"] + 5, book.get("observed", book["time"]) + 5)
         elif order["source"] == SLOW_REVERSAL_EXIT:
             plan = self.slow_reversal_plan(mode, position, market, book, now)
@@ -1868,6 +1869,12 @@ class Engine:
                 position["slow_trim_filled"] = str(num(position.get("slow_trim_filled", "0")) + quantity)
             if order["source"] == LATE_TREND_HEDGE:
                 position["late_trend_hedged"] = True
+            if order["source"] == AUTO_CASH_OUT and position and position["source"] == LATE_TREND:
+                # A partial receipt can precede the terminal order report.
+                if num(order["filled"]) + quantity < num(order["qty"]) and "trigger_book_time" in order:
+                    position["partial_cash_out_id"] = order["id"]
+                else:
+                    position.pop("partial_cash_out_id", None)
             self.dispose(mode, slug, quantity, gross, fees, order["source"])
         for key, value in (("filled", quantity), ("gross", gross), ("fees", fees)):
             order[key] = str(num(order[key]) + value)
@@ -1891,6 +1898,12 @@ class Engine:
             **({"fgi_observation": position["fgi_observation"]} if "fgi_observation" in position else {}),
             "held_seconds": round(max(0, closed_at - opened_at), 2) if opened_at is not None else None,
         })
+        if position["source"] == LATE_TREND:
+            # Follow-up buys can have different settings. Record the rules on the holding.
+            state["blotter"][-1].update(
+                late_trend_rug_test=bool(position.get("late_trend_rug_test")),
+                late_trend_slow_reversal=bool(position.get("late_trend_slow_reversal")),
+            )
         state["cash"] = str(num(state["cash"]) + gross - fees)
         if quantity == old_qty:
             del state["positions"][slug]
@@ -2954,6 +2967,16 @@ class Engine:
         if self.clock() >= order["send_by"]:
             raise TradeError("Volatility cash-out quote or reference signal expired")
 
+    def cash_out_depth(self, mode, position, book, now, limit=AUTO_CASH_OUT_PRICE):
+        if not -1 <= now - book["time"] <= 5:
+            return D(0)
+        if mode == "paper":
+            probe = {"slug": position["slug"], "side": position["side"], "action": "sell"}
+            bids = self.paper_depth(probe, book)
+        else:
+            bids = levels_for(book, position["side"], "sell")
+        return sum((size for price, size in bids if price >= limit and size > 0), D(0))
+
     def late_trend_hold(self, position, market, now):
         threshold = {"BTC": D("150"), "ETH": D("6")}.get(market["asset"])
         if position["source"] != LATE_TREND or threshold is None:
@@ -3288,7 +3311,7 @@ class Engine:
                     self.update_volatility_status(mode, position, reading, "Blocked", "No bid on the held side")
                 return
             bid = levels[0][0]
-            cash_out = bid >= AUTO_CASH_OUT_PRICE and -1 <= now - book["time"] <= 5
+            cash_out = bid >= AUTO_CASH_OUT_PRICE and self.cash_out_depth(mode, position, book, now) > 0
             risk_stop = None
             if mode == "paper" and position.get("hypervisor") and self.state(mode).get("hypervisor_enabled"):
                 average = num(position["entry_gross"]) / num(position["qty"])
@@ -3323,9 +3346,17 @@ class Engine:
             hedge = self.late_trend_hedge_plan(position, market, book, mode) if hedge_test and not trigger else None
             if hedge:
                 trigger = LATE_TREND_HEDGE
-            if not trigger or (now < self.last_exit.get((mode, slug), 0)
-                               and trigger != "Rug cash-out"):
+            if not trigger:
                 return
+            if trigger == AUTO_CASH_OUT and "partial_cash_out_id" in position:
+                previous = self.state(mode)["orders"][position["partial_cash_out_id"]]
+                if (previous["state"] not in {"expired", "canceled"} or now < previous["submitted_at"] + 1
+                        or book["time"] <= previous["trigger_book_time"]):
+                    return
+            elif now < self.last_exit.get((mode, slug), 0) and trigger != "Rug cash-out":
+                return
+            # Use the shorter delay once. A failure or zero fill restores normal backoff.
+            position.pop("partial_cash_out_id", None)
             self.last_exit[mode, slug] = now + 5
             active = self.active_orders(mode, slug)
             if active:

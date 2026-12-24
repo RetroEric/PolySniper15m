@@ -5,12 +5,14 @@ import json
 import math
 from collections import Counter, defaultdict, deque
 from contextlib import ExitStack, closing
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass, field
 from datetime import datetime, time
 from decimal import Decimal
 from itertools import groupby
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from research import mini_llm
 from research.score_funded_guard import drawdown, lower_bound
 from terminal import knn_exit, late_trend
 from terminal.engine import (
@@ -53,6 +55,7 @@ PROFILES = {
     "late-trend-edge": ("baseline", "fee_edge"),
     "late-trend-markets": ("baseline", "btc_only"),
     "late-trend-offer-band": ("baseline", "offer_band"),
+    mini_llm.STUDY: ("baseline", "contract_momentum", "smollm"),
     "snipe": ("baseline", "no_target", "settlement_only"),
     "snipe-reversal": ("baseline", "full_reversal"),
     "snipe-runner": ("baseline", "runner"),
@@ -89,6 +92,17 @@ class Profile:
     rug: bool = False
     slow: bool = False
     session_pause: bool = True
+    smollm_model: InitVar[Path | None] = None
+    smollm: dict | None = field(init=False, default=None)
+
+    def __post_init__(self, smollm_model):
+        if self.name == mini_llm.STUDY:
+            object.__setattr__(self, "smollm", mini_llm.policy(smollm_model))
+        elif smollm_model is not None:
+            raise ValueError(f"--smollm-model requires --study {mini_llm.STUDY}")
+
+    def settings(self):
+        return {k: v for k, v in asdict(self).items() if v is not None}
 
     @property
     def strategies(self):
@@ -214,6 +228,7 @@ class StudyEngine(Engine):
         self.spot_observed = set()
         self.exit_followers = []
         self.forecasts = {}
+        self.smollm_differences = {}
         self.floor_seen = set()
         self.floor_crossings = set()
         self.skip_counts = Counter()
@@ -379,6 +394,24 @@ class StudyEngine(Engine):
             return age, latest[1] / prior[1] - 1
         return age, None
 
+    def smollm_entry(self, order, ident, market, history):
+        sample = self.hypervisor_sample(market)
+        state = mini_llm.features(sample, history, order["side"], market["start"])
+        if state is None:
+            return "missing_momentum_inputs"
+        # Consume the first complete opportunity in every arm, even on a veto.
+        # Repeated polling until a Yes would change the experiment.
+        slug = order["slug"]
+        self.signal_keys.add((slug, LATE_TREND))
+        if self.arm == "smollm":
+            decision = mini_llm.classify(self.profile.smollm["votes"], state)
+            self.smollm_differences[slug] = decision["allow"] != (state[2] > 0)
+        else:
+            decision = dict(signals=mini_llm.describe(state), allow=self.arm == "baseline" or state[2] > 0)
+        self.log("momentum_decision", slug, decision_id=ident, side=order["side"],
+                 reference_time=sample["reference_time"], book_time=sample["book_time"], **decision)
+        return "accepted" if decision["allow"] else f"{self.arm}_veto"
+
     async def submit(self, order, **kwargs):
         slug, now = order["slug"], self.clock()
         if order["mode"] != "paper" or order["kind"] != "immediate":
@@ -409,16 +442,18 @@ class StudyEngine(Engine):
                     reason = "session_loss_pause"
             history = self.reference[self.markets[slug]["asset"]]
             edge = order.get("snipe_edge")
-            if self.profile.name == "late-trend-edge":
+            if self.profile.name in ("late-trend-edge", mini_llm.STUDY):
                 market = self.markets[slug]
                 forecast = self.late_trend_confidence(market, book, "UP", now)
                 midpoint = late_trend.market_midpoint(book)
-                if forecast is not None and midpoint is not None:
+                if self.profile.name == "late-trend-edge" and forecast is not None and midpoint is not None:
                     self.forecasts.setdefault(slug, (forecast, midpoint))
-                if reason == "accepted" and self.arm == "fee_edge":
+                if reason == "accepted" and (self.arm == "fee_edge" or self.profile.name == mini_llm.STUDY):
                     edge = self.late_trend_edge(book, order, late_trend.side_probability(forecast, order["side"]))
                     if edge["reason"]:
                         reason = "fee_or_depth_edge"
+                    elif self.profile.name == mini_llm.STUDY:
+                        reason = self.smollm_entry(order, ident, market, history)
             self.log("risk_decision", slug, decision_id=ident, reason=reason, side=order["side"],
                      price=order["limit"], quantity=order["qty"], worst_cost=spend,
                      projected_market=local + spend, projected_total=total + spend,
@@ -699,6 +734,9 @@ class Study:
                             key = slug, strategy
                             last, count = self.window_seconds.get(key, (None, 0))
                             if last != second:
+                                if self.profile.name == mini_llm.STUDY and mini_llm.features(
+                                        engine.hypervisor_sample(market), history, "UP", market["start"]) is None:
+                                    continue
                                 self.window_seconds[key] = second, count + 1
         for engine in self.engines.values():
             engine.check_probes()
@@ -733,7 +771,7 @@ class Study:
 
         if self.profile.name == "late-trend" and self.engines["holdout", "ordinary", "baseline"].exit_followers:
             report["exit_comparison"] = {scenario: self.exit_report(scenario) for scenario in SCENARIOS}
-        report["profile"] = asdict(self.profile)
+        report["profile"] = self.profile.settings()
         report["holdout_end_exclusive"] = self.end_date.isoformat() if self.end_date else None
         report["fees"] = "API taker fees with no rebates"
         if self.profile.name == "schedule":
@@ -799,25 +837,36 @@ class Study:
                     for arm in self.arms}
             arms["no_trade"] = dict(net=D(0), net_per_eligible_round=D(0) if paired else None,
                                     fees=D(0), max_realized_drawdown=D(0), worst_session=D(0) if days else None)
-            comparisons = {}
-            for arm in self.arms[1:]:
-                pair = [self.engines[partition, scenario, k] for k in ("baseline", arm)]
+
+            def compare_arms(control, candidate):
+                pair = [self.engines[partition, scenario, k] for k in (control, candidate)]
                 missing = set.union(*(e.missing | {slug for slug, _, _ in e.probes} for e in pair))
                 pair_eligible = (pair[0].eligible | pair[1].eligible) & markets
                 coverage = len(pair_eligible - missing) / len(pair_eligible) if pair_eligible else 0
                 spot_coverage = len(pair[0].spot_observed & pair[0].eligible) / max(1, len(pair[0].eligible))
-                comparisons[arm] = compare(arms["baseline"], arms[arm], coverage, len(days),
-                                           bool(eligible) and eligible == paired,
-                                           window_coverage,
-                                           spot_coverage if arm in {"spot", "combined"} else None)
+                return compare(arms[control], arms[candidate], coverage, len(days),
+                               bool(eligible) and eligible == paired, window_coverage,
+                               spot_coverage if candidate in {"spot", "combined"} else None)
+
+            comparisons = {}
+            for arm in self.arms[1:]:
+                comparisons[arm] = compare_arms("baseline", arm)
                 if self.profile.name == "late-trend-offer-band":
                     rounds = arms[arm]["closed_rounds"]
                     comparisons[arm]["gates"]["win_rate_target"] = (
                         rounds > 0 and arms[arm]["winning_rounds"] / rounds >= .75)
+                if arm == "smollm":
+                    # A simple rising contract midpoint can explain much of the filter.
+                    # Require the same evidence against this control as against baseline.
+                    versus = compare_arms("contract_momentum", arm)
+                    comparisons[arm]["vs_contract_momentum"] = versus
+                    comparisons[arm]["gates"]["beats_contract_momentum"] = all(versus["gates"].values())
             scenarios[scenario] = dict(arms=arms, comparisons=comparisons)
         status = {}
         for arm in self.arms[1:]:
             gates = [s["comparisons"][arm]["gates"] for s in scenarios.values()]
+            if arm == "smollm":
+                gates.extend(s["comparisons"][arm]["vs_contract_momentum"]["gates"] for s in scenarios.values())
             evidence = ("depth_coverage", "decision_windows_observed", "minimum_dates",
                         "settlement_coverage", "simulated_reconciliation", "spot_coverage")
             if any(not group[k] for group in gates for k in evidence):
@@ -878,6 +927,9 @@ class Study:
                 if slug in markets:
                     skips[reason] += count
             arm["entry_skip_events"] = dict(skips)
+            if engine.arm == "smollm":
+                differences = [v for slug, v in engine.smollm_differences.items() if slug in markets]
+                arm.update(momentum_decisions=len(differences), differences_from_contract_rule=sum(differences))
         if self.profile.name.startswith("snipe"):
             if self.profile.name == "snipe-scale":
                 adds = [o for o in orders if o.get("hypervisor", {}).get("stage") == "scale"]

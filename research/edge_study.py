@@ -69,6 +69,11 @@ def summary(folder, model=None):
                 "unmet_gates": {arm: [gate for gate, passed in values["gates"].items() if not passed]
                                 for arm, values in row["comparisons"].items()},
             }
+            if "smollm" in row["arms"]:
+                scenarios[scenario]["smollm"] = {
+                    key: row["arms"]["smollm"][key] for key in
+                    ("momentum_decisions", "differences_from_contract_rule", "filled_entries")
+                }
         partitions[window] = dict(status=partition["status"], dates=len(partition["session_dates"]),
                                   eligible_rounds=partition["eligible_rounds"], scenarios=scenarios)
     result = dict(run_id=report["run_id"], partitions=partitions, gaps=report["gaps"])
@@ -130,7 +135,7 @@ def input_identity(paths, cutoff, limits, compare_exits=False, profile=Profile()
             digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
     identity = dict(version=2, inputs_sha256=sorted(digests), holdout_start=cutoff.isoformat(),
                     holdout_end_exclusive=end_date.isoformat() if end_date else None, limits=vars(limits),
-                    compare_exits=compare_exits, profile=vars(profile), source=source or source_identity())
+                    compare_exits=compare_exits, profile=profile.settings(), source=source or source_identity())
     run_id = hashlib.sha256(jsonify(identity).encode()).hexdigest()[:20]
     return run_id, identity
 
@@ -159,6 +164,8 @@ def main():
     replay_parser.add_argument("--holdout-end", type=date.fromisoformat, help="Exclusive NY date, YYYY-MM-DD")
     replay_parser.add_argument("--compare-exits", action="store_true")
     replay_parser.add_argument("--study", choices=PROFILES, default="late-trend")
+    replay_parser.add_argument("--smollm-model", type=Path, metavar="GGUF",
+                               help="Rebuild and verify all late-trend-smollm votes locally before replay")
     replay_parser.add_argument("--fixed-budget", type=positive, default=Profile.budget)
     replay_parser.add_argument("--spread", type=positive, default=Profile.spread)
     replay_parser.add_argument("--late-start", type=int, default=Profile.late_start, help="Seconds elapsed")
@@ -185,7 +192,7 @@ def main():
                     and 0 <= args.late_start <= MAX_LATE_TREND_START):
                 raise ValueError("Budget, spread, or Late Trend start is outside supported bounds")
             profile = Profile(args.study, args.fixed_budget, args.spread, args.late_start,
-                              args.rug_exit, args.slow_exit, args.session_pause)
+                              args.rug_exit, args.slow_exit, args.session_pause, smollm_model=args.smollm_model)
             if args.study == "late-trend" and profile != Profile():
                 raise ValueError("Use the fixed-budget settings with a new study profile")
             limits = Limits(args.market_limit, args.combined_limit, args.session_limit)
