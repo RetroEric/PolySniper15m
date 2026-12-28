@@ -20,12 +20,13 @@ EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds "
         "late_trend_rug_test late_trend_slow_reversal")
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
          "submitted_at journaled_at send_by acknowledged_at dispatch_block off_hours_percent snipe_budget snipe_stage snipe_trend "
-         "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band trigger_book_time cash_out_depth")
+         "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band late_trend_hypervisor "
+         "trigger_book_time cash_out_depth")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
             "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal late_trend_momentum "
-            "late_trend_hedge late_trend_offer_band hypervisor_cap hypervisor_enabled hypervisor_reference_balance "
+            "late_trend_hedge late_trend_offer_band late_trend_cap_only hypervisor_cap hypervisor_enabled hypervisor_reference_balance "
             "off_hours off_hours_percent "
             "snipe_runner snipe_scale snipe_trend snipe_recovery snipe_edge_filter knn_margin")
 
@@ -137,8 +138,8 @@ def late_trend_settings(entries):
         times = [o.get("created") for o in entries]
         if (not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times)
                 or len(set(times)) != len(entries) or any(num(o.get("gross", 0)) <= 0 for o in entries)):
-            return "unknown", "unknown"
-    starts, offer_tests = set(), set()
+            return "unknown", "unknown", "unknown"
+    starts, offer_tests, policies = set(), set(), set()
     for order in entries:
         estimate = order.get("late_trend_estimate")
         signal = order.get("decision") or order.get("late_trend_signal")
@@ -152,8 +153,11 @@ def late_trend_settings(entries):
             offer_tests.add("enabled" if enabled else "disabled")
         else:
             offer_tests.add("unknown")
+        policy = order.get("late_trend_hypervisor")
+        policies.add(policy if policy in ("off", "full", "cap_only") else "unknown")
     return (starts.pop() if len(starts) == 1 else "unknown",
-            offer_tests.pop() if len(offer_tests) == 1 else "unknown")
+            offer_tests.pop() if len(offer_tests) == 1 else "unknown",
+            policies.pop() if len(policies) == 1 else "unknown")
 
 
 def round_scorecard(rows, orders, positions):
@@ -185,15 +189,16 @@ def round_scorecard(rows, orders, positions):
                 regime = snipe_entry_regime(entries) if row["deployed"] is not None else "unknown"
                 groups["snipe_entry_regime", regime].append(row)
             if source == LATE_TREND:
-                band = start = offer_test = "unknown"
+                band = start = offer_test = policy = "unknown"
                 if row["deployed"] is not None:
-                    start, offer_test = late_trend_settings(entries)
+                    start, offer_test, policy = late_trend_settings(entries)
                     estimate = entries[0].get("late_trend_estimate")
                     if len(entries) == 1 and isinstance(estimate, dict) and estimate.get("edge") is not None:
                         band = "at_least_1c" if num(estimate["edge"]) >= MIN_EDGE else "below_1c"
                 groups["late_trend_edge", band].append(row)
                 groups["late_trend_start", start].append(row)
                 groups["late_trend_offer_band", offer_test].append(row)
+                groups["late_trend_hypervisor", policy].append(row)
 
     def summarize_rounds(bucket):
         scores = performance(bucket)
@@ -312,6 +317,7 @@ def build(path, now, demo, revision):
                       "The late_trend_edge breakdown needs one matched filled buy with an estimate. Other rounds are unknown.",
                       "late_trend_start uses the validated elapsed start (mm:ss), falling back to the original signal.",
                       "late_trend_offer_band groups rounds by the recorded test setting.",
+                      "late_trend_hypervisor records Paper entry policy (full, cap_only or off). Older and Funded entries are unknown.",
                       "Each setting must agree across all matched filled buys. Ambiguous rounds stay unknown.",
                       "Late Trend exit flags describe the holding's enabled rules. Missing flags are unknown.",
                       "For 99¢ sales, trigger_book_time and cash_out_depth describe the last qualifying book check.",

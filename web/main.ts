@@ -102,6 +102,7 @@ type State = {
   paper_snipe_scale?: boolean;
   paper_late_trend_momentum?: boolean;
   paper_late_trend_offer_band?: boolean;
+  paper_late_trend_cap_only?: boolean;
   paper_late_trend_hedge?: boolean;
   paper_late_trend_filter?: boolean;
   paper_late_trend_dynamic_sizing?: boolean;
@@ -193,6 +194,7 @@ const paperStrategyTests = [
   { id: 'paper-snipe-runner', field: 'paper_snipe_runner', label: 'Snipe runner test' },
   { id: 'paper-late-trend-momentum', field: 'paper_late_trend_momentum', label: 'Late Trend momentum test' },
   { id: 'paper-late-trend-offer-band', field: 'paper_late_trend_offer_band', label: 'Late Trend 80–90¢ offer test' },
+  { id: 'paper-late-trend-cap-only', field: 'paper_late_trend_cap_only', label: 'Late Trend entry cap only' },
   { id: 'paper-late-trend-hedge', field: 'paper_late_trend_hedge', label: 'Late Trend partial hedge' },
 ] as const;
 const savingPaperStrategyTests = new Set<string>();
@@ -662,7 +664,14 @@ function renderHypervisor() {
   if (!editingHypervisorReference) reference.value = String(risk.paper_reference_balance ?? '');
   reference.disabled = savingHypervisorReference;
   $<HTMLButtonElement>('save-paper-hypervisor-reference').disabled = savingHypervisorReference;
-  text('hypervisor-mode', mode === 'paper' ? 'Applies sizing and stops to enabled BTC and ETH paper strategies. Allows one scale-in and one re-entry per round.' : (state?.funded_automation?.active && state.funded_automation.hypervisor_cap ? 'Funded session cap active.' : 'Guidance only. Select the entry cap when arming a funded session.'));
+  if (mode === 'paper') {
+    const active = state?.paper_late_trend_cap_only
+      ? 'New Late Trend rounds use the entry cap only. Other strategies keep full management.'
+      : 'Applies sizing and stops to enabled BTC and ETH paper strategies. Allows one scale-in and one re-entry per round.';
+    text('hypervisor-mode', risk.paper_enabled ? active : 'Paper Hypervisor is off. Entry caps and stops are inactive.');
+  } else {
+    text('hypervisor-mode', state?.funded_automation?.active && state.funded_automation.hypervisor_cap ? 'Funded session cap active.' : 'Guidance only. Select the entry cap when arming a funded session.');
+  }
 }
 $('hypervisor-toggle').addEventListener('click', () => {
   if (mode !== 'paper' || !state?.hypervisor || savingHypervisor) return;
@@ -1345,6 +1354,7 @@ $('funded-running').addEventListener('click', () => changeMode('live'));
 const fundedTests = new Map<string, { label: string; control: HTMLInputElement }>();
 const sizingTests = new Set(['snipe_scale', 'snipe_runner', 'snipe_recovery']);
 for (const { id, field, label } of paperStrategyTests) {
+  if (field === 'paper_late_trend_cap_only') continue;
   const name = field.slice('paper_'.length);
   const control = document.createElement('input');
   control.type = 'checkbox';

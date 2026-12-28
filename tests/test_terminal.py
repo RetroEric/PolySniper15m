@@ -3696,6 +3696,7 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
     assert paper["paper_late_trend_momentum"] and paper["paper_late_trend_dynamic_sizing"]
     assert not paper["paper_late_trend_filter"] and not paper["paper_late_trend_hedge"]
     assert not paper["paper_late_trend_offer_band"] and "late_trend_offer_band" in paper["funded_tests"]
+    assert not paper["paper_late_trend_cap_only"] and "late_trend_cap_only" not in paper["funded_tests"]
     assert paper["hypervisor"]["paper_enabled"] and paper["hypervisor"]["paper_reference_balance"] == 1000
     assert paper["late_trend_stability"]["opens_after"] == 480 and not paper["late_trend_stability"]["automatic"]
     app = create_app(tmp_path / "defaults.sqlite", supplied_engine=engine)
@@ -3736,12 +3737,43 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
                 assert order["late_trend_slow_reversal"] and order["late_trend_rug_test"]
                 assert order["late_trend_estimate"]["start_after"] == 480
             assert simulated["hypervisor"]["reference_balance"] == "1000"
+            assert simulated["late_trend_hypervisor"] == "full" and "late_trend_hypervisor" not in funded
             assert simulated["late_trend_sizing"]["base_budget"] == 5
             assert D("2.50") < simulated["late_trend_sizing"]["budget"] < 5
             assert funded["hypervisor"]["reference_balance"] == "100"
             assert D(1) < D(funded["decision"]["budget"]) <= D(2)
 
     asyncio.run(workflow())
+
+
+def test_late_trend_cap_only_is_a_persisted_paper_preference(rig, tmp_path):
+    engine, sdk, now = rig
+    app = create_app(tmp_path / "settings.sqlite", supplied_engine=engine)
+    origin = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+            path = "/api/paper-late-trend-cap-only"
+            assert (await client.post(path, json={"enabled": True})).status_code == 403
+            assert (await client.post(path, headers=headers, json={"enabled": True})).status_code == 200
+            paper = (await client.get("/api/state?mode=paper")).json()
+            assert paper["paper_late_trend_cap_only"] and not paper["hypervisor"]["paper_enabled"]
+            body = {"strategies": ["late_trend"], "markets": ["BTC-15"], "tests": ["late_trend_cap_only"],
+                    "max_orders": None, "duration_minutes": None, "confirmation": "ARM FUNDED AUTOMATION"}
+            rejected = await client.post("/api/funded-automation/arm", headers=headers, json=body)
+            assert rejected.status_code == 409 and "funded test" in rejected.json()["error"]
+            assert not engine.automation and not sdk.sent
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.strategy_test("paper", "late_trend_cap_only")
+        assert not restored.strategy_test("live", "late_trend_cap_only")
+    finally:
+        restored.ledger.conn.close()
 
 
 def test_offer_band_http_settings_are_mode_and_session_specific(rig, tmp_path):
@@ -6816,6 +6848,8 @@ def test_hypervisor_paper_entry_scale_stop_reentry_and_round_budget(rig, side):
         [first] = entries()
         assert first["state"] == "filled" and first["hypervisor"]["stage"] == "entry"
         assert D(first["hypervisor"]["budget"]) <= 5
+        # A new preference cannot remove an existing position's stop or change its round policy.
+        state["late_trend_cap_only"] = True
         await engine.maintain()
         assert len(entries()) == 1
         quotes(START + 643, ".84", ".94")
@@ -6832,6 +6866,7 @@ def test_hypervisor_paper_entry_scale_stop_reentry_and_round_budget(rig, side):
         quotes(START + 695, ".84", ".94")
         await engine.maintain()
         assert [o["hypervisor"]["stage"] for o in entries()] == ["entry", "scale", "re-entry"]
+        assert all(o["late_trend_hypervisor"] == "full" for o in entries())
         assert sum(D(o["gross"]) + D(o["fees"]) for o in entries()) <= D(first["hypervisor"]["round_budget"])
         now[0] += 1
         late_trend_offer(engine, side=side, offer=".70")
@@ -6840,6 +6875,82 @@ def test_hypervisor_paper_entry_scale_stop_reentry_and_round_budget(rig, side):
         assert not sdk.sent
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_paper_cap_only_respects_hypervisor_switch_and_does_not_top_up_partial_fill(rig, managed):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state.update(hypervisor_enabled=managed, late_trend_cap_only=True, late_trend_percent="10")
+    engine.running["late_trend"] = True
+    now[0] = START + 620
+    late_trend_streak(engine, now, offer=".83")
+    book(engine, bid=".82", ask=".83", size=".25")
+    asyncio.run(engine.maintain())
+    [order] = state["orders"].values()
+    assert order["late_trend_hypervisor"] == ("cap_only" if managed else "off")
+    assert ("hypervisor" in order) == managed
+    assert order["state"] == "canceled" and D(order["filled"]) == D(".25") < D(order["qty"])
+    for elapsed in range(630, 641):
+        now[0] = START + elapsed
+        late_trend_offer(engine, offer=D(".85") + (elapsed - 630) * D(".005"))
+    asyncio.run(engine.maintain())
+    assert len(state["orders"]) == 1 and not sdk.sent
+
+
+@pytest.mark.parametrize("side", ["UP", "DOWN"])
+@pytest.mark.parametrize("exit_reason", ["99¢ cash-out", "Slow-reversal exit"])
+def test_late_trend_cap_only_keeps_entry_checks_and_strategy_exits_across_restart(rig, tmp_path, side, exit_reason):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    state = engine.state("paper")
+    state.update(hypervisor_enabled=True, late_trend_cap_only=True, late_trend_slow_reversal=True)
+    engine.set_paper_late_trend_percent(D(10))
+    engine.running["late_trend"] = True
+
+    def quotes(worker, at, start, finish):
+        for i in range(11):
+            now[0] = at - 10 + i
+            late_trend_offer(worker, side=side, offer=D(start) + (D(finish) - D(start)) * i / 10)
+
+    quotes(engine, START + 610, ".90", ".80")
+    asyncio.run(engine.maintain())
+    assert not state["orders"]
+    assert "opposes entry" in engine.signals["BTC-15", "late_trend"]["status"]
+    quotes(engine, START + 621, ".80", ".90")
+    asyncio.run(engine.maintain())
+    [buy] = state["orders"].values()
+    assert buy["late_trend_hypervisor"] == "cap_only" and buy["state"] == "filled"
+    assert D(buy["hypervisor"]["budget"]) <= 5 < D(buy["hypervisor"]["round_budget"])
+    state["late_trend_cap_only"] = False
+    engine.ledger.save("paper")
+
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        restored.markets[slug] = market
+        restored.active["BTC-15"] = slug
+        restored.running["late_trend"] = True
+        state = restored.state("paper")
+        quotes(restored, START + 643, ".84", ".94")
+        asyncio.run(restored.maintain())
+        now[0] += 1
+        late_trend_offer(restored, side=side, offer=".70")
+        asyncio.run(restored.maintain())
+        assert len(state["orders"]) == 1 and state["positions"][slug]["qty"] == buy["filled"]
+        now[0] += 1
+        if exit_reason == "99¢ cash-out":
+            cash_out_book(restored, side, ".99")
+        else:
+            slow_readings(restored, now[0], side)
+            cash_out_book(restored, side, ".50")
+        asyncio.run(restored.maintain())
+        assert not state["positions"] and state["blotter"][-1]["reason"] == exit_reason
+        quotes(restored, START + 695, ".84", ".94")
+        asyncio.run(restored.maintain())
+        assert len(state["orders"]) == 2 and not sdk.sent
+    finally:
+        restored.ledger.conn.close()
 
 
 @pytest.mark.parametrize("move", [None, "preview", "dispatch"])

@@ -553,6 +553,9 @@ class Engine:
         orders = [o for o in state["orders"].values() if o is not exclude and o["slug"] == slug and o["action"] == "buy"]
         if any(o["source"] != strategy or not o.get("hypervisor") for o in orders):
             raise TradeError("Another entry already owns this round")
+        # The first attempt owns the round even after an exit, restart or settings change.
+        if mode == "paper" and orders and orders[0].get("late_trend_hypervisor") == "cap_only":
+            raise TradeError("Late Trend entry cap only allows one attempt per round")
         if any(o["hypervisor"].get("snipe_scale", False) != scale_test for o in orders):
             raise TradeError("Wait for the next round after changing the Snipe scale-in test")
         if mode == "live" and (not scale_test or not self.automation or any(
@@ -1825,7 +1828,8 @@ class Engine:
                 }
                 if order.get("knn_session"):
                     position["knn_session"] = order["knn_session"]
-                if order.get("hypervisor"):
+                # A cap-only buy uses the full entry checks without enrolling the holding in stops.
+                if order.get("hypervisor") and order.get("late_trend_hypervisor") != "cap_only":
                     position["hypervisor"] = True
                 if order.get("snipe_runner") or (mode == "paper" and order["source"] == SNIPE and state.get("snipe_runner")):
                     position["snipe_runner"] = True
@@ -2666,6 +2670,10 @@ class Engine:
                                              "budget_quantity": str(requested)}
             if mode == "paper":
                 order["expiry"] = min(order["expiry"], strategy_deadline(self.markets[slug], name))
+                # Follow-ups belong to an existing full-management round.
+                order["late_trend_hypervisor"] = "full" if risk_plan else "off"
+                if risk_plan and risk_plan["stage"] == "entry" and self.state(mode).get("late_trend_cap_only"):
+                    order["late_trend_hypervisor"] = "cap_only"
             if self.momentum_enabled(mode, market):
                 order["late_trend_model"] = late_trend.PAPER_TREND_MODEL
             if self.strategy_test(mode, "late_trend_hedge"):

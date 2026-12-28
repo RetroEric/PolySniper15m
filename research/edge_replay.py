@@ -55,6 +55,7 @@ PROFILES = {
     "late-trend-edge": ("baseline", "fee_edge"),
     "late-trend-markets": ("baseline", "btc_only"),
     "late-trend-offer-band": ("baseline", "offer_band"),
+    "late-trend-hypervisor": ("baseline", "cap_only"),
     mini_llm.STUDY: ("baseline", "contract_momentum", "smollm"),
     "snipe": ("baseline", "no_target", "settlement_only"),
     "snipe-reversal": ("baseline", "full_reversal"),
@@ -201,6 +202,11 @@ class StudyEngine(Engine):
             self.state("paper")["snipe_edge_filter"] = True
         if arm == "offer_band":
             self.state("paper")["late_trend_offer_band"] = True
+        if profile.name == "late-trend-hypervisor":
+            # Run both portfolios independently. Stops and follow-ups change available risk.
+            self.state("paper").update(hypervisor_enabled=True, hypervisor_reference_balance=str(START_CASH),
+                                       late_trend_momentum=True, late_trend_offer_band=True,
+                                       late_trend_cap_only=arm == "cap_only")
         if arm == "runner":
             # A retained position consumes risk capacity. Let each arm size its own entries.
             self.state("paper")["snipe_runner"] = True
@@ -914,7 +920,7 @@ class Study:
                     open_positions=len(positions), unresolved_basis_usd=sum((num(p["basis"]) for p in positions), D(0)),
                     working_orders=len(engine.active_orders("paper")),
                     cash_difference=cash_difference, reconciled=reconciled)
-        if self.profile.name == "late-trend-offer-band":
+        if self.profile.name in {"late-trend-offer-band", "late-trend-hypervisor"}:
             completed = net_round.keys() - state["positions"].keys()
             wins = sum(net_round[slug] > 0 for slug in completed)
             arm.update(winning_rounds=wins, closed_rounds=len(completed),

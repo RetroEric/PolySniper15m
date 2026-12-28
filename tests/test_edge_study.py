@@ -345,7 +345,7 @@ def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_
     assert len(decisions) == 2 and all(D(r["fee_edge"]["edge"]) >= D(".01") for r in decisions)
 
 
-def late_trend_capture(tmp_path, assets, *, cheaper_after=None):
+def late_trend_capture(tmp_path, assets, *, cheaper_after=None, drop_after=None, payout="1"):
     start = 1797350400
     path = tmp_path / "late.jsonl"
     with path.open("w") as stream:
@@ -361,11 +361,35 @@ def late_trend_capture(tmp_path, assets, *, cheaper_after=None):
                 write(t, "reference", dict(asset=asset, time=t, close=3000 + elapsed / 100))
                 bid, ask = ((".84", ".86") if cheaper_after is not None and elapsed >= cheaper_after
                             else (".95", ".97"))
+                if drop_after is not None and elapsed >= drop_after:
+                    bid, ask = ".69", ".71"
                 write(t, "book", dict(slug=slug, time=t, observed=t, open=True, source="REST",
                                       bid=[[bid, "50"]], ask=[[ask, "50"]]))
-            write(start + 903, "settlement", dict(slug=slug, payout="1"))
+            write(start + 903, "settlement", dict(slug=slug, payout=payout))
             start += 1800
     return path
+
+
+@pytest.mark.parametrize("payout", ["1", "0"])
+def test_late_trend_hypervisor_replay_measures_recovery_and_larger_loss(tmp_path, payout):
+    path = late_trend_capture(tmp_path, ["ETH", "BTC"], cheaper_after=590, drop_after=616, payout=payout)
+    output = io.StringIO()
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
+                                profile=Profile("late-trend-hypervisor", slow=True, rug=True)))
+    holdout = report["partitions"]["holdout"]
+    assert holdout["scored_rounds"] == 2 and holdout["status"]["cap_only"] == "insufficient_evidence"
+    for scenario in holdout["scenarios"].values():
+        baseline, candidate = (scenario["arms"][key] for key in ("baseline", "cap_only"))
+        assert baseline["reconciled"] and candidate["reconciled"]
+        assert baseline["closed_rounds"] == candidate["closed_rounds"] == 2
+        assert baseline["deployed_usd"] == candidate["deployed_usd"] > 0
+        assert baseline["net"] < 0
+        if payout == "1":
+            assert candidate["net"] > 0 and candidate["winning_rounds"] == 2
+        else:
+            assert candidate["net"] == -candidate["deployed_usd"] < baseline["net"]
+    exits = [r for r in map(json.loads, output.getvalue().splitlines()) if r["kind"] == "position_close"]
+    assert len(exits) == 4 and all(r["arm"] == "baseline" and r["reason"] == "Hypervisor stop" for r in exits)
 
 
 def test_late_trend_btc_only_keeps_skipped_eth_winner_in_comparison(tmp_path):

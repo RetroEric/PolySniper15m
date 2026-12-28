@@ -475,6 +475,7 @@ def snapshot(engine, mode, key):
         "paper_late_trend_slow_reversal": engine.paper_slow_reversal(),
         "paper_late_trend_momentum": engine.paper_late_trend_momentum(),
         "paper_late_trend_offer_band": engine.strategy_test("paper", "late_trend_offer_band"),
+        "paper_late_trend_cap_only": engine.strategy_test("paper", "late_trend_cap_only"),
         "paper_late_trend_hedge": engine.paper_late_trend_hedge(),
         "paper_late_trend_filter": engine.paper_late_trend_filter(),
         "paper_late_trend_dynamic_sizing": engine.paper_late_trend_dynamic_sizing(),
@@ -1248,6 +1249,14 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with mutate(engine):
             engine.state("paper")["hypervisor_enabled"] = body.enabled
             engine.event("paper", f"Trade hypervisor {'enabled' if body.enabled else 'disabled'} for BTC and ETH paper strategies")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/paper-late-trend-cap-only")
+    async def paper_late_trend_cap_only(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            engine.state("paper")["late_trend_cap_only"] = body.enabled
+            engine.event("paper", f"Late Trend entry cap only {'enabled' if body.enabled else 'disabled'} for new rounds")
             engine.ledger.save("paper")
         return {"ok": True}
 

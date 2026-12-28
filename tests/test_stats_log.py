@@ -7,7 +7,7 @@ from terminal import stats_log
 from terminal.app import create_app
 from terminal.auth import password_hash
 from terminal.engine import Engine, Ledger
-from terminal.trade_context import round_scorecard
+from terminal.trade_context import export_order, round_scorecard
 
 
 def test_round_scorecard_keeps_closed_snipe_before_manual_reentry():
@@ -106,6 +106,7 @@ def test_context_export_from_existing_ledger(tmp_path):
     paper["snipe_trend"] = True
     paper["snipe_edge_filter"] = True
     paper["late_trend_offer_band"] = True
+    paper["late_trend_cap_only"] = True
     paper["orders"]["trend"] = dict(slug="other-round", action="buy", state="expired", filled="0",
                                     snipe_range=dict(mean=100, regime="RANGE", private=secret),
                                     snipe_edge=dict(probability=".72", break_even=".68", edge=".04", private=secret),
@@ -175,6 +176,7 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert samples[1]["modes"]["paper"]["settings"]["snipe_trend"] is True
         assert samples[1]["modes"]["paper"]["settings"]["snipe_edge_filter"] is True
         assert samples[1]["modes"]["paper"]["settings"]["late_trend_offer_band"] is True
+        assert samples[1]["modes"]["paper"]["settings"]["late_trend_cap_only"] is True
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_range"] == {"mean": 100, "regime": "RANGE"}
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_edge"] == {
             "probability": ".72", "break_even": ".68", "edge": ".04"}
@@ -318,6 +320,10 @@ def test_late_trend_scorecard_groups_actual_start_and_recorded_offer_test():
     groups = scores(current)
     assert groups["late_trend_start"]["08:30"]["wins"] == 1
     assert groups["late_trend_offer_band"]["enabled"]["rounds"] == 1
+    for policy in ("full", "cap_only", "off"):
+        exported = export_order(current | {"late_trend_hypervisor": policy})
+        assert scores(exported)["late_trend_hypervisor"][policy]["rounds"] == 1
+    assert scores(current | {"late_trend_hypervisor": True})["late_trend_hypervisor"]["unknown"]["rounds"] == 1
     legacy = scores(buy | {"late_trend_signal": {"start_after": 390}})
     assert legacy["late_trend_start"]["06:30"]["rounds"] == 1
     assert legacy["late_trend_offer_band"]["unknown"]["rounds"] == 1
@@ -331,7 +337,8 @@ def test_late_trend_scorecard_groups_actual_start_and_recorded_offer_test():
 def test_late_trend_scale_ins_require_agreement_for_each_setting():
     leg = dict(slug="round", key="ETH-15", source="late_trend", qty="1", time=1800000000, pnl=".1")
     buy = dict(slug="round", action="buy", source="late_trend", filled="1", gross=".85", fees=".01",
-               created=10, late_trend_estimate={"start_after": 510, "edge": ".03"}, late_trend_offer_band=True)
+               created=10, late_trend_estimate={"start_after": 510, "edge": ".03"}, late_trend_offer_band=True,
+               late_trend_hypervisor="full")
     second = buy | {"created": 20, "late_trend_estimate": {}, "late_trend_signal": {"start_after": 510}}
 
     def groups(later):
@@ -344,6 +351,8 @@ def test_late_trend_scale_ins_require_agreement_for_each_setting():
     assert enabled["losses"] == 1 and str(enabled["net_usd"]) == "-0.4"
     assert str(enabled["deployed_usd_matched_rounds"]) == "1.72"
     assert matched["late_trend_edge"]["unknown"]["rounds"] == 1
+    assert matched["late_trend_hypervisor"]["full"]["rounds"] == 1
+    assert groups(second | {"late_trend_hypervisor": "off"})["late_trend_hypervisor"]["unknown"]["rounds"] == 1
     for flag in (False, 1, None):
         mixed = groups(second | {"late_trend_offer_band": flag})
         assert mixed["late_trend_offer_band"]["unknown"]["rounds"] == 1
@@ -354,7 +363,7 @@ def test_late_trend_scale_ins_require_agreement_for_each_setting():
         assert mixed["late_trend_offer_band"]["enabled"]["rounds"] == 1
     for invalid in ({"created": 10}, {"created": None}, {"gross": "0"}, {"filled": ".5"}):
         incomplete = groups(second | invalid)
-        for field in ("late_trend_start", "late_trend_offer_band"):
+        for field in ("late_trend_start", "late_trend_offer_band", "late_trend_hypervisor"):
             assert incomplete[field]["unknown"]["rounds"] == 1
 
 

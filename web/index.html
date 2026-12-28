@@ -199,6 +199,11 @@
             <p id="hypervisor-entry" class="small"></p>
             <button id="hypervisor-toggle" class="secondary" type="button" hidden></button>
             <p id="hypervisor-mode" class="small muted"></p>
+            <div id="paper-late-trend-cap-only-control" class="signal-settings" hidden>
+              <label for="paper-late-trend-cap-only">Late Trend entry cap only</label>
+              <input id="paper-late-trend-cap-only" type="checkbox" aria-describedby="paper-late-trend-cap-only-help">
+            </div>
+            <p id="paper-late-trend-cap-only-help" class="small muted" hidden>With the Paper Hypervisor enabled, new Late Trend rounds keep the entry checks and sizing cap. One buy attempt, no Hypervisor stop. Other exits stay active. Losses can be larger.</p>
             <form id="paper-hypervisor-reference-form" hidden>
               <label for="paper-hypervisor-reference">Leveraged Account reference balance ($)</label>
               <div class="late-trend-size">
