@@ -1,4 +1,4 @@
-"""Read-only projections and dashboard history for Paper and Funded."""
+"""Dashboard projections, balance refresh and history for Paper and Funded."""
 
 import asyncio
 import time
@@ -6,10 +6,10 @@ from collections import defaultdict
 from decimal import Decimal
 
 from .engine import (
-    FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, MARKET_KEYS, elapsed_label, reserve,
+    FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, MARKET_KEYS, elapsed_label, reserved_buys,
     scheduled_strategy, usable_book,
 )
-from .venue import VenueError, num
+from .venue import AccountBalance, VenueError, num
 
 SAMPLE_SECONDS = 300
 RANGES = (1, 4, 12, 24, 72, 168)
@@ -54,13 +54,22 @@ class StatusHistory:
 
     async def sample(self, engine, reader):
         signer = engine.venue.signer
-        if signer is None:
+        if engine.demo or signer is None or signer.fingerprint != engine.state("live")["account"]:
             return
+        generation = engine.balance_generation
         try:
             balance = await reader.balance(signer=signer)
+            if signer is not engine.venue.signer or signer.fingerprint != engine.state("live")["account"]:
+                return
+            # Share the five-minute signed read with the terminal. Never overwrite a
+            # newer private-stream, manual or pre-order balance with a slower reply.
+            if generation == engine.balance_generation:
+                engine.update_account_balance(balance)
+            else:
+                balance = AccountBalance(engine.account, engine.account_balance)
             self.save(signer.fingerprint, engine.clock(), balance, engine.maintenance_seen)
             self.failed = False
-        except (VenueError, ValueError, KeyError, ArithmeticError, TypeError):
+        except (VenueError, TimeoutError, ValueError, KeyError, ArithmeticError, TypeError):
             self.failed = True
 
     async def run(self, engine, reader):
@@ -280,6 +289,7 @@ def live(engine, store, mode="live"):
         scheduled = scheduled_strategy(journal.get("schedule"), now)
         scanning = {name for name in enabled if scheduled in (None, name)}
         gate = ("Paused" if journal["halt"] else "Daily loss limit reached" if metrics["daily_loss_reached"]
+                else "Daily risk budget exhausted" if not metrics["daily_risk_remaining"]
                 else "Outside schedule" if enabled and not scanning else "Open")
         if gate != "Open":
             scanning.clear()
@@ -293,8 +303,7 @@ def live(engine, store, mode="live"):
     session = engine.automation
     active = session if session and (session.expires is None or session.expires > now) else None
     basis = sum((num(p["basis"]) for p in journal["positions"].values()), ZERO)
-    reserved = sum((reserve(num(row["qty"]) - num(row["filled"]), num(row["limit"]))
-                    for row in orders if row["action"] == "buy"), ZERO)
+    reserved = reserved_buys(orders)
     account = store.latest(journal.get("account"))
     if engine.account is not None and (account is None or engine.account_seen > account["time"]):
         # The regular worker can obtain a newer balance while reconciling or placing orders.

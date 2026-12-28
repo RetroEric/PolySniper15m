@@ -142,9 +142,12 @@ def test_paper_status_uses_only_simulation_and_respects_schedule_and_pauses(tmp_
         journal["halt"] = False
         journal["daily_loss_limit"] = "1"
         assert read()["gate"] == "Daily loss limit reached"
+        journal["daily_loss_limit"] = "2.29"
+        assert read()["gate"] == "Daily risk budget exhausted"
+        assert read()["rounds"][0]["status"] == "Monitoring"
         del journal["daily_loss_limit"]
         engine.markets["current"]["start"] = NOW - 300
-        assert read()["rounds"][0]["detail"] == "Scans from 8:30 elapsed"
+        assert read()["rounds"][0]["detail"] == "Scans from 8:00 elapsed"
         engine.markets["current"]["start"] = NOW - 630
         now[0] += 90
         assert read()["rounds"][0]["status"] == "Entry window closed"
@@ -185,6 +188,67 @@ def test_paper_history_uses_existing_equity_samples_and_only_realized_exits(tmp_
         assert status.history(engine, store, 1, "paper")["day"] is None
         now[0] += 3601
         assert status.history(engine, store, 1, "paper")["balances"] == []
+    finally:
+        engine.ledger.conn.close()
+
+
+def test_five_minute_samples_refresh_worker_without_arming(tmp_path, monkeypatch):
+    now = [NOW]
+    engine = make_engine(tmp_path, now)
+    store = status.StatusHistory(engine.ledger.conn)
+    engine.venue.signer = SimpleNamespace(fingerprint="test-account")
+    calls = []
+
+    async def balance(*, signer):
+        calls.append(now[0])
+        if len(calls) == 2:
+            raise VenueError("Exchange unavailable")
+        return AccountBalance(Decimal(70 + len(calls)), Decimal(80 + len(calls)))
+
+    async def advance(seconds):
+        assert seconds == 300
+        assert not engine.live_armed and not engine.automation
+        if len(calls) == 3:
+            assert not store.failed and engine.account == 73 and engine.account_balance == 83
+            assert engine.account_seen == NOW + 600
+            raise asyncio.CancelledError
+        assert store.failed is (len(calls) == 2)
+        assert engine.account == 71 and engine.account_balance == 81 and engine.account_seen == NOW
+        now[0] += seconds
+
+    monkeypatch.setattr(status.asyncio, "sleep", advance)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(store.run(engine, SimpleNamespace(balance=balance)))
+        assert calls == [NOW, NOW + 300, NOW + 600]
+    finally:
+        engine.ledger.conn.close()
+
+
+@pytest.mark.parametrize("case", ["demo", "disconnected", "unverified", "changed", "newer"])
+def test_background_balance_respects_account_and_newer_updates(tmp_path, case):
+    engine = make_engine(tmp_path, [NOW])
+    engine.demo = case == "demo"
+    if case != "disconnected":
+        engine.venue.signer = SimpleNamespace(fingerprint="other" if case == "unverified" else "test-account")
+    store = status.StatusHistory(engine.ledger.conn)
+
+    async def balance(*, signer):
+        assert case in {"changed", "newer"}
+        if case == "changed":
+            engine.venue.signer = None
+        else:
+            engine.update_account_balance(AccountBalance(Decimal(40), Decimal(50)))
+        return AccountBalance(Decimal(75), Decimal(90))
+
+    try:
+        asyncio.run(store.sample(engine, SimpleNamespace(balance=balance)))
+        if case == "newer":
+            assert engine.account == 40 and engine.account_balance == 50
+            assert store.latest("test-account")["balance"] == "50"
+        else:
+            assert engine.account is engine.account_balance is None
+            assert store.latest("test-account") is None
     finally:
         engine.ledger.conn.close()
 

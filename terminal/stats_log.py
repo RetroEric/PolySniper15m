@@ -40,8 +40,11 @@ def snapshot(engine):
         rows = state["blotter"]
         if mode == "paper":
             schedule = state.get("schedule")
+            hours = engine.off_hours(mode)
             settings = {"strategies": [name for name, enabled in engine.running.items() if enabled],
                         "schedule": schedule, "scheduled": scheduled_strategy(schedule, now),
+                        "off_hours": hours.model_dump(),
+                        "off_hours_percent": hours.percent_at(now),
                         "max_spread": engine.spread, "late_trend_percent": engine.paper_late_trend_percent(),
                         "snipe_recovery": state.get("snipe_recovery", False),
                         "snipe_trend": state.get("snipe_trend", False),
@@ -62,7 +65,6 @@ def snapshot(engine):
         else:
             settings = engine.funded_automation_status()
             settings.pop("reason", None)
-        settings["pause_during_market_chaos"] = engine.market_chaos_enabled(mode)
         modes[mode] = {
             "settings": settings, "per_buy_limit": engine.per_buy_limit(mode),
             "exposure_limit": engine.exposure_limit(mode),

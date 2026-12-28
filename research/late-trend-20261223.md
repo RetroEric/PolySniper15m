@@ -56,7 +56,7 @@ For the daily comparison, include five minutes of prior reference updates, all e
   --output "$(mktemp -d)/study" --study late-trend-offer-band \
   --holdout-start "$START_ET" --holdout-end "$END_ET" \
   --market-limit 3 --combined-limit 6 --session-limit 10 --fixed-budget 2 \
-  --late-start 510 --spread 0.03 --rug-exit --slow-exit --no-session-pause
+  --late-start 510 --spread 0.03 --rug-exit --slow-exit
 ```
 
 The scenarios simulate one second of latency with full displayed depth or three seconds with half depth. Both use a $2 fixed budget, estimated fees before rebates and public payouts. These simulations omit Funded balance-dependent sizing, Hypervisor entry caps and private execution conditions. The session pause flag controls the market-chaos calendar. Daily loss limits still apply.

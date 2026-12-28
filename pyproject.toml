@@ -7,6 +7,8 @@ dependencies = [
     "exchange-calendars>=4.11,<5",
     "fastapi>=0.115,<1",
     "httpx>=0.28,<1",
+    "pywin32==311; sys_platform == 'win32'",
+    "tzdata; sys_platform == 'win32'",
     "uvicorn>=0.34,<1",
     "websockets>=15,<17",
 ]
@@ -15,6 +17,10 @@ dependencies = [
 dev = [
     "pytest>=8,<10",
     "ruff>=0.17.6",
+]
+
+windows-build = [
+    "pyinstaller>=6.16,<7; sys_platform == 'win32'",
 ]
 
 [tool.pytest.ini_options]

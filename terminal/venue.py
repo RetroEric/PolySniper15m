@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from websockets.asyncio.client import connect
 
 PUBLIC = "https://gateway.polymarket.us"
 PRIVATE = "https://api.polymarket.us"
+DPAPI_UI_FORBIDDEN = 0x1
 SAFE_ID = re.compile(r"[a-zA-Z0-9_.:-]{1,150}\Z")
 TIF = {"limit": "TIME_IN_FORCE_GOOD_TILL_DATE", "immediate": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL"}
 STATES = {
@@ -143,7 +145,36 @@ def user_data_path(data_dir: Path) -> Path:
     return directory / "UserData.json"
 
 
+def protect_private_content(content: str) -> bytes:
+    encoded = content.encode("utf-8")
+    if sys.platform != "win32":
+        return encoded
+    import pywintypes
+    import win32crypt
+
+    try:
+        return win32crypt.CryptProtectData(encoded, None, None, None, None, DPAPI_UI_FORBIDDEN)
+    except pywintypes.error as exc:
+        raise OSError("Windows could not protect the private file.") from exc
+
+
 def read_private_file(path: Path) -> str:
+    if sys.platform == "win32":
+        import pywintypes
+        import win32crypt
+
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("Expected a regular private file.")
+            blob = stream.read(16385)
+        if len(blob) > 16384:
+            raise OSError("Invalid protected private file size.")
+        try:
+            _, encoded = win32crypt.CryptUnprotectData(blob, None, None, None, DPAPI_UI_FORBIDDEN)
+        except pywintypes.error as exc:
+            raise OSError("Windows could not open the private file for this user.") from exc
+        return encoded.decode("utf-8")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
@@ -214,11 +245,14 @@ def save_credentials(key_id: str, encoded: str, *, user_data: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         info = path.parent.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & (0o077 if restricted_dir else 0o022):
+        if not stat.S_ISDIR(info.st_mode) or (
+            sys.platform != "win32"
+            and (info.st_uid != os.getuid() or info.st_mode & (0o077 if restricted_dir else 0o022))
+        ):
             raise CredentialError("The credential directory must be owned by this user and have private write permissions.")
         fd, temporary = tempfile.mkstemp(prefix=".credential-", dir=path.parent)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(content + "\n")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(protect_private_content(content + "\n"))
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)

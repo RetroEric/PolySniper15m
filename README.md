@@ -1,10 +1,25 @@
 # PolySniper15m
 
-PolySniper15m is a Unix-compatible browser-based trading terminal (macOS, Ubuntu, and Arch Linux) for the Polymarket US BTC and ETH 15-minute Up/Down rounds. It includes a $100 paper account, Scalping, Range Scalping, Late Trend, Snipe, funded automation, and a TradingView alert inbox.
+PolySniper15m is a browser-based trading terminal for the Polymarket US BTC and ETH 15-minute Up/Down rounds. It includes a $100 paper account, funded automation, and a TradingView alert inbox. Late Trend (Beta) and Snipe are available in both modes. Scalping and Range Scalping are Paper only. It runs on macOS, Ubuntu, Arch Linux, and Windows x64.
 
 PolySniper15m was formerly called Roundline. Existing installations use the same data directories, login, saved settings, environment variables, and relay configuration.
 
 See the [operating guide and readiness assessment](OPERATIONS.md) for release checks, monitoring, incident recovery and rollback. A successful demo verifies the local worker. Funded execution still needs independent verification.
+
+## Standalone Windows app
+
+On Windows x64, extract the `PolySniper15m-Windows-x64` CI artifact and double-click `PolySniper15m.exe`. The executable bundles Python and the built frontend. It opens the terminal in your default browser and serves it on a local IPv4 loopback port. Start by creating a PIN or password. Keep the console running while using the terminal and press **Ctrl+C** there to stop the worker.
+
+Double-click starts the offline demo with synthetic quotes and fills. For public market data and optional account connection, start `.\PolySniper15m.exe --live` from PowerShell. Funded automation still requires the existing explicit arming controls. Each mode has its own profile under `%LOCALAPPDATA%\Roundline` (`Desktop Demo` and `Desktop`). An explicit `--data-dir` should point to a private directory on a local NTFS volume, where first-time setup can create an atomic hard link for the login record. Windows protects the saved login and exchange key files with current-user DPAPI. Set up the login and re-enter account credentials when moving from another OS or Windows user profile. Keep the existing Windows profile directory when replacing the executable.
+
+To build from source on Windows x64, install PowerShell 7.4+, Node.js 24, and uv. From the repository root, run:
+
+```powershell
+pwsh -File scripts/build-windows.ps1
+uv run --locked --python 3.11 python scripts/smoke-desktop.py "$PWD/build/windows/output/PolySniper15m.exe"
+```
+
+The build writes `build/windows/output/PolySniper15m.exe`. The Windows CI job publishes the executable after its isolated smoke test passes. The executable is unsigned. Windows upgrades are done by stopping the app and replacing the executable. To reset a forgotten login, stop the worker and run the executable with `--set-login` and the same profile options you normally use.
 
 ## Start on macOS or Linux
 
@@ -57,31 +72,24 @@ When updating source, run `uv sync --locked --python 3.11` and `npm ci && npm ru
 
 For headless operation, supply **both** `ROUNDLINE_KEY_ID` and `ROUNDLINE_SECRET_KEY` in the worker environment, or connect through browser setup, which saves the key and reconnects at startup. For keys saved separately in Settings, pass `--key-id YOUR_KEY_ID` to connect automatically. Environment credentials take precedence and must match the requested key ID. Settings cannot replace environment-managed credentials. A `.env` file is not loaded automatically. For systemd, an administrator can provide a mode-600 `EnvironmentFile`; never put the secret in command arguments or the unit file. Keep the service's user, HOME, credential directory, and data directory consistent across restarts.
 
-An existing systemd installation can use this unit template, replacing all example paths and the user. Install uv where the service user can execute it, build the frontend, and set the login before starting the service:
+### Start on Linux at boot
 
-```ini
-[Unit]
-Description=PolySniper15m trading terminal
-After=network-online.target
-Wants=network-online.target
+The [systemd unit](scripts/polysniper15m.service) calls `run.sh` at boot and retries if the worker fails. Funded automation starts disarmed and Paper bots start paused.
 
-[Service]
-Type=simple
-User=roundline
-WorkingDirectory=/opt/roundline
-Environment=HOME=/home/roundline
-Environment=PATH=/home/roundline/.local/bin:/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=-/etc/roundline/roundline.env
-ExecStart=/opt/roundline/run.sh --data-dir /home/roundline/.local/share/roundline
-Restart=on-failure
-RestartSec=5
-UMask=0077
+On an existing deployment, first run `systemctl is-enabled polysniper15m.service` (or `roundline.service` for an installation using that name). Reuse the existing unit if present. Enable a disabled unit with `sudo systemctl enable <unit>` to start it at the next boot. Check `systemctl status <unit>` for the current process state.
 
-[Install]
-WantedBy=multi-user.target
+For a new service, adapt the template's user, `HOME`, `PATH`, checkout, data directory, and optional environment file to the host. Give the service user access to the checkout and instance data, install uv on its `PATH`, and build the frontend and set the login before starting the service. For an existing instance, carry over its credential configuration and any startup arguments, including proxy settings. Stop any foreground worker using the same ledger before the service starts.
+
+Install the adapted unit as `/etc/systemd/system/polysniper15m.service` and verify it on the host:
+
+```sh
+sudo systemd-analyze verify /etc/systemd/system/polysniper15m.service
+sudo systemctl daemon-reload
+sudo systemctl enable polysniper15m.service
+systemctl is-enabled polysniper15m.service
 ```
 
-Save as `/etc/systemd/system/roundline.service`, then use `sudo systemctl daemon-reload` and `sudo systemctl enable --now roundline`. Inspect `journalctl -u roundline`. Service installation is optional; foreground startup works on other Unix systems without systemd. For remote browser access, use the HTTPS LAN or reverse-proxy configuration below. Keep the default loopback bind behind the proxy.
+After boot, check `systemctl is-active polysniper15m.service` and `journalctl -b -u polysniper15m.service`. On the default loopback port, `curl -i http://127.0.0.1:8787/healthz` should return HTTP 204. For remote browser access through a reverse proxy, keep the worker on loopback and use the HTTPS configuration below. Foreground startup also works on systems without systemd.
 
 ### Status & Account
 
@@ -96,7 +104,7 @@ Use **Positions** to jump to open holdings. Mint indicates a gain and pink indic
 
 Expired positions show why settlement is pending in **Positions & exits** and **Status & Account**. Paper and Funded both retry automatically. Use **Settings → Retry expired positions** to queue another settlement check in the selected mode, including for hidden positions. A round can be waiting on a final order state, a published payout, or funded account verification. In Funded mode, the account activity must match the journal's position and trade totals and verify the settlement amount before PolySniper15m closes the journal position.
 
-Set `COINGECKO_DEMO_API_KEY` or `COINGECKO_PRO_API_KEY` in the PolySniper15m worker environment to enable Fear & Greed. In **Strategy signals**, the optional Fear & Greed filter blocks automated UP buys at or below a configurable cutoff (15 by default). Paper and Funded settings save separately and default off. Observe mode in either account records the index and a 15-second flat-or-down reference trend for actual strategy trades without blocking them; grouped exit results are descriptive, not a counterfactual replay. When blocking is enabled, UP buys pause if the feed is unavailable or more than 24 hours old. Existing orders are not cancelled and exits remain available. CoinGecko is polled at most once every 12 hours, including after failures and restarts. This filter is experimental and has not been shown to improve returns. Set `CRYPTOPANIC_AUTH_TOKEN` and, when needed, `CRYPTOPANIC_API_PLAN` (`developer` by default, `growth`, or `enterprise`) to enable headlines. Headlines refresh every five minutes when the configured plan allows it. The published NYSE core calendar in this build covers 2026–2028. The Federal Reserve Bank holiday calendar covers 2026–2030.
+Set `COINGECKO_DEMO_API_KEY` or `COINGECKO_PRO_API_KEY` in the PolySniper15m worker environment to display the Fear & Greed index on **Status & Account**. The index is informational and has no effect on entries. Set `CRYPTOPANIC_AUTH_TOKEN` and, when needed, `CRYPTOPANIC_API_PLAN` (`developer` by default, `growth`, or `enterprise`) to enable headlines. Headlines refresh every five minutes when the configured plan allows it. The published NYSE core calendar in this build covers 2026–2028. The Federal Reserve Bank holiday calendar covers 2026–2030.
 
 ### Manual desk
 
@@ -114,7 +122,7 @@ The **Funded preset** sets the same 95¢ limit, 99¢ cashout and 20¢ rug guard 
 
 **Paper test preset · buy limit 95¢ → cashout 99¢** switches to Paper and sets a 95¢ buy limit, 99¢ cashout, and 20¢ rug guard. It does not submit an order: select the outcome and click a buy amount. The paper matcher conservatively requires a later offer below a resting buy limit before assuming a maker fill; touching 95¢ alone does not establish a queue fill. This exercises execution behavior, not profitability. Live-data Paper still needs market data; `--demo` uses synthetic quotes.
 
-Funded orders require the existing account connection and funded-entry arming, plus **Enable one-click real-money orders for this desk**. The checkbox resets on reload or account-mode changes. Each click obtains a short-lived preview and consumes its approval token once; the UI disables repeat submissions while awaiting a result and never automatically retries an order request. Login, CSRF, fresh-book validation, balance checks, per-buy and exposure limits, daily-loss limits, and unresolved-order reconciliation remain in force. No funded order is sent by selecting the Paper preset.
+Funded orders require the existing account connection and funded-entry arming, plus **Enable one-click real-money orders for this desk**. The checkbox resets on reload or account-mode changes. The desk disables buy presets above either the per-buy ceiling or the remaining daily risk budget. Each click obtains a short-lived preview and consumes its approval token once; the UI disables repeat submissions while awaiting a result and never automatically retries an order request. Login, CSRF, fresh-book validation, balance checks, per-buy and exposure limits, daily-loss limits, and unresolved-order reconciliation remain in force. No funded order is sent by selecting the Paper preset.
 
 ### Download a Codex research snapshot
 
@@ -216,20 +224,6 @@ PolySniper15m attempts to cash out managed Paper and Funded positions when their
 
 After a partial Late Trend cash-out, both modes can retry the remaining holding as soon as one second after local submission. The previous order must have expired or been canceled, and a newer book must show a qualifying bid. Paper excludes depth already consumed. Funded checks the account and open orders again before each attempt. A zero fill keeps the usual five-second delay. Another bid or fill is never guaranteed.
 
-### Pause during market chaos
-
-This setting is on by default in Paper and Funded and can be changed independently under **Strategy signals**. Only NYSE (XNYS), Tokyo (XTKS) and London (XLON) trigger entry pauses. The following times use each exchange’s local clock on normal full trading days.
-
-| Venue | Opening pause | Closing pause |
-| --- | --- | --- |
-| NYSE | 09:15 to 10:00 | 15:45 to 16:15 |
-| Tokyo | 08:45 to 09:30 | 15:15 to 15:45 |
-| London | 07:45 to 08:30 | 16:15 to 16:45 |
-
-The rule skips one 15-minute round going into each auction, two rounds for opening price discovery and one after the close. These are precautionary windows, not measured peaks in BTC or ETH losses. Automated buy orders expire by the next pause start. Manual trading and position exits remain available. At the scheduled end, the pause continues while each consecutive five-second reference close range is at least 8 basis points of its low. A quiet or incomplete window ends the extension. Adjacent pauses have no gap. Late Trend’s historical timing comparisons still use the broader calendar.
-
-The installed [Exchange Calendars](https://pypi.org/project/exchange-calendars/) package supplies the schedules, including its recorded holidays, early closes, and daylight-saving changes. Venues and dates without calendar coverage do not generate pause windows. Intraday breaks and unscheduled halts are outside this feature.
-
 ### Volatility cash-out
 
 In **Paper → Positions & exits → Paper volatility cash-out**, check **Enable paper volatility cash-out** and save. The supervisor covers existing and future PolySniper15m-managed BTC and ETH positions in the 15-minute markets and any remaining 5-minute holdings. Paper settings save across worker restarts. Paper and Funded start off independently.
@@ -250,7 +244,11 @@ The 99¢ cash-out, configured full exits, and Late Trend rug cash-out keep prior
 
 In **Funded → Positions & exits**, enabling the supervisor requires a verified account, armed funded entries, and explicit confirmation. It uses the signed holdings and working-order checks on every attempt. Pausing entries blocks this supervisor. The funded setting resets to off on worker restart. The positions panel shows monitoring, triggered, blocked, or awaiting reconciliation. **Orders** records the spike ratio, adverse move, confirmations, bid, requested and filled quantity, and final order state. **Activity** records triggers, blocks, and reconciliation outcomes, and the **Blotter** shows realized P&L after fees.
 
-Select **Paper** or **Funded**, then open **Settings → Connections & limits**. Enter a positive daily loss limit and choose **Save limit**. Each mode defaults to $10 and saves its own limit across restarts. The limit applies immediately to new buys. PolySniper15m counts the current Eastern-time day's realized P&L plus losses on open positions. The daily loss check leaves exits available.
+Select **Paper** or **Funded**, then open **Settings → Connections & limits**. Enter a positive daily loss limit and choose **Save limit**. Each mode defaults to $10 and saves its own limit across restarts. The limit applies to manual and automated buys in that mode. The worker blocks new buys when the current Eastern-time day's realized P&L plus losses on open positions reaches the limit. Exits stay available.
+
+**Daily risk remaining** in Strategy signals and Settings also accounts for what a new buy could cost. The worker subtracts the decline from today’s highest realized net P&L (starting at zero), the cost of all open positions, and the unfilled portion of pending buys including a fee reserve. For example, a $10 limit with $3 of drawdown and $6.53 in open and reserved costs leaves $0.47. A buy must fit in full after sizing and contract rounding. The display rounds down to cents. Other limits can reduce the permitted size further. Resetting displayed P&L leaves the calculation intact. At midnight ET, realized drawdown resets. Open costs and pending buys still count.
+
+The worker checks the proposed cost again before signing a funded buy. If a working limit buy exceeds the daily budget, per-buy ceiling, exposure cap or funded allocation, Paper cancels the remainder before matching and Funded requests cancellation during maintenance. Filled costs count toward the original order’s per-buy ceiling. Funded reservations remain until reconciliation confirms the outcome. A fill can arrive during cancellation, so the limit cannot guarantee a maximum loss.
 
 In **Paper**, choose **Edit paper equity** next to the blotter tabs. Enter a dollar amount and choose **Save equity**. PolySniper15m adjusts paper cash using current open-position marks and records the change in Activity. Trade P&L continues to come from fills and settlements.
 
@@ -259,6 +257,11 @@ The paper bot switches start paused. Scalping and Range Scalping use up to $3 pe
 Set **Maximum spread** in **Paper → Strategy signals** to allow a bid–ask spread of 1¢ to 5¢ per contract. New Paper accounts start at 3¢. Changes save independently of the strategy switches and persist across restarts.
 
 Paper Scalping requires the estimated net gain at the target to cover a loss at one tick below the hard stop, including estimated sell fees on both outcomes. Losses can exceed that estimate. A working Scalping bid is canceled if five-second index momentum turns against the trade. The simulator waits for a fresh five-second reading before filling the bid.
+
+- Scalping bids **85–97¢** when the reference price moves in the same direction over 5 and 15 seconds and recent contract midpoints confirm the move. Each maker-only limit expires after at most 12 seconds. The bot checks displayed bid liquidity, the Paper spread limit and at least 60 seconds before round close. An entry must offer at least 1¢ of estimated net upside per contract under conservative fee assumptions.
+- Scalping targets **98¢** for entries through 95¢ and **99¢** for entries from 96¢ up. Its timed exit can trigger 25 seconds before close.
+- Range Scalping places an eight-second maker bid at **25–45¢** when the reference price has crossed the round threshold within a choppy 30-second window and the chosen contract has bounced from near its recent low. It needs more than 90 seconds before round close. It targets one tick below the prior 30-second contract midpoint median, capped at **55¢**, and requires at least **8¢** of gross upside. It attempts to exit after 45 seconds in the position or 40 seconds before round close, whichever comes first.
+- Scalping and Range Scalping use the profit target as the minimum sell price for a take-profit IOC. A regular stop is 5¢ below the entry limit and requires at least eight seconds after the first observed fill and at least three seconds of adverse bid quotes. A further 4¢ drop below the stop can trigger immediately.
 
 ### Snipe
 
@@ -274,12 +277,12 @@ In **Funded → Set up funded automation → Experimental features**, select a s
 - **Range check for every Paper and Funded Snipe buy**, including adds and retries. Snipe needs 121 consecutive one-second index closes ending no more than five seconds ago. The two minutes can span the round open. Missing, invalid or future-dated data delays entry. When absolute net movement is at most 25% of total absolute movement, the market is ranging. UP requires the price to beat below the mean by more than one population standard deviation. DOWN requires it above the mean by more than that amount. A flat index exactly at the target blocks both sides. Trends and transitions skip the distance test. A later quote can qualify in the same round. The check never prevents an exit.
   - The window and distance are heuristics. The rule can skip winners or delay a buy into a worse price. New order exports include the last successful range check under `snipe_range` with the window end, regime, efficiency, mean, deviation and price to beat. Older exports lack those fields.
 - Snipe buys with an immediate-or-cancel order capped at the current offer and targets **85¢**. A qualifying offer must leave at least **5¢ of estimated profit per contract after fees** at that target. An entry near 65¢ has about 20¢ of upside before fees. Standard Paper uses up to $3 and Funded uses the session budget. Both modes can try one more entry on a fresh signal in the same open round after a canceled or expired order with zero fills. Funded rechecks the quote after any request throttling, immediately before signing. A cheaper offer still needs a qualifying midpoint, spread and minimum executable depth. A locally blocked attempt counts toward the session limit. New trade-context exports use `dispatch_block` to identify missed deadlines, rate limits, Snipe quote failures and other local checks.
-- **Snipe risk budget remaining** starts with the mode's daily loss limit. Snipe subtracts the decline from today's highest realized P&L (starting at zero), the cost of all open holdings including expired positions, and remaining buy reservations. A $20 limit, a $6 decline and $11 committed leave up to $3 including entry fees. Snipe reduces the buy to fit, skips a reduced order below one contract, and checks again before submission. Funded Snipe counts the pending buy once and blocks it before signing if committed risk now exceeds the applicable limit. The peak resets at midnight ET. Resetting the P&L display has no effect. Other limits still apply. This check only restricts new Snipe buys and cannot guarantee an account loss ceiling.
+- Snipe reduces its budget to fit the remaining daily risk and skips a reduced order below one contract. **Snipe risk budget remaining** appears separately when the scale-in test imposes a tighter cap. Funded Snipe rechecks that cap before signing and counts the pending buy once.
 - **Snipe recovery sizing** is optional in both modes. It starts off. With a $3 ceiling it starts at $1.50. It tracks each asset’s decline from its highest realized Snipe P&L since midnight New York time, starting at zero. This includes earlier Snipe trades that day and partial exits after fees. A gain reduces the deficit. Unrelated strategies and the display reset have no effect.
   - The next entry aims to earn the half-budget target profit plus the deficit at 85¢. The calculation allows for rounded fees and contract steps. Sizing stops at the normal budget, including any lower risk allowance. A capped win may cover only part of a loss. A losing streak can increase drawdown. Cash, exposure and daily checks still apply.
   - New entries use a bid stop 5¢ below the quoted ask, rounded up to the tick. The estimated net target gain must be at least 1.5 times the modeled loss on a sale two ticks below that stop. This would break even at 40% wins **only** for uniform outcomes at exactly that ratio. Actual sizes vary. Gaps, partial fills, reversals and missed stops can cause much larger losses, up to the entire position cost.
   - The stop stays with the position when the test is switched off. Runner and scale-in tests are mutually exclusive with recovery. The Paper Hypervisor may further limit entry but cannot add to or reopen a recovery trade. Paper order exports include the sizing inputs and modeled results under `snipe_recovery`.
-- **Snipe after-fee filter** starts off under **Paper → Strategy signals**. It checks every BTC and ETH Snipe buy, including adds. The remaining offers at or below the limit must cover the full order. The estimated settlement value must exceed the average purchase price plus rounded entry fees by at least 1¢ per contract. Snipe can retry the check on a later quote. The Paper switch persists across restarts.
+- **Snipe after-fee filter** starts off under **Paper → Strategy signals**. It checks every BTC and ETH Snipe buy, including adds. The remaining offers at or below the limit must cover the full order. The estimated settlement value must exceed the average purchase price plus rounded entry fees by at least 1¢ per contract. Funded Snipe uses the higher of the local fee estimate and the venue preview fee. Snipe can retry the check on a later quote. The Paper switch persists across restarts.
   - The estimate gives equal weight to the book midpoint and the Late Trend index model, which uses distance to the target, time left and recent volatility. A missing target, stale index or insufficient price history blocks entry. The model can be wrong. The chance of winning at settlement differs from the chance of reaching the 85¢ target. The existing 5¢ net target check still applies. Filtered Paper buys include the probability, fee-inclusive break-even and difference under `snipe_edge` in the trade export.
 - **Snipe trend filter** is off by default. Enable it under **Paper → Strategy signals** to require a 30-second index trend in the trade direction for BTC and ETH buys, including adds. The filter requires 31 consecutive in-round one-second closes, the latest at most five seconds old and strictly on the chosen side of the price to beat. Absolute net movement must be at least 55% of total absolute movement, with flat windows rejected. This can delay or skip winners as well as losers. The filter leaves sizing and exits unchanged.
   - To isolate the effect, leave runner and scale-in off and replay the same period with `--study snipe-chop`. Compare net after fees and maximum drawdown against baseline across all scored rounds. Paper orders in the trade-context export carry `snipe_trend` for new Snipe buys. Older orders lack this field.
@@ -293,13 +296,13 @@ In **Funded → Set up funded automation → Experimental features**, select a s
 - Funded reversals and continued-decline sells recheck the signal, bid depth, size and original dispatch deadline immediately before signing. If the signal expires during account checks or the worker confirms a local deadline block, it can evaluate a fresh sale after the old deadline and at least one second after drafting. It verifies the account again. Exchange cooldowns, uncertain outcomes and sent orders keep their usual safeguards. A new evaluation does not guarantee a fill.
 - Sell limits round up to the market tick. The bot can retry a partial fill when the remaining size, signal, and bid depth still qualify. Any position still open at the end of its round goes through settlement. Independently enabled risk controls and position exit rules can also close a Snipe position.
 
-### Late Trend
+### Late Trend (Beta)
 
-**Funded Late Trend risk budget remaining** deducts the decline from today’s highest realized net P&L (starting at zero), all open basis including expired holdings, and outstanding buy reservations from your daily loss limit. A $10 limit with $3 of drawdown and $6.53 of unresolved cost leaves at most $0.47 before other reservations. The worker skips a buy if the full proposed reserve would exceed that amount and rechecks before signing. This additional check leaves exits available. Resetting displayed P&L does not restore the allowance. Daily realized figures reset at midnight ET and open costs still count. The check cannot guarantee a maximum loss.
+Late Trend skips any buy whose proposed cost including fees exceeds the shared daily risk remaining. Paper and Funded each enforce their own limit. This check also applies during Paper replay, so replay results can differ from earlier versions.
 
-In **Paper → Strategy signals**, save the **Late Trend size** and enable **Late Trend**. New Paper accounts start at **3% of paper cash**. In **Funded → Set up funded automation**, select **Late Trend** to set a percentage of freshly checked USD buying power for that session. The session's dollar maximum, the app's per-buy and exposure caps, and the daily loss limit apply in their respective modes. When buying power or exposure headroom falls below the sized order's cost including the fee reserve, the strategy skips the entry and can retry while the signal still qualifies.
+In **Paper → Strategy signals**, save the **Late Trend size** and enable **Late Trend**. New Paper accounts start at **5% of available paper cash** after working buy reservations. In **Funded → Set up funded automation**, select **Late Trend** to set a percentage of freshly checked USD buying power for that session. The session's dollar maximum, the app's per-buy and exposure caps, and the daily loss limit apply in their respective modes. When buying power or exposure headroom falls below the sized order's cost including the fee reserve, the strategy skips the entry and can retry while the signal still qualifies.
 
-- For **15-minute rounds**, set **Late Trend start** in Paper Strategy signals or during funded setup. Manual timing defaults to **08:30 elapsed** and accepts **00:00 through 11:49**. Select **Auto-adjust start** to use **06:30 elapsed** by default and learn starts from **05:00 to 11:00**, in 30-second steps. Paper and Funded remember their own settings. The entry window closes at **3:00 remaining**. With the default start and uninterrupted confirmation, the earliest entry is **08:40 elapsed**.
+- For **15-minute rounds**, set **Late Trend start** in Paper Strategy signals or during funded setup. Manual timing defaults to **08:00 elapsed** and accepts **00:00 through 11:49**. Select **Auto-adjust start** to use **06:30 elapsed** by default and learn starts from **05:00 to 11:00**, in 30-second steps. Paper and Funded remember their own settings. The entry window closes at **3:00 remaining**. With the default start and uninterrupted confirmation, the earliest entry is **08:10 elapsed**.
 - Auto picks one start per BTC or ETH round using momentum, volatility, distance to the price to beat, and equity-market session timing. It learns from simulated entries at observed quotes with estimated fees and exchange settlement outcomes. These simulations use the baseline forecast and confirmation streak regardless of the Paper and Funded momentum switches. A new installation starts collecting observations as rounds run. Auto uses **06:30** when the current inputs or comparable settled rounds are insufficient, or when the alternatives show insufficient improvement over the default.
 - The same side needs an aligned index trend and an estimated win chance **above the threshold at each sample for 10 continuous seconds**. The threshold is **80%** with **5:00 or more** remaining and falls linearly to **77.5% at 4:00** and **75% at the 3:00 cutoff**. A break in trend alignment, a reading at or below its threshold, or a gap of more than three seconds between valid readings restarts the count. An offer of **98¢ or less** can qualify when the estimate also exceeds the offer plus estimated fees. PolySniper15m rechecks the current threshold, trend, quote freshness, and offer plus estimated fees at submission. Funded requires positive estimated settlement edge using the greater of the rounded local entry fee and the venue preview fee, even with the optional BTC 1¢ filter off. This estimate excludes exit costs and cannot guarantee a profit.
 - When several new one-second index closes arrive together, the worker checks each in time order against the book and threshold at receipt. A brief break in trend, confidence or required momentum restarts confirmation at receipt. The batch cannot add extra seconds to the streak. A future-dated index close interrupts confirmation.
@@ -333,15 +336,17 @@ Keys saved from browser setup reconnect at worker startup so PolySniper15m can r
 
 In **Settings → Connections & limits**, set the Funded per-buy ceiling up to $50 including fees. The account ceiling defaults to $10. The automation form starts at $2 or less. Funded aggregate exposure is capped at the larger of $15 or the saved per-buy ceiling, so a single larger order can fit when enough headroom is available. The funded allocation (default $100), exchange buying power, and daily loss limit still apply. A funded session can use up to its armed budget, bounded by the current per-buy ceiling. Funds and settlement remain at Polymarket US.
 
-The Funded blotter displays the connected USD balance. If the exchange response supplies only buying power, the blotter labels that amount accordingly. A local daily P&L display reset preserves the blotter and the full-day loss calculation.
+The Funded blotter displays the connected USD balance. The worker refreshes the balance and buying power every five minutes while connected, even with automation off or the browser closed. The terminal and status history share the signed read. A failed refresh leaves the last reading in place. A newer private-stream or order check takes precedence over an older response. **Settings → Refresh funded balance** remains available. If the exchange response supplies only buying power, the blotter labels that amount accordingly. A local daily P&L display reset preserves the blotter and the full-day loss calculation.
 
 Use PolySniper15m for the rounds it manages. It compares the exchange position and working orders against its journal before sending a funded order. Trading the same round through another client can prevent an exit until the account is reconciled. **Pause entries** requests cancellation of app-managed entry orders and leaves enabled exits active. If a submission loses its exchange ID, PolySniper15m searches signed open orders and trade activity in that market, then checks a unique candidate against the exchange order record. Uncertain orders stay visible at the top of **Orders**, where **Reconcile** also accepts a matching exchange order ID. If the result remains uncertain, the order retains its existing risk reservation. [Order idempotency](https://docs.polymarket.us/api-reference/orders/overview#idempotency-and-ambiguous-retries)
 
 ## Unattended funded entries
 
-Without a saved schedule, Funded setup opens with **Late Trend only**, **BTC and ETH 15m**, **unlimited order attempts** and **unlimited session time**. The initial maximum per buy is the lowest of $2, your configured ceiling and any smaller remembered amount. Late Trend starts at 2% of buying power or a lower remembered percentage. Reopening setup clears consent. Review both markets before authorizing real-money entries.
+Funded automation offers **Late Trend (Beta)** and **Snipe**. The worker still reconciles earlier Scalping and Range Scalping orders, requests cancellation of outstanding entry limits and manages exits on remaining holdings. If a saved schedule contains a retired strategy, review and save or clear the schedule before using setup. The worker leaves the original preset intact until you save.
 
-Fresh Late Trend setup uses 08:30 elapsed, a 3¢ spread limit, confidence-based sizing, rug cash-out, slow reversal and the Hypervisor entry cap with a $100 sizing reference. The BTC edge filter, auto-adjusted timing, momentum, 80–90¢ offer test and partial hedge start off. Saved timing, spread and remembered sizing and exit choices take precedence. Other strategy combinations and saved schedules start with BTC only, a 2¢ spread unless saved, and the Hypervisor cap off. A saved schedule selects its own strategies.
+Without a saved schedule, Funded setup opens with **Late Trend only**, **BTC and ETH 15m**, **unlimited order attempts** and **unlimited session time**. The initial maximum per buy is the lowest of $2, your configured ceiling and any smaller remembered amount. Late Trend starts at 5% of buying power or a lower remembered percentage. Reopening setup clears consent. Review both markets before authorizing real-money entries.
+
+Fresh Late Trend setup uses 08:00 elapsed, a 3¢ spread limit, confidence-based sizing, rug cash-out, slow reversal and the Hypervisor entry cap with a $100 sizing reference. The BTC edge filter, auto-adjusted timing, momentum, 80–90¢ offer test and partial hedge start off. Saved timing, spread and remembered sizing and exit choices take precedence. Other strategy combinations and saved schedules start with BTC only, a 2¢ spread unless saved, and the Hypervisor cap off. A saved schedule selects its own strategies.
 
 In the [December comparison](research/late-trend-20261216.md#funded-setup-default-december-19), Late Trend lost less per dollar deployed than Snipe in Funded. Both lost money overall. The default does not establish profitability.
 
@@ -353,19 +358,13 @@ Once armed, the worker can submit funded orders with the browser closed. Keep th
 
 **Maximum spread** applies to every automated entry in the funded session. It accepts 1¢ to 5¢. With **BTC 15m** and **Late Trend** selected, the optional **Require at least 1¢ of estimated after-fee edge** check starts off. It compares the current win estimate with the approved price limit plus entry fees and requires displayed depth for the proposed order. PolySniper15m rechecks the spread and applicable edge conditions after the venue preview. **Orders** shows the spread limit and the estimated edge on submissions that used the check. The fee estimate uses the greater of PolySniper15m's standard taker fee estimate before rebates and any fee shown in the venue preview. [Polymarket US fee schedule](https://docs.polymarket.us/fees)
 
-When a maker bid is outside the entry band, the strategy shows its current quote and keeps checking while the signal is valid. The quote check uses zero order attempts.
-
 If the private stream updates buying power during a signed balance request, the worker keeps the stream update. Conflicting buying power blocks arming or skips the current entry check without using an order attempt. An active session can check again on a later scan.
 
-Immediately before signing, the worker rechecks funded buys against current local limits and the latest received buying power. A pending buy counts once against allocation and exposure, including for Snipe scale-ins. Automated entries must still pass the enabled filters and Hypervisor cap. Maker orders also need the original signal, quote and exit settings to remain valid. An automated order rejected at this stage counts as an attempt. A local rejection releases its reservation. An uncertain exchange outcome keeps it reserved.
+Immediately before signing, the worker rechecks funded buys against current local limits and the latest received buying power. A pending buy counts once against allocation and exposure, including for Snipe scale-ins. Automated entries must still pass the enabled filters and Hypervisor cap. An automated order rejected at this stage counts as an attempt. A local rejection releases its reservation. An uncertain exchange outcome keeps it reserved.
 
-- Scalping bids **85–97¢** when the reference price moves in the same direction over 5 and 15 seconds and recent contract midpoints confirm the move. Each maker-only limit expires after at most 12 seconds. The bot checks displayed bid liquidity, the session's maximum spread, at least 60 seconds before round close, signed buying power, and the exchange preview. An entry must offer at least 1¢ of estimated net upside per contract under conservative fee assumptions.
-- Scalping targets **98¢** for entries through 95¢ and **99¢** for entries from 96¢ up. Its timed exit can trigger 25 seconds before close.
-- Range Scalping places an eight-second maker bid at **25–45¢** when the reference price has crossed the round threshold within a choppy 30-second window and the chosen contract has bounced from near its recent low. It needs more than 90 seconds before round close. It targets one tick below the prior 30-second contract midpoint median, capped at **55¢**, and requires at least **8¢** of gross upside. It attempts to exit after 45 seconds in the position or 40 seconds before round close, whichever comes first.
-- Scalping and Range Scalping use the profit target as the minimum sell price for a take-profit IOC. A regular stop is 5¢ below the entry limit and requires at least eight seconds after the first observed fill and at least three seconds of adverse bid quotes. A further 4¢ drop below the stop can trigger immediately.
-- The **Hold** column and CSV field show app-observed seconds from the first recorded buy fill for new positions. Actual exchange fill times can precede the observed timestamps.
+The **Hold** column and CSV field show app-observed seconds from the first recorded buy fill for new positions. Actual exchange fill times can precede the observed timestamps.
 
-The session stops at its duration or order limit, at the daily loss threshold, if funded entries are paused, or when a funded submission becomes uncertain. Stopping the session requests cancellation of eligible working automated entries. Already enabled exits remain active when the session stops, subject to the normal feed and reconciliation requirements. The funded session indicator remains visible while viewing Paper. [Maker-only order behavior](https://docs.polymarket.us/api-reference/orders/overview#yes-book-limit-orders)
+The session stops at its duration or order limit, at the daily loss threshold, if funded entries are paused, or when a funded submission becomes uncertain. Stopping the session requests cancellation of eligible working automated entries. Already enabled exits remain active when the session stops, subject to the normal feed and reconciliation requirements. The funded session indicator remains visible while viewing Paper.
 
 ## TradingView alert inbox
 
@@ -522,7 +521,7 @@ Add `--compare-exits` to the edge-study replay command to compare default exits,
 - `late-trend-edge` compares the existing 1¢ fee-adjusted edge and full displayed size check with baseline entries at the same fixed budget. The research implementation runs separately on BTC and ETH and reports Brier scores for both the forecast and decision-time midpoint on a common pool of paired observations.
 - `schedule` compares the default Eastern-time Late Trend and Snipe schedule with each strategy independently and with no trade. Run this study after evaluating the individual strategies.
 
-Record the budget, spread, Late Trend start, exit toggles and session pause before examining the holdout. Replay uses Paper execution rules and one- or three-second simulated latency. Use `--holdout-end` as the exclusive New York date and continue capture afterward until all evaluated rounds have published payouts. Gzip files are published on UTC date rollover or graceful stop. Each report fingerprints its source, settings and input files. Use fresh output directories and keep raw captures and reports outside version control.
+Record the budget, spread, Late Trend start and exit toggles before examining the holdout. Replay uses Paper execution rules and one- or three-second simulated latency. Use `--holdout-end` as the exclusive New York date and continue capture afterward until all evaluated rounds have published payouts. Gzip files are published on UTC date rollover or graceful stop. Each report fingerprints its source, settings and input files. Use fresh output directories and keep raw captures and reports outside version control.
 
 The new comparisons require at least 30 scored date buckets and 95% window and aligned-depth coverage. They require complete settlement and simulated reconciliation, positive net before rebates, a positive lower 95% bound on paired daily improvement, improvement after dropping the two strongest rounds, and no deterioration in drawdown or worst day in either execution scenario. A passing holdout still requires a forward Paper or shadow run and operator review before any funded trial.
 
@@ -554,8 +553,16 @@ The report cannot discover unrelated markets absent from both groups. Exchange r
 
 ## Daily strategy schedule
 
-In Paper, open **Daily schedule**, check **Daily entry schedule (ET)** and save. Then enable the individual bots. In Funded, open **Funded schedule** beside the entry controls. Enable the schedule and choose **Save for funded setup**. The saved times and matching strategies appear in the next automation setup for review. Changes inside setup apply only to that session. The default times give Late Trend the 8:15 AM to 4:30 PM window and Snipe the 4:30 PM to 8:15 AM window, in New York local time.
+In Paper, open **Daily schedule & off-hours**, check **Daily entry schedule (ET)** and save. Then enable the individual bots. In Funded, open **Funded schedule** beside the entry controls. Enable the schedule and choose **Save for funded setup**. The saved times and matching strategies appear in the next automation setup for review. Changes inside setup apply only to that session. The default times give Late Trend the 8:15 AM to 4:30 PM window and Snipe the 4:30 PM to 8:15 AM window, in New York local time.
 
-Set two to four distinct start times. Each strategy owns the window from its start until the next start, including overnight. Blank times exclude a strategy. A paused bot leaves its window idle. Turning scheduling off restores normal operation for all enabled strategies.
+In Paper, set two to four distinct start times. In Funded, set one start each for Late Trend and Snipe. Each strategy owns the window from its start until the next start, including overnight. Blank times exclude a strategy. A paused bot leaves its window idle. Turning off the daily entry schedule lets each enabled strategy scan throughout the day.
 
 Only new strategy entries follow the schedule. Positions retain their exit rules. Existing round restrictions and session limits still apply. Paper saves its schedule across restarts with bots paused. The funded preset survives restarts. Each active schedule ends with its session and never rearms it.
+
+### Off-hours sizing
+
+In **Paper → Strategy signals → Daily schedule & off-hours** or **Funded → Funded schedule**, enable **Off-hours sizing (ET)** and save. It starts off and works independently of the daily strategy schedule. In Funded setup, review the saved values or change them for that session before authorizing it.
+
+The default window runs from **9 PM until 9 AM New York time** every day. The start is inclusive and the end is exclusive. You can also set a daytime window. Choose **50%** (default), **25%** or **Custom** (0.01% through 100%, up to two decimal places). This is the share of the normal automated buy budget. A $2 budget becomes $1 at 50%, or $0.50 at 25%. For Late Trend the percentage applies after the balance and dollar ceilings and before confidence sizing. The same reduction applies to a separate Hypervisor sizing reference. The worker rounds budgets down to cents and skips amounts below the market minimum.
+
+Daily limits, spread checks, trading windows and position protections remain in force. An entry awaiting submission cannot carry the higher budget into off-hours. Manual trades and exits are unaffected.

@@ -171,7 +171,6 @@ def main():
     replay_parser.add_argument("--late-start", type=int, default=Profile.late_start, help="Seconds elapsed")
     replay_parser.add_argument("--rug-exit", action="store_true")
     replay_parser.add_argument("--slow-exit", action="store_true")
-    replay_parser.add_argument("--session-pause", action=argparse.BooleanOptionalAction, default=True)
     for name in ("market", "combined", "session"):
         replay_parser.add_argument(f"--{name}-limit", type=positive, required=True, help="Dollar limit")
     report_parser = commands.add_parser("summarize", help="Read the deterministic report with optional local notes")
@@ -192,7 +191,7 @@ def main():
                     and 0 <= args.late_start <= MAX_LATE_TREND_START):
                 raise ValueError("Budget, spread, or Late Trend start is outside supported bounds")
             profile = Profile(args.study, args.fixed_budget, args.spread, args.late_start,
-                              args.rug_exit, args.slow_exit, args.session_pause, smollm_model=args.smollm_model)
+                              args.rug_exit, args.slow_exit, smollm_model=args.smollm_model)
             if args.study == "late-trend" and profile != Profile():
                 raise ValueError("Use the fixed-budget settings with a new study profile")
             limits = Limits(args.market_limit, args.combined_limit, args.session_limit)

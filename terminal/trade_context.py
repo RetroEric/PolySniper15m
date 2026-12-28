@@ -19,14 +19,14 @@ from .venue import num
 EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds "
         "late_trend_rug_test late_trend_slow_reversal")
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
-         "submitted_at journaled_at send_by acknowledged_at dispatch_block snipe_budget snipe_stage snipe_trend "
+         "submitted_at journaled_at send_by acknowledged_at dispatch_block off_hours_percent snipe_budget snipe_stage snipe_trend "
          "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band trigger_book_time cash_out_depth")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
             "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal late_trend_momentum "
             "late_trend_hedge late_trend_offer_band hypervisor_cap hypervisor_enabled hypervisor_reference_balance "
-            "pause_during_market_chaos "
+            "off_hours off_hours_percent "
             "snipe_runner snipe_scale snipe_trend snipe_recovery snipe_edge_filter knn_margin")
 
 
@@ -64,7 +64,7 @@ def diagnostic(sample):
     for mode, data in sample["modes"].items():
         row = select(data, "halted positions active_orders uncertain_orders closed_trades wins per_buy_limit exposure_limit")
         row["metrics"] = select(data["metrics"], "realized day exposure reserved daily_loss_limit daily_loss_reached "
-                                "snipe_risk_remaining")
+                                "daily_risk_committed daily_risk_remaining snipe_risk_remaining")
         if "settings" in data:
             row["settings"] = select(data["settings"], SETTINGS)
         elif mode == "paper":

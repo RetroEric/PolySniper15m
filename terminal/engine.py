@@ -18,12 +18,13 @@ from itertools import pairwise
 from pathlib import Path
 from statistics import median
 
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
 from . import (
     hypervisor,
     knn_exit,
     late_trend,
     late_trend_timing,
-    stock_sessions,
     volatility,
 )
 from .status_context import ET
@@ -78,7 +79,7 @@ HOURLY_LATE_TREND = "late_trend_hourly"
 HOURLY_CASH_OUT = "1h Late Trend 45¢ cash-out"
 HOURLY_EXIT_BID = D(".45")
 LATE_TREND_MINUTES, LATE_TREND_CLOSE_BUFFER = 15, 180
-DEFAULT_LATE_TREND_START = 510
+DEFAULT_LATE_TREND_START = 480
 DEFAULT_LATE_TREND_SPREAD = D(".03")
 LATE_TREND_MAX_PRICE = D(".98")
 LATE_TREND_OFFER_LOW, LATE_TREND_OFFER_HIGH = D(".80"), D(".90")
@@ -91,10 +92,10 @@ MAX_LATE_TREND_START = LATE_TREND_MINUTES * 60 - LATE_TREND_CLOSE_BUFFER - LATE_
 RUG_LOOKBACK, RUG_CONFIRM = 10, 3
 RUG_MIN_INDEX_MOVE, RUG_NOISE_MULTIPLE = .0005, 5
 RUG_BID_DROP = D(".10")
-DEFAULT_FUNDED_LATE_TREND_PERCENT = D("2")
+DEFAULT_LATE_TREND_PERCENT = D("5")
 DEFAULT_FUNDED_LATE_TREND_BUDGET = D("2")
 DEFAULT_PAPER_SETTINGS = {
-    "strategy_spread": str(DEFAULT_LATE_TREND_SPREAD), "late_trend_percent": "3",
+    "strategy_spread": str(DEFAULT_LATE_TREND_SPREAD), "late_trend_percent": str(DEFAULT_LATE_TREND_PERCENT),
     "late_trend_start_after": DEFAULT_LATE_TREND_START, "late_trend_momentum": True, "late_trend_dynamic_sizing": True,
     "late_trend_rug_test": True, "late_trend_slow_reversal": True,
     "hypervisor_enabled": True, "hypervisor_reference_balance": "1000",
@@ -117,9 +118,11 @@ STRATEGY_PROFILES = {
     "scalp": StrategyProfile(D(".85"), D(".97")),
     "range_scalp": StrategyProfile(D(".25"), D(".45"), entry_window=90, order_lifetime=8),
 }
-STRATEGIES = (*STRATEGY_PROFILES, LATE_TREND, SNIPE)
-MARKET_CHAOS_LOOKBACK = 5
-MARKET_CHAOS_SWING_BPS = 8
+FUNDED_STRATEGIES = (LATE_TREND, SNIPE)
+STRATEGIES = (*FUNDED_STRATEGIES, *STRATEGY_PROFILES)
+# Display order must not change which Paper strategy gets the first attempt in a round.
+PAPER_SCAN_ORDER = (*STRATEGY_PROFILES, LATE_TREND, SNIPE)
+TIME_OF_DAY = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 
 
 def et_date(timestamp):
@@ -154,6 +157,14 @@ def fee(quantity, price):
 
 def reserve(quantity, limit):
     return quantity * limit + (FEE * quantity / 4).quantize(CENT, rounding=ROUND_CEILING)
+
+
+def remaining_reserve(order):
+    return reserve(num(order["qty"]) - num(order["filled"]), num(order["limit"]))
+
+
+def reserved_buys(orders):
+    return sum((remaining_reserve(order) for order in orders if order["action"] == "buy"), D(0))
 
 
 def floor_step(value, step):
@@ -266,7 +277,7 @@ def validate_schedule(schedule, strategies=None):
         raise TradeError("Set start times for at least two strategies")
     if strategies is not None and set(schedule) != set(strategies):
         raise TradeError("Schedule only the selected funded strategies and give each a start time")
-    if any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) for value in schedule.values()):
+    if any(not re.fullmatch(TIME_OF_DAY, value) for value in schedule.values()):
         raise TradeError("Use 24-hour HH:MM start times")
     if len(set(schedule.values())) != len(schedule):
         raise TradeError("Each strategy needs a different start time")
@@ -278,6 +289,35 @@ def scheduled_strategy(schedule, now):
     minute = datetime.fromtimestamp(now, ET).strftime("%H:%M")
     # Starts earlier today outrank yesterday's starts. Before the first, wrap overnight.
     return max(schedule, key=lambda name: (schedule[name] <= minute, schedule[name]))
+
+
+class OffHours(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = Field(default=False, strict=True)
+    start: str = Field(default="21:00", pattern=TIME_OF_DAY)
+    end: str = Field(default="09:00", pattern=TIME_OF_DAY)
+    percent: Decimal = Field(default=D(50), ge=CENT, le=100, decimal_places=2)
+
+    @model_validator(mode="after")
+    def distinct_times(self):
+        if self.start == self.end:
+            raise ValueError("Off-hours start and end must differ")
+        return self
+
+    def percent_at(self, now):
+        if not self.enabled:
+            return D(100)
+        minute = datetime.fromtimestamp(now, ET).strftime("%H:%M")
+        if self.start < self.end:
+            active = self.start <= minute < self.end
+        else:
+            active = minute >= self.start or minute < self.end
+        return self.percent if active else D(100)
+
+    def budget(self, amount, now):
+        percent = self.percent_at(now)
+        return amount if percent == 100 else floor_step(amount * percent / 100, CENT)
 
 
 @dataclass(frozen=True)
@@ -302,6 +342,7 @@ class FundedAutomation:
     schedule: dict[str, str] | None = None
     tests: frozenset[str] = frozenset()
     knn_margin: Decimal | None = None
+    off_hours: OffHours = OffHours()
 
 
 @dataclass(frozen=True)
@@ -413,7 +454,6 @@ class Engine:
         self.recording = recording
         self.recording_failed = False
         self.clock = clock
-        self.sentiment_feed = None
         self.paper_scalp_guard = paper_scalp_guard
         self.late_trend_journal = late_trend_journal
         self.late_trend_comparison_market = late_trend_comparison_market
@@ -493,6 +533,11 @@ class Engine:
         self.state("paper")["hypervisor_reference_balance"] = str(balance) if balance is not None else None
         self.ledger.save("paper")
 
+    def off_hours(self, mode):
+        if mode == "live" and self.automation:
+            return self.automation.off_hours
+        return OffHours.model_validate(self.state(mode).get("off_hours", {}))
+
     def strategy_test(self, mode, name):
         if mode == "paper":
             return self.state(mode).get(name, False)
@@ -535,7 +580,7 @@ class Engine:
             # allowances and the separate Paper hypervisor's sizing and stop if enabled.
             if not (state.get("hypervisor_enabled") if mode == "paper" else self.automation.hypervisor_cap):
                 reference = CAPITAL if reference is None else min(CAPITAL, reference)
-            first_cap = min(SNIPE_TEST_BUDGET, self.per_buy_limit(mode))
+            first_cap = self.off_hours(mode).budget(min(SNIPE_TEST_BUDGET, self.per_buy_limit(mode)), self.clock())
             budget = min(budget, first_cap * D("1.5"))
         if reference is not None:
             budget = min(budget, reference)
@@ -591,7 +636,9 @@ class Engine:
         if not fraction:
             raise TradeError(reason)
         totals = self.metrics(mode, exclude=exclude)
-        sizing_basis = budget if reference is None else reference
+        # The normal budget is already adjusted. Apply the same fraction to a separate
+        # reference balance so it cannot bypass the reduction or scale the budget twice.
+        sizing_basis = budget if reference is None else self.off_hours(mode).budget(reference, self.clock())
         permitted = min(sizing_basis * fraction, budget - spent, totals["daily_loss_limit"] + totals["loss_check"])
         if not require_full_size:
             permitted = min(permitted, self.buying_headroom(mode, totals))
@@ -765,7 +812,7 @@ class Engine:
 
     def set_paper_late_trend_percent(self, percent):
         self.state("paper")["late_trend_percent"] = str(percent)
-        self.event("paper", f"Late Trend size set to {percent}% of cash balance")
+        self.event("paper", f"Late Trend size set to {percent}% of available cash")
         self.ledger.save("paper")
 
     def late_trend_start_auto(self, mode):
@@ -855,7 +902,11 @@ class Engine:
         self.ledger.save("paper")
 
     def late_trend_budget(self, mode, percent, ceiling=None):
-        balance = num(self.state("paper")["cash"]) if mode == "paper" else self.account or D(0)
+        if mode == "paper":
+            # Forecasts also call this on each snapshot. Avoid replaying the P&L history for cash.
+            balance = max(D(0), num(self.state("paper")["cash"]) - reserved_buys(self.active_orders("paper")))
+        else:
+            balance = self.account or D(0)
         limit = self.per_buy_limit(mode)
         if ceiling is not None:
             limit = min(limit, ceiling)
@@ -875,12 +926,14 @@ class Engine:
                 "base_budget": base_budget, "budget": floor_step(base_budget * fraction, CENT)}
 
     def paper_late_trend_sizing(self, confidence, threshold):
-        return self.late_trend_sizing(self.late_trend_budget("paper", self.paper_late_trend_percent()),
+        base = self.late_trend_budget("paper", self.paper_late_trend_percent())
+        return self.late_trend_sizing(self.off_hours("paper").budget(base, self.clock()),
                                       confidence, threshold, self.paper_late_trend_dynamic_sizing())
 
     def funded_late_trend_budget(self, session, market, confidence, now):
         base = self.late_trend_budget("live", session.late_trend_percent, session.budget)
-        return self.late_trend_sizing(base, confidence, late_trend_threshold(market["end"] - now),
+        return self.late_trend_sizing(session.off_hours.budget(base, now), confidence,
+                                      late_trend_threshold(market["end"] - now),
                                       session.late_trend_dynamic_sizing)["budget"]
 
     def active_orders(self, mode, slug=None):
@@ -918,6 +971,7 @@ class Engine:
             "active": True, "tests": sorted(session.tests), "knn_margin": session.knn_margin,
             "reason": self.automation_reason, "markets": sorted(session.markets),
             "schedule": session.schedule, "scheduled": scheduled_strategy(session.schedule, self.clock()),
+            "off_hours": session.off_hours.model_dump(), "off_hours_percent": session.off_hours.percent_at(self.clock()),
             "strategies": sorted(session.strategies), "budget": min(session.budget, self.per_buy_limit("live")),
             "max_orders": session.max_orders,
             "attempts": self.funded_attempts(session), "expires": session.expires,
@@ -932,11 +986,12 @@ class Engine:
         }
 
     async def arm_funded_automation(self, *, markets, strategies, budget=None, max_orders, duration_minutes,
-                                    late_trend_percent=DEFAULT_FUNDED_LATE_TREND_PERCENT, late_trend_rug_test=True,
+                                    late_trend_percent=DEFAULT_LATE_TREND_PERCENT, late_trend_rug_test=True,
                                     late_trend_start_after=None, late_trend_start_auto=None, late_trend_slow_reversal=True,
                                     late_trend_dynamic_sizing=True, hypervisor_cap=None,
                                     hypervisor_reference_balance=None, max_spread=None,
-                                    late_trend_edge_filter=False, schedule=None, tests=(), knn_margin=None):
+                                    late_trend_edge_filter=False, schedule=None, off_hours=None, tests=(), knn_margin=None):
+        off_hours = self.off_hours("live") if off_hours is None else OffHours.model_validate(off_hours)
         late_only = strategies == {LATE_TREND}
         if budget is None:
             budget = min(DEFAULT_FUNDED_LATE_TREND_BUDGET, self.per_buy_limit("live")) if late_only else PER_ORDER
@@ -961,7 +1016,8 @@ class Engine:
         if (self.demo or self.venue.signer is None or not self.state("live")["account"]
             or not self.live_armed or self.state("live")["halt"]):
             raise TradeError("Connect the account and arm funded entries before starting automation")
-        if not markets or not set(markets) <= set(FUNDED_MARKET_KEYS) or not strategies or not set(strategies) <= set(STRATEGIES):
+        if (not markets or not set(markets) <= set(FUNDED_MARKET_KEYS)
+                or not strategies or not set(strategies) <= set(FUNDED_STRATEGIES)):
             raise TradeError("Select funded markets and strategies")
         if not max_spread.is_finite() or not CENT <= max_spread <= MAX_STRATEGY_SPREAD or max_spread % CENT:
             raise TradeError("Maximum spread must be between 1¢ and 5¢ in whole cents")
@@ -1007,7 +1063,7 @@ class Engine:
             LATE_TREND in strategies and late_trend_dynamic_sizing, hypervisor_cap, hypervisor_reference_balance,
             late_trend_start_auto=LATE_TREND in strategies and automatic,
             max_spread=max_spread, late_trend_edge_filter=late_trend_edge_filter,
-            schedule=dict(schedule) if schedule else None, tests=tests, knn_margin=knn_margin,
+            schedule=dict(schedule) if schedule else None, off_hours=off_hours, tests=tests, knn_margin=knn_margin,
         )
         if knn_margin is not None:
             self.live_knn = knn_exit.Model(self.ledger.conn, knn_margin, funded=True)
@@ -1021,7 +1077,8 @@ class Engine:
         self.event("live", f"Funded automation armed for {duration} · {', '.join(sorted(markets))}"
                    f" · {', '.join(sorted(strategies))} · up to ${budget} per order · {max_orders or 'unlimited'} attempts"
                    f" · {max_spread * 100:.0f}¢ max spread"
-                   + (" · BTC 15m edge check enabled" if late_trend_edge_filter else ""))
+                   + (" · BTC 15m edge check enabled" if late_trend_edge_filter else "")
+                   + (f" · {off_hours.percent}% budget {off_hours.start}–{off_hours.end} ET" if off_hours.enabled else ""))
         self.ledger.save("live")
         self.automation, self.automation_reason = session, "Armed"
 
@@ -1093,8 +1150,7 @@ class Engine:
         active_orders = self.active_orders(mode)
         if exclude is not None and exclude["state"] == "submitting" and exclude["action"] == "buy":
             active_orders = [o for o in active_orders if o is not exclude]
-        caps = sum((reserve(num(o["qty"]) - num(o["filled"]), num(o["limit"]))
-                    for o in active_orders if o["action"] == "buy"), D(0))
+        caps = reserved_buys(active_orders)
         basis = sum((num(p["basis"]) for p in positions), D(0))
         marks = [self.mark(p) for p in positions]
         pending = any(mark is None for mark in marks)
@@ -1119,13 +1175,14 @@ class Engine:
         loss_check = daily + sum((min(D(0), (mark or D(0)) - num(p["basis"]))
                                   for p, mark in zip(positions, marks)), D(0))
         if mode == "live":
-            loss_check -= sum((reserve(num(o["qty"]) - num(o["filled"]), num(o["limit"]))
-                               for o in active_orders if o["action"] == "buy" and (o.get("lookup_missing") or self.acknowledged_uncertain(o))), D(0))
+            loss_check -= sum((remaining_reserve(o) for o in active_orders if o["action"] == "buy"
+                               and (o.get("lookup_missing") or self.acknowledged_uncertain(o))), D(0))
         loss_limit = num(state.get("daily_loss_limit", DEFAULT_DAILY_LOSS_LIMIT))
         # Reserve the full downside of every holding and working buy once.
         # The display reset must not erase losses or the day's high-water mark.
         snipe_limit = self.snipe_risk_limit(mode, loss_limit)
         committed = daily_peak - daily + basis + caps
+        remaining = floor_step(max(D(0), loss_limit - committed), CENT)
         snipe_remaining = floor_step(max(D(0), snipe_limit - committed), CENT)
         allocation = self.funded_allocation() if mode == "live" else None
         cash = num(state["cash"]) if allocation is None else allocation + pnl - basis
@@ -1136,75 +1193,9 @@ class Engine:
         return {"cash": cash, "available": budget_free, "equity": equity, "exposure": basis + caps, "reserved": caps,
                 "realized": pnl, "day": daily if reset_at is None else reported_day,
                 "day_pnl_reset_at": reset_at, "loss_check": loss_check,
-                "daily_risk_committed": committed, "snipe_risk_remaining": snipe_remaining,
+                "daily_risk_committed": committed, "daily_risk_remaining": remaining,
+                "snipe_risk_remaining": snipe_remaining,
                 "daily_loss_limit": loss_limit, "daily_loss_reached": loss_check <= -loss_limit}
-
-    def market_chaos_enabled(self, mode):
-        return self.state(mode).get("pause_during_market_chaos", True)
-
-    def market_chaos_reason(self, mode, market, now):
-        if not self.market_chaos_enabled(mode):
-            return None
-        # Shift the lookup so the next event takes effect at its lead-in.
-        transition, _ = stock_sessions.adjacent_events(now + stock_sessions.PAUSE_LEAD, pause_only=True)
-        if transition is None:
-            return None
-        stamp, exchange, phase = transition
-        settles_after = stamp + stock_sessions.PAUSE_AFTER[phase]
-        if now < settles_after:
-            return f"Market chaos pause: {exchange} {phase}"
-
-        history = self.reference[market["asset"]]
-        # Extend a window only while successive, complete observations are still volatile.
-        for second in range(int(now), settles_after - 1, -1):
-            stamps = range(second - MARKET_CHAOS_LOOKBACK, second)
-            if not all(stamp in history for stamp in stamps):
-                return None
-            closes = [num(history[stamp]["close"]) for stamp in stamps]
-            low = min(closes)
-            if low <= 0 or (max(closes) - low) * 10_000 < low * MARKET_CHAOS_SWING_BPS:
-                return None
-        return f"Market chaos pause: reference price is still swinging after {exchange} {phase}"
-
-    def require_stable_strategy_entry(self, order, market, now):
-        if order["action"] == "buy" and order["source"] in STRATEGIES:
-            reason = self.market_chaos_reason(order["mode"], market, now)
-            if reason:
-                raise TradeError(reason)
-            settings = self.state(order["mode"]).get("fgi_filter", {})
-            if order["side"] == "UP" and settings.get("enabled", False):
-                value = self.fgi_reading()
-                if value is None:
-                    raise TradeError("Fear & Greed unavailable or stale: UP entries paused")
-                if value <= settings.get("threshold", 15):
-                    raise TradeError(f"Fear & Greed {value} is at or below the UP entry cutoff")
-
-    def fgi_reading(self):
-        feed = self.sentiment_feed() if self.sentiment_feed else None
-        value = (feed.get("data") or {}).get("value") if feed else None
-        if (not feed or feed.get("status") not in {"Current", "Cached"}
-            or type(value) is not int or not 0 <= value <= 100):
-            return None
-        return value
-
-    def fgi_observations(self, mode="paper"):
-        groups = {}
-        for row in self.state(mode)["blotter"]:
-            observation = row.get("fgi_observation")
-            if not observation:
-                continue
-            ident = (row["key"], row["source"], row["side"], observation["would_block"], observation["weak_trend"])
-            group = groups.setdefault(ident, {"market": ident[0], "strategy": ident[1], "side": ident[2],
-                                              "would_block": ident[3], "weak_trend": ident[4],
-                                              "exits": 0, "wins": 0, "pnl": D(0), "fees": D(0),
-                                              "peak": D(0), "drawdown": D(0)})
-            group["exits"] += 1
-            group["pnl"] += num(row["pnl"])
-            group["wins"] += num(row["pnl"]) > 0
-            group["peak"] = max(group["peak"], group["pnl"])
-            group["drawdown"] = max(group["drawdown"], group["peak"] - group["pnl"])
-            group["fees"] += num(row["fees"])
-        return list(groups.values())
 
     def validate_test_exit(self, order, market, book):
         mode, now = order["mode"], self.clock()
@@ -1308,9 +1299,9 @@ class Engine:
             raise TradeError("New entries are paused while the upgrade is pending")
         market, book = self.market_orderable(slug)
         now = self.clock()
-        self.require_stable_strategy_entry(order, market, now)
         if order["action"] == "buy" and (market_key(market) not in MARKET_KEYS
-                                           or order["source"] in {"reversal", HOURLY_LATE_TREND}):
+                                           or order["source"] in {"reversal", HOURLY_LATE_TREND}
+                                           or mode == "live" and order["source"] in STRATEGY_PROFILES):
             raise TradeError("This market or strategy is retired for new entries")
         if order["source"] == HOURLY_CASH_OUT and (
             mode != "paper" or market_key(market) not in RETIRED_HOURLY_KEYS or now - book["time"] > 5
@@ -1372,16 +1363,16 @@ class Engine:
         totals = self.metrics(mode, exclude=order)
         if totals["daily_loss_reached"]:
             raise TradeError("Daily loss limit reached")
-        if (mode == "live" and order["source"] == LATE_TREND
-                and needed + totals["daily_risk_committed"] > totals["daily_loss_limit"]):
-            raise TradeError("Late Trend order exceeds remaining daily risk budget")
+        # Compare exact reserves, including fractional cents, before every buy.
+        remaining = totals["daily_loss_limit"] - totals["daily_risk_committed"]
         if order["source"] == SNIPE:
             remaining = totals["snipe_risk_remaining"]
             if order["state"] == "submitting":
                 # Preserve exact fractional-cent boundaries on an already sized order.
                 remaining = self.snipe_risk_limit(mode, totals["daily_loss_limit"]) - totals["daily_risk_committed"]
-            if needed > remaining:
-                raise TradeError("Snipe order exceeds remaining daily risk budget")
+        if needed > remaining:
+            label = {SNIPE: "Snipe order", LATE_TREND: "Late Trend order"}.get(order["source"], "Order")
+            raise TradeError(f"{label} exceeds remaining daily risk budget")
         headroom = self.buying_headroom(mode, totals)
         execution = order.get("late_trend_execution")
         if execution and reserve(num(execution["budget_quantity"]), limit) > headroom:
@@ -1441,10 +1432,6 @@ class Engine:
             order["entry_min"] = str(profile.min_price)
             order["entry_max"] = str(profile.max_price)
             order["expiry"] = min(order["expiry"], int(now + profile.order_lifetime))
-        if action == "buy" and source in STRATEGIES and self.market_chaos_enabled(mode):
-            _, upcoming = stock_sessions.adjacent_events(now + stock_sessions.PAUSE_LEAD, pause_only=True)
-            if upcoming:
-                order["expiry"] = min(order["expiry"], upcoming[0] - stock_sessions.PAUSE_LEAD)
         self.validate(order)
         return order
 
@@ -1554,17 +1541,6 @@ class Engine:
         elif mode == "live" and order["action"] == "buy" and not approved:
             raise TradeError("Funded buys require an unexpired user approval")
         self.validate(order)
-        settings = self.state(mode).get("fgi_filter", {})
-        if order["action"] == "buy" and order["source"] in STRATEGIES and settings.get("observe"):
-            value = self.fgi_reading()
-            market = self.markets[order["slug"]]
-            history = self.reference[market["asset"]]
-            now = int(self.clock())
-            recent, past = history.get(now), history.get(now - 15)
-            weak = None if not recent or not past else num(recent["close"]) <= num(past["close"])
-            order["fgi_observation"] = {"value": value, "threshold": settings.get("threshold", 15),
-                                        "would_block": None if value is None else order["side"] == "UP" and value <= settings.get("threshold", 15),
-                                        "weak_trend": weak}
         self.state(mode)["orders"][order["id"]] = order
         order["state"] = "working" if mode == "paper" else "submitting"
         order["submitted_at"] = self.clock()
@@ -1687,6 +1663,20 @@ class Engine:
                 break
         return result
 
+    def working_buy_limit_reason(self, order, totals):
+        # This order is already in exposure and daily risk. For the per-buy
+        # ceiling, combine its actual fills with only the unfilled reserve.
+        mode = order["mode"]
+        if totals["daily_loss_reached"] or totals["daily_risk_committed"] > totals["daily_loss_limit"]:
+            return "Remaining order exceeds daily risk budget"
+        if num(order["gross"]) + num(order["fees"]) + remaining_reserve(order) > self.per_buy_limit(mode):
+            return "Order exceeds current per-buy limit"
+        if totals["exposure"] > self.exposure_limit(mode):
+            return "Order exceeds current exposure limit"
+        if mode == "live" and (totals["exposure"] > self.funded_allocation() or totals["reserved"] > totals["cash"]):
+            return "Order exceeds remaining funded allocation"
+        return None
+
     def paper_match(self, order, *, immediate_only=False):
         if order["state"] not in {"working", "partial"}:
             return
@@ -1710,30 +1700,33 @@ class Engine:
                 order["state"], order["message"] = "canceled", str(exc)
                 self.ledger.save("paper")
             return
-        if (order["action"] == "buy" and order["source"] in STRATEGIES
-                and scheduled_strategy(self.state("paper").get("schedule"), now) not in (None, order["source"])):
-            order["state"], order["message"] = "canceled", "Outside scheduled entry window"
-            self.ledger.save("paper")
-            return
-        if order["action"] == "buy" and order["source"] in STRATEGY_PROFILES:
-            reason = self.market_chaos_reason("paper", market, now)
+        state = self.state("paper")
+        if order["action"] == "buy" and order["source"] in STRATEGIES:
+            if scheduled_strategy(state.get("schedule"), now) not in (None, order["source"]):
+                order["state"], order["message"] = "canceled", "Outside scheduled entry window"
+            elif self.off_hours("paper").percent_at(now) < num(order.get("off_hours_percent", 100)):
+                order["state"], order["message"] = "canceled", "Off-hours entry budget decreased"
+            if order["state"] == "canceled":
+                self.ledger.save("paper")
+                return
+        if not immediate_only and order["action"] == "buy":
+            totals = self.metrics("paper")
+            reason = self.working_buy_limit_reason(order, totals)
             if reason:
                 order["state"], order["message"] = "canceled", reason
                 self.ledger.save("paper")
                 return
-        state = self.state("paper")
-        if not immediate_only and order.get("hypervisor"):
+        if not immediate_only and order["action"] == "buy" and order.get("hypervisor"):
             plan = order["hypervisor"]
             fraction, reason = hypervisor.entry(self.hypervisor_sample(market), order["side"], plan["stage"])
-            totals = self.metrics("paper")
-            remaining = reserve(num(order["qty"]) - num(order["filled"]), num(order["limit"]))
+            remaining = remaining_reserve(order)
             cancel = None
             if not state.get("hypervisor_enabled") or not self.running[order["source"]] or state["halt"]:
                 cancel = "Strategy or managed entries paused"
-            elif remaining > totals["daily_loss_limit"] + totals["loss_check"] or totals["exposure"] > self.exposure_limit("paper"):
+            elif remaining > totals["daily_loss_limit"] + totals["loss_check"]:
                 cancel = "Remaining order exceeds current risk headroom"
             elif (reference := self.paper_hypervisor_reference_balance()) is not None and (
-                    remaining > reference * fraction):
+                    remaining > self.off_hours("paper").budget(reference, now) * fraction):
                 cancel = "Reference balance allowance decreased"
             elif plan.get("reference_balance") is not None and reference is None and (
                     remaining > num(plan["round_budget"]) * fraction):
@@ -1832,8 +1825,6 @@ class Engine:
                 }
                 if order.get("knn_session"):
                     position["knn_session"] = order["knn_session"]
-                if order.get("fgi_observation") is not None:
-                    position["fgi_observation"] = order["fgi_observation"]
                 if order.get("hypervisor"):
                     position["hypervisor"] = True
                 if order.get("snipe_runner") or (mode == "paper" and order["source"] == SNIPE and state.get("snipe_runner")):
@@ -1846,9 +1837,6 @@ class Engine:
                     position["late_trend_slow_reversal"] = True
                 if order.get("late_trend_hedge"):
                     position["late_trend_hedge"] = True
-            if position.get("fgi_observation") and order.get("fgi_observation") != position["fgi_observation"]:
-                # A scaled-in position can contain fills from different regimes.
-                position["fgi_observation"] = {"value": None, "threshold": None, "would_block": None, "weak_trend": None}
             position["qty"] = str(num(position["qty"]) + quantity)
             position["basis"] = str(num(position["basis"]) + gross + fees)
             position["entry_gross"] = str(num(position["entry_gross"]) + gross)
@@ -1895,7 +1883,6 @@ class Engine:
             "qty": str(quantity), "entry": str(entry), "exit": str(gross / quantity),
             "fees": str(basis - entry * quantity + fees), "pnl": str(gross - fees - basis),
             "source": position["source"], "reason": reason,
-            **({"fgi_observation": position["fgi_observation"]} if "fgi_observation" in position else {}),
             "held_seconds": round(max(0, closed_at - opened_at), 2) if opened_at is not None else None,
         })
         if position["source"] == LATE_TREND:
@@ -2518,7 +2505,8 @@ class Engine:
         chunks = self.cross(order, levels, requested) if requested > 0 else []
         quantity = sum((q for q, _ in chunks), D(0))
         gross = sum((q * px for q, px in chunks), D(0))
-        break_even = (gross + fee_total(chunks)) / quantity if quantity else None
+        entry_fee = max(fee_total(chunks), num(order.get("funded_preview_fee", 0)))
+        break_even = (gross + entry_fee) / quantity if quantity else None
         edge = win - break_even if win is not None and break_even is not None else None
         if win is None:
             reason = "Waiting for enough fresh index data to estimate probability"
@@ -2650,14 +2638,18 @@ class Engine:
         }, source=name, scalp_profile=maker, buy_depth=depth if mode == "live" else None, risk_plan=risk_plan)
         schedule = self.state("paper").get("schedule") if mode == "paper" else (
             self.automation.schedule if self.automation else None)
-        if schedule:
-            now = self.clock()
-            if scheduled_strategy(schedule, now) != name:
-                raise TradeError("Outside scheduled entry window")
-            # Strategy orders live under a minute, so only one boundary can occur.
-            boundary = (int(now) // 60 + 1) * 60
-            if scheduled_strategy(schedule, boundary) != name:
-                order["expiry"] = min(order["expiry"], boundary)
+        now = self.clock()
+        hours = self.off_hours(mode)
+        percent = hours.percent_at(now)
+        if hours.enabled:
+            order["off_hours_percent"] = str(percent)
+        if scheduled_strategy(schedule, now) not in (None, name):
+            raise TradeError("Outside scheduled entry window")
+        # A strategy order lives less than one minute. Expire it before a tighter
+        # budget or a different strategy takes over, including across DST changes.
+        boundary = (int(now) // 60 + 1) * 60
+        if scheduled_strategy(schedule, boundary) not in (None, name) or hours.percent_at(boundary) < percent:
+            order["expiry"] = min(order["expiry"], boundary)
         if name == SNIPE:
             order["snipe_budget"] = str(budget)
             if self.strategy_test(mode, "snipe_runner"):
@@ -2693,12 +2685,12 @@ class Engine:
             now = self.clock()
             confidence = self.entry_confidence("live", market, book, side, now)
             return self.funded_late_trend_budget(session, market, confidence, now)
-        return budget
+        return session.off_hours.budget(budget, self.clock())
 
     def validate_funded_scale(self, order, market):
         plan = order.get("hypervisor")
         limit = num(order["limit"])
-        budget = min(self.automation.budget, self.per_buy_limit("live"))
+        budget = self.funded_strategy_budget(self.automation, market, self.books[order["slug"]], SNIPE, order["side"])
         current = self.hypervisor_plan(market, SNIPE, order["side"], budget, limit, mode="live", exclude=order)
         if (not plan or not plan.get("snipe_scale") or plan["stage"] != current["stage"]
                 or reserve(num(order["qty"]), limit) > min(num(plan["budget"]), num(current["budget"]))):
@@ -2712,15 +2704,11 @@ class Engine:
         if scheduled_strategy(session.schedule, checked_at) not in (None, strategy):
             raise TradeError("Outside scheduled entry window")
         late = strategy == LATE_TREND
-        maker_only = strategy in STRATEGY_PROFILES
-        kind = "limit" if maker_only else "immediate"
-        budget = self.late_trend_budget("live", session.late_trend_percent, session.budget) if late else session.budget
-        if (order["mode"] != "live" or order["action"] != "buy" or order["kind"] != kind
-            or bool(order.get("post_only")) != maker_only or bool(order.get("scalp_profile")) != maker_only
+        if (order["mode"] != "live" or order["action"] != "buy" or order["kind"] != "immediate"
+            or order.get("post_only") or order.get("scalp_profile") or strategy not in FUNDED_STRATEGIES
             or bool(order.get("late_trend_rug_test")) != (late and session.late_trend_rug_test)
             or bool(order.get("late_trend_slow_reversal")) != (late and session.late_trend_slow_reversal)
-            or order["key"] not in session.markets or strategy not in session.strategies
-            or reserve(num(order["qty"]), num(order["limit"])) > budget):
+            or order["key"] not in session.markets or strategy not in session.strategies):
             raise TradeError("Order is outside the armed funded strategy settings")
         scale = strategy == SNIPE and "snipe_scale" in session.tests
         if not scale and self.funded_round_attempted(slug):
@@ -2732,34 +2720,27 @@ class Engine:
 
     def validate_funded_market(self, order, session, market, book):
         """Recheck mutable inputs without counting this attempt against itself."""
-        slug, strategy = order["slug"], order["source"]
+        strategy = order["source"]
         late = strategy == LATE_TREND
         scale = strategy == SNIPE and "snipe_scale" in session.tests
-        self.require_stable_strategy_entry(order, market, self.clock())
+        if strategy not in FUNDED_STRATEGIES or strategy not in session.strategies:
+            raise TradeError("Order is outside the armed funded strategy settings")
+        base = self.funded_strategy_budget(session, market, book, strategy, order["side"])
+        if reserve(num(order["qty"]), num(order["limit"])) > base:
+            raise TradeError("Order is outside the armed funded strategy sizing budget")
         plan = order.get("hypervisor")
         if bool(plan) != (session.hypervisor_cap or scale):
             raise TradeError("Order differs from the armed hypervisor setting")
         if scale:
             current = self.validate_funded_scale(order, market)
         elif session.hypervisor_cap:
-            base = self.funded_strategy_budget(session, market, book, strategy, order["side"])
             current = self.hypervisor_allowance("live", market, order["side"], "entry", base, num(order["limit"]),
                                                 reference=session.hypervisor_reference_balance, require_full_size=late,
                                                 exclude=order)
             if reserve(num(order["qty"]), num(order["limit"])) > min(num(current["budget"]), num(plan["budget"])):
                 raise TradeError("Funded hypervisor cap decreased during order checks")
         history = self.reference[market["asset"]]
-        if strategy in STRATEGY_PROFILES:
-            signal = strategy_signals(market, history, self.midpoints[slug], self.clock(),
-                                      range_midpoints=self.range_midpoints[slug]).get(strategy)
-            if signal != order["side"]:
-                raise TradeError("Strategy signal changed during order checks")
-            current_price, exits = self.strategy_quote(market, book, signal, session.max_spread, strategy=strategy)
-            if current_price != num(order["limit"]) or exits != order["exits"]:
-                raise TradeError("Entry quote changed during order checks")
-            if order["expiry"] > self.clock() + STRATEGY_PROFILES[strategy].order_lifetime:
-                raise TradeError("Maker order would outlast its authorized window")
-        elif late and order["exits"]:
+        if late and order["exits"]:
             raise TradeError("Late Trend entries cannot include maker exits")
         if session.expires is not None and order["expiry"] > session.expires:
             raise TradeError("Order would outlast the authorized session")
@@ -2777,6 +2758,7 @@ class Engine:
     def retired_entry(order):
         return order["action"] == "buy" and (
             order["key"] in RETIRED_MARKET_KEYS or order["source"] in {"manual", "reversal", HOURLY_LATE_TREND}
+            or order["mode"] == "live" and order["source"] in STRATEGY_PROFILES
         )
 
     async def cancel_paused_funded_entries(self):
@@ -2790,18 +2772,20 @@ class Engine:
             now = self.clock()
             retired = self.retired_entry(order) and order["kind"] == "limit"
             pending = self.state("live")["halt"] or order.get("cancel_pending")
-            if (now >= order["expiry"] or now - order.get("cancel_requested_at", -float("inf")) < 3
-                    or not (pending or retired or (entry_session and order.get("post_only")))):
+            if now >= order["expiry"] or now - order.get("cancel_requested_at", -float("inf")) < 3:
                 continue
             if pending:
                 reason = "Entry cancellation pending"
             elif retired:
                 reason = "Entry feature retired"
+            elif order["kind"] != "limit":
+                continue
+            elif (reason := self.working_buy_limit_reason(order, self.metrics("live"))):
+                self.event("live", f"{order['key']} · Canceling buy · {reason}")
+            elif not (entry_session and order.get("post_only")):
+                continue
             elif session and session.id == entry_session and (session.expires is None or now < session.expires):
-                market = self.markets.get(order["slug"])
-                reason = self.market_chaos_reason("live", market, now) if market else None
-                if not reason:
-                    continue
+                continue
             else:
                 reason = "Automation stopped"
             try:
@@ -2827,11 +2811,10 @@ class Engine:
                 continue
             starts_after = self.late_trend_start_after("live", market)
             history = self.reference[market["asset"]]
-            signals = strategy_signals(market, history, self.midpoints[slug], self.clock(),
-                                       range_midpoints=self.range_midpoints[slug],
-                                       late_trend_start_after=starts_after)
+            signals = {LATE_TREND: late_trend_signal(market, history, self.clock(), max(history, default=0),
+                                                      starts_after=starts_after)}
             signals[SNIPE], snipe_confidence = self.sample_snipe_confidence(slug)
-            for name in STRATEGIES:
+            for name in FUNDED_STRATEGIES:
                 if name not in session.strategies or scheduled_strategy(session.schedule, self.clock()) not in (None, name):
                     continue
                 side = signals.get(name)
@@ -2839,7 +2822,6 @@ class Engine:
                     previous = self.funded_signals.get((key, name))
                     if previous and previous["slug"] == slug and previous["status"].startswith(("Skipped", "Waiting")):
                         previous["status"] = "Signal cooled"
-                        previous.pop("maker_bid", None)
                         previous.pop("confidence", None)
                     continue
                 scale = name == SNIPE and "snipe_scale" in session.tests
@@ -2858,11 +2840,9 @@ class Engine:
                         price = self.late_trend_quote(market, book, side, session.max_spread, confidence=confidence,
                                                       now=now, starts_after=starts_after)
                         exits = {}
-                    elif name == SNIPE:
+                    else:
                         candidate["confidence"] = snipe_confidence
                         price, exits = self.snipe_quote(market, book, side, session.max_spread, mode="live")
-                    else:
-                        price, exits = self.strategy_quote(market, book, side, session.max_spread, strategy=name)
                     checking_quote = False
                     self.next_funded_scan[scan] = self.clock() + (1 if name == SNIPE else 6)
                     async with asyncio.timeout(5):
@@ -2903,8 +2883,6 @@ class Engine:
                         await self.preview_funded(order, manual=False)
                     order = await self.submit(order, session=session)
                     candidate["status"] = f"Funded {order['state']}"
-                except EntryPriceOutsideBand as exc:
-                    candidate.update(status=str(exc), maker_bid=str(exc.price))
                 except VenueError as exc:
                     if exc.status in {401, 403}:
                         self.stop_funded_automation("Exchange denied automated account access")
@@ -3361,6 +3339,9 @@ class Engine:
             active = self.active_orders(mode, slug)
             if active:
                 for order in active:
+                    # The funded maintenance loop owns retries for pending entry cancellations.
+                    if mode == "live" and order["action"] == "buy" and order.get("cancel_pending"):
+                        continue
                     if order["kind"] == "limit" and order["state"] != "uncertain":
                         await self.cancel(mode, order["id"])
                 return
@@ -3514,7 +3495,7 @@ class Engine:
         signals = strategy_signals(market, self.reference[market["asset"]], self.midpoints[slug], self.clock(),
                                    range_midpoints=self.range_midpoints[slug], late_trend_start_after=starts_after)
         signals[SNIPE], snipe_confidence = self.sample_snipe_confidence(slug)
-        for name in STRATEGIES:
+        for name in PAPER_SCAN_ORDER:
             side = signals.get(name)
             key = market_key(market)
             if name == LATE_TREND and self.late_trend_comparison_market and key != self.late_trend_comparison_market:
@@ -3591,6 +3572,8 @@ class Engine:
                     budget = min(SNIPE_TEST_BUDGET, self.per_buy_limit("paper"))
                 else:
                     budget = min(D(3), self.per_buy_limit("paper"))
+                if name != LATE_TREND:
+                    budget = self.off_hours("paper").budget(budget, self.clock())
                 plan = self.hypervisor_plan(market, name, side, budget, price) if managed else None
                 if plan:
                     budget = num(plan["budget"])

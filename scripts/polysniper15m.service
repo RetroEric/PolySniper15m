@@ -1,0 +1,19 @@
+[Unit]
+Description=PolySniper15m trading terminal
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=roundline
+WorkingDirectory=/opt/polysniper15m
+Environment=HOME=/home/roundline
+Environment=PATH=/home/roundline/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-/etc/polysniper15m/roundline.env
+ExecStart=/opt/polysniper15m/run.sh --data-dir /var/lib/polysniper15m/data
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import csv
-import fcntl
 import io
 import ipaddress
 import os
@@ -46,10 +45,11 @@ from . import (
 )
 from .engine import (
     AUTO_CASH_OUT_PRICE,
-    DEFAULT_FUNDED_LATE_TREND_PERCENT,
+    DEFAULT_LATE_TREND_PERCENT,
     DEFAULT_STRATEGY_SPREAD,
     ET,
     EXPOSURE,
+    FUNDED_STRATEGIES,
     FUNDED_TESTS,
     LATE_TREND,
     LATE_TREND_CLOSE_BUFFER,
@@ -71,6 +71,7 @@ from .engine import (
     D,
     Engine,
     Ledger,
+    OffHours,
     TradeError,
     fee_total,
     jsonify,
@@ -82,7 +83,7 @@ from .engine import (
     scheduled_strategy,
     validate_schedule,
 )
-from .status_context import SENTIMENT_INTERVAL, SENTIMENT_MAX_AGE, StatusContext
+from .status_context import SENTIMENT_INTERVAL, StatusContext
 from .venue import (
     CredentialError,
     Signer,
@@ -96,10 +97,21 @@ from .venue import (
     user_data_path,
 )
 
+if sys.platform == "win32":
+    import msvcrt
+
+    import pywintypes
+    import win32file
+    import winerror
+else:
+    import fcntl
+
+
 ROOT = Path(__file__).resolve().parents[1]
 Mode = Literal["paper", "live"]
 Key = Literal["BTC-15", "ETH-15"]
-StrategyName = Literal["scalp", "range_scalp", "late_trend", "snipe"]
+FundedStrategyName = Literal["late_trend", "snipe"]
+StrategyName = Literal[FundedStrategyName, "scalp", "range_scalp"]
 BalancePercent = Annotated[Decimal, Field(ge=Decimal(".01"), le=Decimal(100), decimal_places=2)]
 LateTrendStartTime = Annotated[int, Field(strict=True, ge=0, le=MAX_LATE_TREND_START)]
 Probability = Annotated[Decimal, Field(gt=0, lt=1, max_digits=6, decimal_places=4)]
@@ -225,13 +237,6 @@ class LateTrendStart(Strict):
         return self
 
 
-class FearGreedSettings(Strict):
-    mode: Mode
-    enabled: bool = Field(strict=True)
-    threshold: int = Field(ge=0, le=100, strict=True)
-    observe: bool = Field(default=False, strict=True)
-
-
 class LateTrendTest(Strict):
     enabled: bool
 
@@ -251,14 +256,19 @@ class HypervisorReferenceUpdate(Strict):
 
 class EntrySchedule(Strict):
     schedule: dict[StrategyName, str] | None
+    off_hours: OffHours | None = None
 
 
-class FundedAutomationArm(Strict):
+class FundedSchedule(EntrySchedule):
+    schedule: dict[FundedStrategyName, str] | None
+
+
+class FundedAutomationArm(FundedSchedule):
     tests: set[str] = Field(default_factory=set)
     knn_margin: Decimal | None = Field(default=None, ge=0, le=1, decimal_places=4)
-    schedule: dict[StrategyName, str] | None = None
+    schedule: dict[FundedStrategyName, str] | None = None
     markets: set[Key] = Field(min_length=1, max_length=len(MARKET_KEYS))
-    strategies: set[StrategyName] = Field(min_length=1, max_length=len(STRATEGIES))
+    strategies: set[FundedStrategyName] = Field(min_length=1, max_length=len(FUNDED_STRATEGIES))
     # Resolve omitted session controls in the engine using the strategies and current
     # account ceiling. Explicit null is invalid for each of these three controls.
     budget: Decimal = Field(default=None, gt=0, le=MAX_FUNDED_PER_BUY, decimal_places=2)
@@ -267,7 +277,7 @@ class FundedAutomationArm(Strict):
     max_orders: int | None = Field(ge=1, le=500)
     duration_minutes: int | None = Field(ge=1, le=1440)
     late_trend_edge_filter: bool = Field(default=False, strict=True)
-    late_trend_percent: BalancePercent = DEFAULT_FUNDED_LATE_TREND_PERCENT
+    late_trend_percent: BalancePercent = DEFAULT_LATE_TREND_PERCENT
     late_trend_rug_test: bool = True
     late_trend_slow_reversal: bool = True
     late_trend_dynamic_sizing: bool = True
@@ -408,6 +418,14 @@ def snapshot(engine, mode, key):
             entries[side] = {"fraction": fraction, "reason": reason}
         risk = {"sample": sample, "entries": entries, "paper_enabled": engine.state("paper").get("hypervisor_enabled", False),
                 "paper_reference_balance": engine.paper_hypervisor_reference_balance()}
+    names = FUNDED_STRATEGIES if mode == "live" else STRATEGIES
+    preset = engine.state("live").get("schedule_preset")
+    # Dropping just the retired slots would silently extend another strategy's hours.
+    review_times = None
+    if preset and set(preset).difference(FUNDED_STRATEGIES):
+        review_times = {name: preset[name] for name in FUNDED_STRATEGIES if name in preset}
+        preset = None
+    off_hours = engine.off_hours(mode)
     signals = engine.signals
     if mode == "live":
         signals = {**engine.signals, **engine.funded_signals} if engine.automation is None else engine.funded_signals
@@ -434,15 +452,13 @@ def snapshot(engine, mode, key):
         "stats": {**metrics, "count": len(win_rows), "wins": sum(num(row["pnl"]) > 0 for row in win_rows),
                   "fees": sum((num(row["fees"]) for row in rows), D(0)), "groups": list(groups.values()),
                   "started": state["started"]},
-        "signals": [signals[key, name] for name in STRATEGIES
+        "signals": [signals[key, name] for name in names
                     if (key, name) in signals and signals[key, name]["slug"] == slug],
-        "funded_schedule_preset": engine.state("live").get("schedule_preset"),
+        "funded_schedule_preset": preset, "funded_schedule_review": review_times,
+        "off_hours": off_hours.model_dump(), "off_hours_percent": off_hours.percent_at(now),
         "paper_schedule": engine.state("paper").get("schedule"),
         "paper_scheduled": scheduled_strategy(engine.state("paper").get("schedule"), engine.clock()),
-        "strategies": engine.running, "spread": engine.spread,
-        "fgi_filter": state.get("fgi_filter", {"enabled": False, "threshold": 15}),
-        "fgi_feed": engine.sentiment_feed() if engine.sentiment_feed else None,
-        "fgi_observations": engine.fgi_observations(mode),
+        "strategies": {name: engine.running[name] for name in names}, "spread": engine.spread,
         "funded_tests": sorted(FUNDED_TESTS),
         "paper_knn": engine.paper_knn_status() if mode == "paper" else None,
         "per_order_limit": engine.per_buy_limit(mode), "funded_allocation": engine.funded_allocation(),
@@ -460,8 +476,6 @@ def snapshot(engine, mode, key):
         "paper_late_trend_momentum": engine.paper_late_trend_momentum(),
         "paper_late_trend_offer_band": engine.strategy_test("paper", "late_trend_offer_band"),
         "paper_late_trend_hedge": engine.paper_late_trend_hedge(),
-        "pause_during_market_chaos": engine.market_chaos_enabled(mode),
-        "market_chaos_reason": engine.market_chaos_reason(mode, market, now) if market else None,
         "paper_late_trend_filter": engine.paper_late_trend_filter(),
         "paper_late_trend_dynamic_sizing": engine.paper_late_trend_dynamic_sizing(),
         "funded_late_trend_dynamic_sizing_supported": True,
@@ -595,18 +609,25 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @asynccontextmanager
     async def lifespan(app):
         db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with db.with_suffix(".lock").open("a+") as db_lock:
-            try:
-                fcntl.flock(db_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError("Another PolySniper15m process owns this ledger") from exc
+        with db.with_suffix(".lock").open("a+b") as db_lock:
+            if sys.platform == "win32":
+                try:
+                    win32file.LockFile(msvcrt.get_osfhandle(db_lock.fileno()), 0, 0, 1, 0)
+                except pywintypes.error as exc:
+                    if exc.winerror != winerror.ERROR_LOCK_VIOLATION:
+                        raise
+                    raise RuntimeError("Another PolySniper15m process owns this ledger") from exc
+            else:
+                try:
+                    fcntl.flock(db_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError("Another PolySniper15m process owns this ledger") from exc
             venue = feeds.DemoVenue() if demo else Venue()
             engine = supplied_engine or Engine(Ledger(db), venue, demo=demo, recording=recording, knn_margin=knn_margin)
             app.state.engine = engine
             app.state.status_history = status.StatusHistory(engine.ledger.conn)
             app.state.stats_log = stats_log.StatsLog(engine.ledger.conn, getattr(update_service, "installed", None))
             app.state.status_context = StatusContext(engine.ledger.conn, engine.clock, demo=engine.demo)
-            engine.sentiment_feed = lambda: app.state.status_context.cached("sentiment", SENTIMENT_MAX_AGE)
             if not demo and (credentials is not None or not login_required):
                 try:
                     startup_id = key_id
@@ -1174,24 +1195,30 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             engine.ledger.save(body.mode)
         return {"ok": True}
 
+    def save_schedule(engine, mode, body):
+        validate_schedule(body.schedule)
+        state = engine.state(mode)
+        state["schedule_preset" if mode == "live" else "schedule"] = body.schedule
+        if body.off_hours is not None:
+            state["off_hours"] = body.off_hours.model_dump(mode="json")
+        hours = engine.off_hours(mode)
+        sizing = f"{hours.start}–{hours.end} at {hours.percent}%" if hours.enabled else "off"
+        label = "Funded schedule preset" if mode == "live" else "Daily entry schedule"
+        engine.event(mode, f"{label} (ET) · {body.schedule or 'off'} · Off-hours sizing {sizing}")
+        engine.ledger.save(mode)
+
     @app.post("/api/funded-schedule-preset")
-    async def funded_schedule_preset(body: EntrySchedule, engine: E):
+    async def funded_schedule_preset(body: FundedSchedule, engine: E):
         async with mutate(engine):
             if engine.automation is not None:
                 raise TradeError("Stop funded automation before changing the saved schedule")
-            validate_schedule(body.schedule)
-            engine.state("live")["schedule_preset"] = body.schedule
-            engine.event("live", f"Funded schedule preset (ET): {body.schedule or 'off'}")
-            engine.ledger.save("live")
+            save_schedule(engine, "live", body)
         return {"ok": True}
 
     @app.post("/api/paper-schedule")
     async def paper_schedule(body: EntrySchedule, engine: E):
         async with mutate(engine):
-            validate_schedule(body.schedule)
-            engine.state("paper")["schedule"] = body.schedule
-            engine.event("paper", f"Daily entry schedule (ET): {body.schedule or 'off'}")
-            engine.ledger.save("paper")
+            save_schedule(engine, "paper", body)
         return {"ok": True}
 
     @app.post("/api/strategy")
@@ -1202,16 +1229,6 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             engine.set_paper_strategy(body.name, body.enabled)
             engine.event("paper", f"{body.name.replace('_', ' ').title()} {'enabled' if body.enabled else 'paused'} in paper")
             engine.ledger.save("paper")
-        return {"ok": True}
-
-    @app.post("/api/fear-greed-filter")
-    async def fear_greed_filter(body: FearGreedSettings, engine: E):
-        async with mutate(engine):
-            if body.observe and body.enabled:
-                raise TradeError("Observation cannot be combined with blocking")
-            engine.state(body.mode)["fgi_filter"] = {"enabled": body.enabled, "threshold": body.threshold, "observe": body.observe}
-            engine.event(body.mode, f"Fear & Greed UP filter {'enabled' if body.enabled else 'disabled'} (cutoff {body.threshold})")
-            engine.ledger.save(body.mode)
         return {"ok": True}
 
     @app.post("/api/paper-strategy-spread")
@@ -1301,13 +1318,6 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     async def paper_late_trend_start(body: LateTrendStart, engine: E):
         async with mutate(engine):
             engine.set_paper_late_trend_start(body.seconds, automatic=body.automatic)
-        return {"ok": True}
-
-    @app.post("/api/market-chaos/{mode}")
-    async def market_chaos(mode: Literal["paper", "live"], body: LateTrendTest, engine: E):
-        async with mutate(engine):
-            engine.state(mode)["pause_during_market_chaos"] = body.enabled
-            engine.ledger.save(mode)
         return {"ok": True}
 
     @app.post("/api/paper-late-trend-filter")
@@ -1475,6 +1485,9 @@ async def connect_account(engine, key_id, secret=None, *, user_data=None, rememb
 
 
 def default_data_dir() -> Path:
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        return (local if local.is_absolute() else Path.home() / "AppData/Local") / "Roundline"
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Roundline"
     data_home = os.environ.get("XDG_DATA_HOME", "")

@@ -120,7 +120,7 @@ def test_snipe_exit_study_mirrors_entry_and_holds_past_the_target(tmp_path):
     path.write_text("".join(json.dumps(dict(received=start + t, kind=k, data=d)) + "\n" for t, k, d in events))
     output = io.StringIO()
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
-                                profile=Profile("snipe", session_pause=False)))
+                                profile=Profile("snipe")))
     partition = result["partitions"]["holdout"]
     for scenario in ("ordinary", "stress"):
         arms = partition["scenarios"][scenario]["arms"]
@@ -154,7 +154,7 @@ def test_snipe_reversal_replay_shares_entries_and_prices_the_missed_recovery(tmp
     path = tmp_path / "reversal.jsonl"
     path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in events))
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
-                                profile=Profile("snipe-reversal", session_pause=False)))
+                                profile=Profile("snipe-reversal")))
     holdout = result["partitions"]["holdout"]
     assert holdout["status"]["full_reversal"] == "insufficient_evidence"
     for scenario in holdout["scenarios"].values():
@@ -183,7 +183,7 @@ def test_snipe_runner_replay_leaves_only_paid_for_quantity_to_settle(tmp_path, p
     path = tmp_path / "runner.jsonl"
     path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in frames))
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(5), D(10), D(20)), io.StringIO(), "test",
-                                profile=Profile("snipe-runner", budget=D(5), session_pause=False)))
+                                profile=Profile("snipe-runner", budget=D(5))))
     for scenario in result["partitions"]["holdout"]["scenarios"].values():
         base, runner = (scenario["arms"][name] for name in ("baseline", "runner"))
         assert base["deployed_usd"] == runner["deployed_usd"]
@@ -213,7 +213,7 @@ def test_snipe_scale_replay_compares_single_and_staged_entries_after_latency(tmp
     path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in events))
     stream = io.StringIO()
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D("7.5"), D(15), D(20)), stream, "test",
-                                profile=Profile("snipe-scale", budget=D(5), session_pause=False)))
+                                profile=Profile("snipe-scale", budget=D(5))))
     for scenario in result["partitions"]["holdout"]["scenarios"].values():
         base, larger, scale = (scenario["arms"][name] for name in ("baseline", "larger_entry", "scale_in"))
         assert all(arm["reconciled"] for arm in (base, larger, scale))
@@ -265,7 +265,7 @@ def test_snipe_chop_study_only_enters_on_fresh_aligned_index_trends(tmp_path):
 
     output = io.StringIO()
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(20)), output, "test",
-                                profile=Profile("snipe-chop", session_pause=False)))
+                                profile=Profile("snipe-chop")))
     rows = [json.loads(line) for line in output.getvalue().splitlines()]
     holdout = result["partitions"]["holdout"]
     assert holdout["status"]["trend_filter"] == "insufficient_evidence"
@@ -297,7 +297,7 @@ def test_snipe_range_study_compares_legacy_entries_with_centered_and_offset_targ
     path = tmp_path / "range.jsonl"
     path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in events))
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
-                                profile=Profile("snipe-range", session_pause=False)))
+                                profile=Profile("snipe-range")))
     for scenario in result["partitions"]["holdout"]["scenarios"].values():
         arms = scenario["arms"]
         assert set(arms["baseline"]["net_by_market"]) == {"center", "offset"}
@@ -328,7 +328,7 @@ def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_
 
     output = io.StringIO()
     report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
-                                profile=Profile("snipe-edge", session_pause=False)))
+                                profile=Profile("snipe-edge")))
     holdout = report["partitions"]["holdout"]
     assert holdout["scored_rounds"] == 2 and holdout["status"]["fee_edge"] == "insufficient_evidence"
     for scenario, expected_size in (("ordinary", 2), ("stress", 1)):
@@ -371,7 +371,7 @@ def late_trend_capture(tmp_path, assets, *, cheaper_after=None):
 def test_late_trend_btc_only_keeps_skipped_eth_winner_in_comparison(tmp_path):
     path = late_trend_capture(tmp_path, ["ETH", "BTC"])
     report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
-                                profile=Profile("late-trend-markets", session_pause=False)))
+                                profile=Profile("late-trend-markets")))
     holdout = report["partitions"]["holdout"]
     assert holdout["scored_rounds"] == 2
     for scenario in holdout["scenarios"].values():
@@ -387,7 +387,7 @@ def test_late_trend_btc_only_keeps_skipped_eth_winner_in_comparison(tmp_path):
 def test_late_trend_offer_band_replays_skips_and_later_qualifying_quotes(tmp_path, cheaper_after):
     path = late_trend_capture(tmp_path, ["ETH"], cheaper_after=cheaper_after)
     report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
-                                profile=Profile("late-trend-offer-band", session_pause=False)))
+                                profile=Profile("late-trend-offer-band")))
     holdout = report["partitions"]["holdout"]
     assert holdout["scored_rounds"] == 1 and holdout["status"]["offer_band"] == "insufficient_evidence"
     for scenario in holdout["scenarios"].values():
@@ -407,7 +407,7 @@ def test_late_trend_offer_band_replays_skips_and_later_qualifying_quotes(tmp_pat
 def test_late_trend_fee_edge_skips_a_baseline_fill_on_eth(tmp_path):
     path = late_trend_capture(tmp_path, ["ETH"])
     report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
-                                profile=Profile("late-trend-edge", session_pause=False)))
+                                profile=Profile("late-trend-edge")))
     arms = report["partitions"]["holdout"]["by_asset"]["ETH"]["scenarios"]["ordinary"]["arms"]
     assert arms["baseline"]["filled_entries"] == 1
     assert arms["fee_edge"]["filled_entries"] == 0
@@ -435,7 +435,7 @@ def test_smollm_replay_makes_one_decision_and_keeps_the_same_controls(tmp_path):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     output = io.StringIO()
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
-                                profile=Profile("late-trend-smollm", session_pause=False)))
+                                profile=Profile("late-trend-smollm")))
     holdout = result["partitions"]["holdout"]
     assert holdout["status"]["smollm"] == "insufficient_evidence"
     assert holdout["scored_rounds"] == 2
@@ -464,7 +464,7 @@ def test_smollm_never_overrides_earlier_gates(tmp_path, price, limit, reason):
     path = late_trend_capture(tmp_path, ["ETH"], cheaper_after=price)
     output = io.StringIO()
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(limit), D(6), D(10)), output, "test",
-                                profile=Profile("late-trend-smollm", session_pause=False)))
+                                profile=Profile("late-trend-smollm")))
     assert '"momentum_decision"' not in output.getvalue()
     for scenario in result["partitions"]["holdout"]["scenarios"].values():
         for arm in ("smollm", "contract_momentum", "baseline"):
@@ -561,7 +561,7 @@ def test_snipe_recovery_replay_two_stops_then_one_target(tmp_path):
     path = tmp_path / "recovery.jsonl"
     path.write_text("".join(json.dumps(dict(received=t, kind=k, data=d)) + "\n" for t, k, d in sorted(events, key=lambda row: row[0])))
     result = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
-                                profile=Profile("snipe-recovery", session_pause=False)))
+                                profile=Profile("snipe-recovery")))
     for scenario in result["partitions"]["holdout"]["scenarios"].values():
         fixed, recovery = (scenario["arms"][name] for name in ("fixed_stop", "recovery"))
         assert fixed["reconciled"] and recovery["reconciled"]

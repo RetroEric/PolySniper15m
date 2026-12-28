@@ -10,7 +10,7 @@ type State = {
   book: { fresh: boolean; age: number } | null;
   depth: Record<Side, { buy: [Cash, Cash][]; sell: [Cash, Cash][] }>;
   positions: Position[]; orders: Order[]; per_order_limit?: Cash;
-  account: { connected: boolean }; stats: { daily_loss_reached: boolean };
+  account: { connected: boolean }; stats: { daily_loss_reached: boolean; daily_risk_remaining?: Cash };
 };
 type Context = { mode: Mode; key: string; state?: State; fresh: boolean; now: number };
 type Options = {
@@ -79,10 +79,12 @@ export function setupManualDesk({ context, api, refresh, changeMode }: Options) 
       const selected = Number(b.dataset.manualTarget) === target;
       b.classList.toggle('on', selected); b.setAttribute('aria-pressed', String(selected)); b.disabled = busy;
     }
+    const remaining = s?.stats.daily_risk_remaining;
+    const buyCap = Math.min(Number(s?.per_order_limit ?? 10), Number(remaining ?? Infinity));
     for (const b of buttons('[data-manual-action]')) {
       const buy = b.dataset.manualAction === 'buy';
       b.disabled = !enabled || (buy
-        ? Boolean(s?.halt || s?.stats.daily_loss_reached || holding || !market || market.end - c.now <= 10 || Number(b.dataset.amount) > Number(s?.per_order_limit ?? 10))
+        ? Boolean(s?.halt || s?.stats.daily_loss_reached || holding || !market || market.end - c.now <= 10 || Number(b.dataset.amount) > buyCap)
         : !manualHolding || manualHolding.side !== side);
       b.textContent = `${buy ? 'Buy' : 'Sell ≈'} $${b.dataset.amount} ${side}`;
     }
@@ -104,7 +106,8 @@ export function setupManualDesk({ context, api, refresh, changeMode }: Options) 
             : working ? 'Resolve the working order for this round before another order.'
               : s?.halt ? 'New buys are paused. Exits remain available.'
                 : s?.stats.daily_loss_reached ? 'Daily loss limit reached. Exits remain available.'
-                  : `One click submits the selected ${side} order. Buy cap: $${s?.per_order_limit ?? 10}.`);
+                  : buyCap < 2 ? 'No buy preset fits the current limits. Exits remain available.'
+                  : `One click submits the selected ${side} order. Buy cap is $${buyCap.toFixed(2)}.`);
     const orders = (s?.orders ?? []).filter(o => o.source === 'manual_desk' && o.slug === market?.slug).slice(0, 5);
     const fingerprint = JSON.stringify([orders, busy, c.mode]);
     if (fingerprint !== ordersFingerprint) {

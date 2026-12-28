@@ -45,20 +45,9 @@ def session_events(year, month):
     return tuple(sorted(events))
 
 
-# Late Trend uses the full calendar for its historical comparison feature.
-PAUSE_EXCHANGES = frozenset({"XNYS", "XTKS", "XLON"})
-PAUSE_LEAD = 15 * 60
-PAUSE_AFTER = {"open": 30 * 60, "close": 15 * 60}
-
-
-@lru_cache(maxsize=4)
-def pause_events(year, month):
-    return tuple(event for event in session_events(year, month) if event[1] in PAUSE_EXCHANGES)
-
-
-def adjacent_events(now, *, pause_only=False):
+def adjacent_events(now):
     date = datetime.fromtimestamp(now, tz=UTC)
-    events = (pause_events if pause_only else session_events)(date.year, date.month)
+    events = session_events(date.year, date.month)
     index = bisect_right(events, now, key=itemgetter(0))
     previous = events[index - 1] if index else None
     upcoming = events[index] if index < len(events) else None

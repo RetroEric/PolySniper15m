@@ -150,10 +150,6 @@ details[open] > summary .accent { rotate: 45deg; }
 .signals-panel { margin-top: 12px; }
 .strategy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .strategy-grid > div + div { border-left: 1px solid var(--edge); }
-.strategy-grid > div > :is(.shortcut-setting, #market-chaos-help, #market-chaos-status) { margin: 10px 13px; }
-#fgi-filter-form { display: grid; grid-template-columns: 1fr auto; padding-block: 12px; border-top: 1px solid var(--edge-subtle); }
-#fgi-filter-form :is(p, #fgi-observations) { grid-column: 1 / -1; }
-#fgi-filter-mode { background: var(--surface); color: var(--ink); padding: 6px; border-radius: 5px; }
 .signal-settings { flex-wrap: wrap; }
 .signal-row, .signal-settings { border-bottom: 1px solid var(--edge-subtle); padding: 8px 13px; min-height: 40px; }
 .signal-row:last-child { border-bottom: 0; }
@@ -272,7 +268,6 @@ dialog::backdrop { background: #080b10bb; }
   #funded-running { order: 1; flex-basis: 100%; }
   .intro { margin: 8px 0; }
   .intro h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  #fgi-filter-form { grid-template-columns: minmax(0, 1fr); }
   .journal-actions .secondary { white-space: normal; }
   .chart-head #round-window { order: 1; width: 100%; text-align: left; }
   .intro-right { width: 100%; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -339,7 +334,16 @@ dialog::backdrop { background: #080b10bb; }
 .daily-cycle { padding: 9px 13px; color: var(--muted); font-size: 12px; }
 .daily-cycle summary { cursor: pointer; }
 .daily-cycle p { margin: 8px 0; line-height: 1.45; }
-.daily-cycle input[type="time"] { width: 100%; min-width: 0; color-scheme: dark; }
+.daily-cycle input[type="time"], .daily-cycle input[type="number"], .daily-cycle select {
+  width: 100%; min-width: 0; color-scheme: dark; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--edge); border-radius: 6px; padding: 7px; min-height: 36px;
+}
+.daily-cycle .automation-limits > label { min-width: 0; }
+.daily-cycle .off-hours { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--edge-subtle); }
+.daily-cycle .off-hours > label, .daily-cycle > label { display: flex; align-items: center; gap: 7px; color: var(--ink); }
+.daily-cycle input:disabled, .daily-cycle select:disabled { opacity: .7; }
+#off-hours-status { color: var(--muted); }
+#off-hours-status.active { color: var(--accent); }
 .daily-cycle input[type="checkbox"] { width: auto; accent-color: var(--accent); }
 #paper-times { margin: 10px 0; }
 

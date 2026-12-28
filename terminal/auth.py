@@ -7,7 +7,7 @@ import tempfile
 from getpass import getpass
 from pathlib import Path
 
-from .venue import read_private_file
+from .venue import protect_private_content, read_private_file
 
 
 def password_hash(password, salt):
@@ -43,10 +43,10 @@ def save_login(path: Path, password, *, username=None, replace=False):
     if username is not None:
         record["username"] = username
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
         try:
-            json.dump(record, file)
+            file.write(protect_private_content(json.dumps(record)))
             file.flush()
             os.fsync(file.fileno())
             file.close()

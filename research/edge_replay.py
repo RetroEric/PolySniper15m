@@ -91,7 +91,6 @@ class Profile:
     late_start: int = REPLAY_PAPER_SETTINGS["late_trend_start_after"]
     rug: bool = False
     slow: bool = False
-    session_pause: bool = True
     smollm_model: InitVar[Path | None] = None
     smollm: dict | None = field(init=False, default=None)
 
@@ -191,7 +190,6 @@ class StudyEngine(Engine):
             self.spread = profile.spread
             self.state("paper").update(late_trend_start_after=profile.late_start, late_trend_rug_test=profile.rug,
                                        late_trend_slow_reversal=profile.slow,
-                                       pause_during_market_chaos=profile.session_pause,
                                        per_buy_limit=profile.budget, daily_loss_limit=limits.session)
         if profile.name == "schedule" and arm == "baseline":
             self.state("paper")["schedule"] = DAILY_SCHEDULE
