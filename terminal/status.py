@@ -3,10 +3,12 @@
 import asyncio
 import time
 from collections import defaultdict
+from datetime import datetime, timedelta
 from decimal import Decimal
 
+from . import trade_context
 from .engine import (
-    FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, MARKET_KEYS, elapsed_label, reserved_buys,
+    ET, FUNDED_MARKET_KEYS, LATE_TREND, LATE_TREND_CLOSE_BUFFER, MARKET_KEYS, elapsed_label, reserved_buys,
     scheduled_strategy, usable_book,
 )
 from .venue import AccountBalance, VenueError, num
@@ -82,45 +84,97 @@ class StatusHistory:
             await asyncio.sleep(SAMPLE_SECONDS - engine.clock() % SAMPLE_SECONDS)
 
 
+def earnings_breakdown(rows, start, end):
+    """Include quiet hours. Repeated local hours have distinct Unix timestamps."""
+    hourly = defaultdict(list)
+    daily = defaultdict(list)
+    for row in rows:
+        hourly[int(row["time"] // 3600) * 3600].append(row)
+    hours, days = [], []
+
+    def bucket(begin, finish, exits):
+        scores = trade_context.performance(exits)
+        return {"start": begin, "end": finish, "pnl": scores["net_usd"], "count": scores["exits"],
+                "wins": scores["wins"], "losses": scores["losses"], "fees": scores["fees_usd"]}
+
+    for hour in range(int(start // 3600) * 3600, int(end) + 1, 3600):
+        if hour == end and not hourly[hour]:
+            break
+        hours.append(bucket(hour, hour + 3600, hourly[hour]))
+        midnight = datetime.fromtimestamp(hour, ET).replace(hour=0, minute=0, second=0, microsecond=0)
+        daily[midnight].extend(hourly[hour])
+    for midnight, exits in daily.items():
+        days.append(bucket(midnight.timestamp(), (midnight + timedelta(days=1)).timestamp(), exits))
+    return hours, days
+
+
+def earnings(rows, start, end):
+    if start is None:
+        return None
+    scores = trade_context.performance(rows)
+    elapsed = num(end - start)
+    hourly, daily = earnings_breakdown(rows, start, end)
+    return {
+        **scores,
+        "per_hour": scores["net_usd"] * 3600 / elapsed if elapsed >= 3600 else None,
+        "per_day": scores["net_usd"] * 86400 / elapsed if elapsed >= 86400 else None,
+        "hourly": hourly, "daily": daily,
+    }
+
+
 def history(engine, store, hours, mode="live"):
     now = engine.clock()
     start = now - hours * 3600
     journal = engine.state(mode)
     account = journal.get("account")
     coverage = journal["started"] if mode == "paper" or account else None
-    rows = sorted((row for row in journal["blotter"] if row["time"] <= now), key=lambda row: row["time"])
-    if rows:
-        coverage = min(coverage or rows[0]["time"], rows[0]["time"])
+    if coverage is not None and coverage > now:
+        coverage = None
+    week_start = now - 168 * 3600
+    recent = []
+    for row in journal["blotter"]:
+        if row["time"] > now:
+            continue
+        if coverage is None or row["time"] < coverage:
+            coverage = row["time"]
+        if row["time"] >= week_start:
+            recent.append(row)
+    recent.sort(key=lambda row: row["time"])
     profit_start = max(start, coverage) if coverage is not None else None
-    profit = [{"time": profit_start, "value": ZERO}] if profit_start is not None and profit_start <= now else []
+    rows = [row for row in recent if row["time"] >= start]
+    profit = [{"time": profit_start, "value": ZERO}] if profit_start is not None else []
     total = ZERO
     for row in rows:
-        if profit_start is not None and row["time"] >= profit_start:
-            total += num(row["pnl"])
-            profit.append({"time": row["time"], "value": total})
+        total += num(row["pnl"])
+        profit.append({"time": row["time"], "value": total})
     if profit:
         profit.append({"time": now, "value": total})
 
-    week_start = max(now - 168 * 3600, coverage) if coverage is not None else None
-    week = [num(row["pnl"]) for row in rows if week_start is not None and row["time"] >= week_start]
-    cumulative = peak = drawdown = ZERO
-    for value in week:
-        cumulative += value
-        peak = max(peak, cumulative)
-        drawdown = max(drawdown, peak - cumulative)
+    def trailing(seconds):
+        if coverage is None or coverage > now - seconds:
+            return None
+        return sum((num(row["pnl"]) for row in recent if row["time"] >= now - seconds), ZERO)
+
+    if mode == "paper":
+        balances = [] if profit_start is None else store.paper_equity_points(profit_start, now, SAMPLE_SECONDS)
+    else:
+        balances = store.points(account, start, now)
+
+    # Keep the original seven-day projection for clients using the previous dashboard.
+    week = trade_context.performance(recent)
+    cumulative = week["net_usd"]
     rating = "Insufficient data"
-    if week:
+    if recent:
         rating = "Profitable" if cumulative > 0 else "Losing" if cumulative < 0 else "Flat"
-    day_start = now - 86400
     return {
         "mode": mode, "start": start, "end": now,
-        "balances": (store.paper_equity_points(max(start, coverage), now, SAMPLE_SECONDS) if mode == "paper"
-                     else store.points(account, start, now)),
-        "profit": profit, "profit_start": profit_start,
-        "day": sum((num(row["pnl"]) for row in rows if row["time"] >= day_start), ZERO)
-        if coverage is not None and coverage <= day_start else None,
-        "performance": {"start": week_start, "end": now, "rating": rating, "count": len(week),
-                        "pnl": cumulative if week else None, "drawdown": drawdown if week else None},
+        "balances": balances, "profit": profit, "profit_start": profit_start,
+        "hour": trailing(3600), "day": trailing(86400),
+        "earnings": earnings(rows, profit_start, now),
+        "performance": {"start": max(week_start, coverage) if coverage is not None else None,
+                        "end": now, "rating": rating, "count": len(recent),
+                        "pnl": cumulative if recent else None,
+                        "drawdown": week["max_realized_drawdown_usd"] if recent else None},
     }
 
 
@@ -281,7 +335,7 @@ def live(engine, store, mode="live"):
         "readiness_issues": readiness_issues(engine, mode),
         "worker": "Restarting" if engine.restarting else "Starting" if seen is None else "Online" if 0 <= now - seen <= 15 else "Stale",
         "positions": len(journal["positions"]), "unresolved": sum(unresolved(row) for row in orders),
-        "logs": activity_log(journal, orders),
+        "exit_count": len(journal["blotter"]), "logs": activity_log(journal, orders),
     }
     if mode == "paper":
         metrics = engine.metrics(mode)

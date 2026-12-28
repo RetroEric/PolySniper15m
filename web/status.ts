@@ -11,14 +11,20 @@ type Balance = { time: number; balance: Amount; buying_power: Amount };
 type Live = {
   readiness_issues?: string[];
   now: number; demo: boolean; heartbeat: number | null; worker: string; gate: string;
-  positions: number; unresolved: number; basis: Amount; reserved: Amount; rounds: Round[]; logs: Log[];
+  positions: number; unresolved: number; basis: Amount; reserved: Amount; exit_count: number; rounds: Round[]; logs: Log[];
 } & (
   | { mode: 'paper'; strategies: string[]; scheduled: string | null; account: Balance & { cash: Amount } }
   | { mode: 'live'; session: { started: number; expires: number | null } | null; session_reason: string;
       account: Balance | null; account_connected: boolean; balance_failed: boolean }
 );
+type Interval = { start: number; end: number; pnl: Amount; fees: Amount; count: number; wins: number; losses: number };
+type Earnings = {
+  exits: number; wins: number; losses: number; flat: number;
+  net_usd: Amount; per_hour: Amount; per_day: Amount; mean_net_usd: Amount;
+  fees_usd: Amount; max_realized_drawdown_usd: Amount; hourly: Interval[]; daily: Interval[];
+};
 type History = { mode: Mode; start: number; end: number; balances: Point[]; profit: Point[]; profit_start: number | null;
-  day: Amount; performance: { start: number | null; end: number; rating: string; count: number; pnl: Amount; drawdown: Amount } };
+  hour: Amount; day: Amount; earnings: Earnings | null };
 type Feed<T> = { status: string; fetched: number | null; data: T | null };
 type Context = {
   now: number; month: string; sessions: { name: string; active: boolean; next: number | null; covered: boolean }[];
@@ -28,7 +34,10 @@ type Context = {
 };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
-const text = (id: string, value: string) => { $(id).textContent = value; };
+const text = (id: string, value: string) => {
+  const node = $(id);
+  if (node.textContent !== value) node.textContent = value;
+};
 const paper = new URLSearchParams(location.search).get('mode') === 'paper';
 const mode = paper ? 'paper' : 'live';
 const label = paper ? 'Paper' : 'Funded';
@@ -45,7 +54,6 @@ text('automation-heading', paper ? 'Paper bots' : 'Funded automation');
 text('rounds-heading', label + ' market activity');
 text('logs-heading', label + ' activity log');
 if (paper) {
-  $('paper-cash').hidden = false;
   text('available-heading', 'Available cash');
   for (const link of document.querySelectorAll<HTMLAnchorElement>('.topbar a')) link.search = '?mode=paper';
 }
@@ -60,9 +68,17 @@ const stampFormat = new Intl.DateTimeFormat('en-US', { timeZone: zone, month: 's
   hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
 const dateFormat = new Intl.DateTimeFormat('en-US', { timeZone: zone, month: 'short', day: 'numeric' });
 const tickFormat = new Intl.DateTimeFormat('en-US', { timeZone: zone, hour: 'numeric', minute: '2-digit' });
+const hourFormat = new Intl.DateTimeFormat('en-US', { timeZone: zone, month: 'short', day: 'numeric',
+  hour: 'numeric', timeZoneName: 'short' });
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const signed = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero',
+  maximumFractionDigits: 4 });
 const axisUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 2 });
-const money = (value: Amount) => value === null ? 'Unavailable' : usd.format(Number(value));
+const blank = '–';
+const money = (value: Amount) => value == null ? blank : usd.format(Number(value));
+const net = (value: Amount) => value == null ? blank : Math.abs(Number(value)) < .01
+  ? signed.format(Number(value)) : (Number(value) > 0 ? '+' : '') + money(value);
+const rate = (wins: number, count: number) => count ? `${Number((wins / count * 100).toFixed(1))}%` : blank;
 const stamp = (value: number) => stampFormat.format(value * 1000);
 const rangeDate = (value: number) => dateFormat.format(value * 1000);
 function duration(value: number, hasHours = false) {
@@ -73,7 +89,7 @@ function duration(value: number, hasHours = false) {
   return hasHours && hours ? `${hours}h ${minutes}m` : `${minutes}:${tail}`;
 }
 function setAmount(id: string, value: Amount) {
-  text(id, money(value));
+  text(id, net(value));
   $(id).classList.toggle('up-text', value !== null && Number(value) > 0);
   $(id).classList.toggle('down-text', value !== null && Number(value) < 0);
 }
@@ -89,6 +105,7 @@ let lost = false;
 let history: History | null = null;
 let historyRequest = 0;
 let historyRange = 24;
+let view: 'trend' | 'hourly' | 'daily' = 'trend';
 let context: Context | null = null;
 let follow = true;
 let lastLogs = '';
@@ -96,24 +113,31 @@ const serverNow = () => Date.now() / 1000 + clockOffset;
 
 function renderRounds(rounds: Round[]) {
   const nodes = rounds.map((round) => {
-    const card = element('article', undefined, 'status-market');
+    const card = element('article', undefined, 'status-market panel');
     const header = element('div');
-    const timer = element('span', '—', 'mono muted');
+    const timer = element('span', blank, 'mono muted');
     if (round.end && round.current) timer.dataset.ends = String(round.end);
     if (!round.current) timer.textContent = round.slug ? 'Earlier round' : '';
     timer.title = round.end ? stamp(round.end) : '';
-    header.append(element('strong', round.key), timer);
+    if (round.key === 'BTC-15' || round.key === 'ETH-15') {
+      const btc = round.key === 'BTC-15';
+      const icon = element('span', btc ? '₿' : '◆', 'asset ' + (btc ? 'bitcoin' : 'ether'));
+      icon.setAttribute('aria-hidden', 'true');
+      card.append(icon);
+    }
+    header.append(element('strong', round.key));
     const state = element('div', round.status, 'status-market-state');
     if (round.status === 'Awaiting reconciliation' || round.status === 'Awaiting account reconciliation') state.classList.add('accent');
-    if (round.has_position) state.classList.add('up-text');
-    card.append(header, state);
+    else if (round.has_position) state.classList.add('up-text');
     if (round.start) {
       const range = round.end
         ? `${tickFormat.format(round.start * 1000)} to ${tickFormat.format(round.end * 1000)} ET`
         : stamp(round.start);
-      card.append(element('div', range, 'small muted'));
+      header.append(element('div', range, 'small muted'));
     }
-    card.append(element('div', round.detail || (round.has_position ? 'Position open' : 'No open position'), 'small muted'));
+    const info = element('div', undefined, 'market-info');
+    info.append(state, element('div', round.detail || (round.has_position ? 'Position open' : 'No open position'), 'small muted'));
+    card.append(header, timer, info);
     if (round.slug) card.title = round.slug;
     return card;
   });
@@ -158,7 +182,8 @@ function renderClock() {
   if (!live) return;
   const worker = lost ? 'Connection lost' : live.worker;
   $('worker-status').className = 'status ' + (worker === 'Online' ? 'online' : 'warn');
-  text('worker-label', [worker, live.heartbeat && stamp(live.heartbeat)].filter(Boolean).join(' · '));
+  text('worker-label', worker === 'Connection lost' ? worker : 'Worker ' + worker.toLowerCase());
+  $('worker-status').title = live.heartbeat ? 'Last heartbeat · ' + stamp(live.heartbeat) : '';
   if (live.mode === 'paper') {
     const strategies = live.strategies.map(name => strategyNames[name] ?? name);
     const status = !strategies.length ? 'Off' : live.gate === 'Open' ? 'Active' : 'Paused';
@@ -174,7 +199,7 @@ function renderClock() {
     text('automation-meta', `Entries last known ${live.gate.toLowerCase()} · ${stamp(live.now)}`);
   } else {
     const session = live.session;
-    text('automation', session ? 'Active' : live.demo ? 'Offline demo' : 'Off');
+    text('automation', session ? 'Active' : 'Off');
     text('automation-meta', session
       ? `Entries ${live.gate.toLowerCase()} · Running ${duration(now - session.started, true)} · ${session.expires === null ? 'Unlimited time' : `Ends ${tickFormat.format(session.expires * 1000)} ET`}`
       : `Entries ${live.gate.toLowerCase()}${live.session_reason === 'Off' ? '' : ` · ${live.session_reason}`}`);
@@ -187,7 +212,7 @@ function renderClock() {
 function renderLive() {
   if (!live) {
     text('worker-label', 'Connection lost');
-    for (const id of ['balance-meta', 'automation-meta', 'log-meta']) text(id, 'Connection lost');
+    for (const id of ['balance-meta', 'automation-meta', 'cash', 'log-meta']) text(id, 'Connection lost');
     $('worker-status').className = 'status warn';
     return;
   }
@@ -195,14 +220,15 @@ function renderLive() {
   text('balance', money(account?.balance ?? null));
   text('buying-power', money(account?.buying_power ?? null));
   if (live.mode === 'paper') {
-    text('cash', money(live.account.cash));
+    text('cash', Number(live.reserved) > 0 ? 'Paper cash · ' + money(live.account.cash) : 'No buy reservations');
     text('balance-meta', lost ? `Stale · ${stamp(live.now)}` : account?.balance == null
       ? 'Waiting for a quote or settlement' : live.demo ? 'Simulated · Offline demo' : 'Cash plus marked positions');
-  } else if (account) {
-    const state = lost || !live.account_connected || live.balance_failed || serverNow() - account.time > 330 ? 'Stale' : 'Confirmed';
-    text('balance-meta', `${state} · ${stamp(account.time)}`);
   } else {
-    text('balance-meta', live.demo ? 'Offline demo' : !live.account_connected ? 'Funded account disconnected'
+    const stale = lost || !live.account_connected || live.balance_failed || !account || serverNow() - account.time > 330;
+    text('cash', live.demo ? 'Offline demo' : !live.account_connected ? 'Account disconnected'
+      : stale ? 'Waiting for a refresh' : 'Available at exchange');
+    text('balance-meta', account ? `${stale ? 'Stale' : account.balance == null ? 'Buying power only' : 'Confirmed'} · ${stamp(account.time)}`
+      : live.demo ? 'Offline demo' : !live.account_connected ? 'Funded account disconnected'
       : live.balance_failed ? 'Exchange balance unavailable' : 'Waiting for a balance snapshot');
   }
   text('exposure', money(Number(live.basis) + Number(live.reserved)));
@@ -222,9 +248,12 @@ async function pollLive() {
   try {
     const next = await read<Live>(`/api/status/live?mode=${mode}`);
     if (next.mode !== mode) throw new Error('Unexpected account mode');
+    const refresh = live && (lost || next.exit_count !== live.exit_count ||
+      (next.mode === 'live' && live.mode === 'live' && next.account_connected !== live.account_connected));
     live = next;
     clockOffset = live.now - Date.now() / 1000;
     lost = false;
+    if (refresh) void loadHistory();
   } catch {
     lost = true;
   }
@@ -245,36 +274,40 @@ function draw(id: string, data: Point[], start: number, end: number, step: boole
   const left = 57, right = width - 10, top = 9, bottom = height - 25;
   const px = (time: number) => left + (right - left) * (time - start) / Math.max(1, end - start);
   const valid = data.filter((point) => point.value !== null);
+  if (!valid.length) return;
   const amounts = valid.map((point) => Number(point.value));
-  let min = amounts.length ? Math.min(...amounts) : 0;
-  let max = amounts.length ? Math.max(...amounts) : 1;
-  const pad = Math.max(.01, (max - min) * .16, max === min ? Math.abs(max) * .002 : 0);
+  let min = Math.min(...amounts);
+  let max = Math.max(...amounts);
+  const pad = Math.max(.02, (max - min) * .1, max === min ? Math.abs(max) * .002 : 0);
   min -= pad;
   max += pad;
   const py = (amount: number) => bottom - (bottom - top) * (amount - min) / (max - min);
-  context.font = '10px Menlo, monospace';
-  context.fillStyle = '#b3abc9';
-  context.strokeStyle = '#322a46';
-  for (let i = 0; i < 4; i++) {
-    const value = min + (max - min) * i / 3;
+  context.font = '11px system-ui, sans-serif';
+  context.fillStyle = '#aaa7bf';
+  for (let i = 0; i < 5; i++) {
+    // Snap the closest earnings gridline to the break-even level.
+    const zero = step && i === Math.round(-min * 4 / (max - min));
+    const value = zero ? 0 : min + (max - min) * i / 4;
     const y = py(value);
+    context.strokeStyle = zero ? '#635f77' : '#29273b';
+    context.setLineDash(zero ? [4, 4] : []);
     context.beginPath();
     context.moveTo(left, y);
     context.lineTo(right, y);
     context.stroke();
-    if (valid.length) context.fillText(axisUsd.format(value), 0, y + 3);
+    context.fillText(axisUsd.format(value), 0, y + 3);
   }
-  const ticks = width < 370 ? 2 : 3;
+  context.setLineDash([]);
+  const ticks = width < 310 ? 2 : width < 540 || end - start > 86400 ? 3 : 4;
   for (let i = 0; i <= ticks; i++) {
     const time = start + (end - start) * i / ticks;
     const label = end - start > 86400 ? rangeDate(time) : tickFormat.format(time * 1000);
     const labelWidth = context.measureText(label).width;
     context.fillText(label, Math.min(right - labelWidth, Math.max(left, px(time) - labelWidth / 2)), height - 6);
   }
-  if (!valid.length) return;
   context.save();
   context.beginPath();
-  context.rect(left, 0, right - left, bottom + 4);
+  context.rect(left - 3, 0, right - left + 6, bottom + 4);
   context.clip();
   if (!step) {
     context.fillStyle = '#69eaff30';
@@ -285,29 +318,45 @@ function draw(id: string, data: Point[], start: number, end: number, step: boole
       }
     }
   }
-  context.strokeStyle = step ? '#42f5bf' : '#69eaff';
-  context.fillStyle = context.strokeStyle;
-  context.lineWidth = 1.7;
+  const last = amounts.at(-1)!;
+  const color = !step ? '#69dfff' : last < 0 ? '#ff719c' : last > 0 ? '#42eabb' : '#bca5ff';
+  context.strokeStyle = color;
+  context.lineWidth = 2;
+  const shade = context.createLinearGradient(0, top, 0, bottom);
+  shade.addColorStop(0, color + '35');
+  shade.addColorStop(1, color + '02');
   let previous: Point | null = null;
+  let firstX = 0;
   for (let i = 0; i < data.length; i++) {
     const point = data[i];
     if (point.value === null) { previous = null; continue; }
     const x = px(point.time), y = py(Number(point.value));
-    const contiguous = previous && (step || point.bucket === Number(previous.bucket) + 1);
-    if (previous && contiguous) {
+    if (!previous) {
+      firstX = x;
       context.beginPath();
-      context.moveTo(px(previous.time), py(Number(previous.value)));
+      context.moveTo(x, y);
+    } else {
       if (step) context.lineTo(x, py(Number(previous.value)));
       context.lineTo(x, y);
-      context.stroke();
     }
     const next = data[i + 1];
-    if (!contiguous && (!next || next.value === null || !step && next.bucket !== Number(point.bucket) + 1)) {
+    if (next && next.value !== null && (step || next.bucket === Number(point.bucket) + 1)) {
+      previous = point;
+      continue;
+    }
+    // Finish each continuous run separately so missing balance samples stay gaps.
+    context.stroke();
+    context.lineTo(x, bottom);
+    context.lineTo(firstX, bottom);
+    context.fillStyle = shade;
+    context.fill();
+    context.fillStyle = color;
+    if (!previous || point === valid.at(-1)) {
       context.beginPath();
       context.arc(x, y, 2.5, 0, Math.PI * 2);
       context.fill();
     }
-    previous = point;
+    previous = null;
   }
   if (hover !== undefined && hover >= left && hover <= right) {
     const t = start + (end - start) * (hover - left) / (right - left);
@@ -331,69 +380,155 @@ function draw(id: string, data: Point[], start: number, end: number, step: boole
   }
   context.restore();
 }
+const trendNote = 'Cumulative P&L after fees';
+const balanceNote = 'Five-minute snapshots';
 function plots() {
   if (!history) return;
   draw('balance-chart', history.balances, history.start, history.end, false);
-  draw('profit-chart', history.profit, history.start, history.end, true);
+  if (view === 'trend') draw('profit-chart', history.earnings?.exits ? history.profit : [], history.start, history.end, true);
 }
 for (const [id, step] of [['balance-chart', false], ['profit-chart', true]] as const) {
   const canvas = $(id);
   new ResizeObserver(plots).observe(canvas);
   canvas.addEventListener('pointermove', (event) => {
-    if (history) draw(id, step ? history.profit : history.balances, history.start, history.end, step, event.offsetX);
+    if (!history || step && !history.earnings?.exits) return;
+    draw(id, step ? history.profit : history.balances, history.start, history.end, step, event.offsetX);
   });
   canvas.addEventListener('pointerleave', () => {
-    text(step ? 'profit-tooltip' : 'balance-tooltip', step ? 'After recorded fees' : 'Five-minute snapshots');
+    if (!step || view === 'trend') text(step ? 'profit-tooltip' : 'balance-tooltip', step ? trendNote : balanceNote);
     plots();
   });
 }
+
+function renderBreakdown() {
+  const start = history?.profit_start;
+  const end = history?.end;
+  const buckets = view === 'trend' ? undefined : history?.earnings?.[view];
+  const showTable = Boolean(buckets?.length);
+  $('profit-plot').hidden = showTable;
+  $('breakdown').hidden = !showTable;
+  if (!buckets || !buckets.length || start == null || end == null) {
+    $('breakdown-rows').replaceChildren();
+    text('profit-tooltip', trendNote);
+    return;
+  }
+  const hourly = view === 'hourly';
+  text('interval', hourly ? 'Hour (ET)' : 'Date (ET)');
+  const largest = Math.max(...buckets.map(bucket => Math.abs(Number(bucket.pnl))));
+  const rows = [...buckets].reverse().map(bucket => {
+    const tr = element('tr');
+    const partial = bucket.start < start || bucket.end > end;
+    const when = hourly ? hourFormat.format(bucket.start * 1000) : rangeDate(bucket.start);
+    const heading = element('th', when + (partial ? ' *' : ''));
+    heading.scope = 'row';
+    heading.title = stamp(Math.max(start, bucket.start)) + ' to ' + stamp(Math.min(end, bucket.end));
+    const wins = element('td', rate(bucket.wins, bucket.count));
+    wins.title = `${bucket.wins} wins · ${bucket.losses} losses · ${bucket.count - bucket.wins - bucket.losses} flat`;
+    const amount = Number(bucket.pnl);
+    const pnl = element('td', net(bucket.pnl), amount > 0 ? 'up-text' : amount < 0 ? 'down-text' : '');
+    if (largest) pnl.style.setProperty('--share', Math.abs(amount) / largest * 100 + '%');
+    if (!bucket.count) tr.className = 'muted';
+    tr.append(heading, element('td', String(bucket.count)), wins, element('td', money(bucket.fees)), pnl);
+    return tr;
+  });
+  $('breakdown-rows').replaceChildren(...rows);
+  text('profit-tooltip', '* Partial interval within the selected journal range');
+}
+
+function renderHistory(state: 'ready' | 'loading' | 'error') {
+  const scores = history?.earnings;
+  const start = history?.profit_start;
+  const period = history && start != null
+    ? (start > history.start ? 'Partial · ' : '') + stamp(start) + ' to ' + stamp(history.end)
+    : `No ${label} journal for this range`;
+  const empty = history !== null && !scores && !history.balances.length;
+  const message = state === 'loading' ? 'Loading journal'
+    : state === 'ready' ? period : history ? 'Stale · ' + period : 'History unavailable';
+  text('performance-period', message);
+  $('performance-period').classList.toggle('muted', state !== 'error');
+  $('performance-period').classList.toggle('down-text', state === 'error');
+  $('retry-history').hidden = state !== 'error';
+  $('performance').hidden = empty || (!history && state === 'error');
+  $('history-empty').hidden = !$('performance').hidden;
+  $('view-paper').hidden = paper || !empty;
+  text('history-help', !history ? 'Could not load account history. Retry to get the latest results.'
+    : paper ? 'Paper results will appear once the journal is available.'
+    : 'Funded history begins when an account connects. Paper trading has its own results.');
+  setAmount('net-pnl', scores?.net_usd ?? null);
+  setAmount('per-hour', scores?.per_hour ?? null);
+  setAmount('per-day', scores?.per_day ?? null);
+  setAmount('per-exit', scores?.mean_net_usd ?? null);
+  setAmount('hour-pnl', history?.hour ?? null);
+  setAmount('day-pnl', history?.day ?? null);
+  text('exit-count', scores ? `${scores.exits} recorded ${scores.exits === 1 ? 'exit' : 'exits'}` : 'After recorded fees');
+  text('win-rate', scores ? rate(scores.wins, scores.exits) : blank);
+  const outcomes = $('outcomes');
+  outcomes.textContent = scores ? 'No exits' : blank;
+  outcomes.removeAttribute('aria-label');
+  const ring = $('win-ring');
+  ring.hidden = !scores?.exits;
+  if (scores?.exits) {
+    outcomes.replaceChildren(element('b', scores.wins + 'W', 'up-text'), ' · ',
+      element('b', scores.losses + 'L', 'down-text'), ` · ${scores.flat} flat`);
+    outcomes.setAttribute('aria-label', `${scores.wins} wins, ${scores.losses} losses, ${scores.flat} flat`);
+    ring.style.setProperty('--wins', 100 * scores.wins / scores.exits + '%');
+    ring.style.setProperty('--decided', 100 * (scores.wins + scores.losses) / scores.exits + '%');
+  }
+  text('fees', money(scores?.fees_usd ?? null));
+  text('drawdown', money(scores?.max_realized_drawdown_usd ?? null));
+  const latest = history?.balances.at(-1);
+  text('balance-chart-meta', latest ? 'Snapshot · ' + stamp(latest.time) : '');
+  text('balance-tooltip', balanceNote);
+  $('stale-legend').hidden = !history?.balances.some(point => point.worker_ok === 0);
+  text('balance-empty', !history ? message : history.balances.some(point => point.value !== null) ? ''
+    : paper ? 'No equity snapshots in this range' : 'No balance snapshots in this range');
+  text('profit-empty', !history ? message : !scores ? period : !scores.exits ? 'No exits in this range' : '');
+  renderBreakdown();
+  plots();
+}
+
 async function loadHistory() {
   const request = ++historyRequest;
   try {
     const next = await read<History>(`/api/status/history?hours=${historyRange}&mode=${mode}`);
-    if (next.mode !== mode) throw new Error('Unexpected account mode');
+    if (next.mode !== mode || next.earnings === undefined) throw new Error('Unexpected account history');
     if (request !== historyRequest) return;
     history = next;
-    setAmount('day-pnl', history.day);
-    text('pnl-meta', history.day === null ? `Requires 24h of ${label} journal coverage` : `${label} trades · ${stamp(history.end)}`);
-    const latest = history.balances.at(-1);
-    text('balance-chart-meta', latest ? `Last snapshot · ${stamp(latest.time)}` : '');
-    text('profit-chart-meta', history.profit_start === null ? 'Journal unavailable' : `From ${stamp(history.profit_start)}`);
-    text('balance-empty', history.balances.some((point) => point.value !== null) ? ''
-      : paper ? 'No equity snapshots in this range' : 'No balance snapshots in this range');
-    text('profit-empty', history.profit.length ? '' : `No ${label} journal for this range`);
-    const period = history.performance;
-    text('performance-period', period.start === null ? `No ${label} journal` : `${stamp(period.start)} to ${stamp(period.end)}`);
-    text('rating', period.rating);
-    setAmount('week-pnl', period.pnl);
-    text('drawdown', money(period.drawdown));
-    text('exit-count', period.start === null ? '—' : String(period.count));
-    plots();
+    renderHistory('ready');
   } catch {
     if (request !== historyRequest) return;
-    const error = history ? `Stale · ${stamp(history.end)}` : 'History unavailable';
-    text('balance-chart-meta', error);
-    text('profit-chart-meta', error);
-    if (!history) text('pnl-meta', `${label} journal unavailable`);
+    renderHistory('error');
   }
 }
+$('retry-history').addEventListener('click', () => void loadHistory());
+function selectButton(group: string, selected: HTMLButtonElement) {
+  for (const item of $(group).querySelectorAll('button')) {
+    item.classList.toggle('on', item === selected);
+    item.setAttribute('aria-pressed', String(item === selected));
+  }
+}
+$('views').addEventListener('click', (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-view]');
+  const next = button?.dataset.view;
+  if (!button || next === view || !(next === 'trend' || next === 'hourly' || next === 'daily')) return;
+  view = next;
+  selectButton('views', button);
+  $('breakdown').scrollTop = 0;
+  renderBreakdown();
+  plots();
+});
 $('ranges').addEventListener('click', (event) => {
   const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-hours]');
   if (!button || Number(button.dataset.hours) === historyRange) return;
   historyRange = Number(button.dataset.hours);
-  for (const item of $('ranges').querySelectorAll('button')) {
-    item.classList.toggle('on', item === button);
-    item.setAttribute('aria-pressed', String(item === button));
-  }
+  selectButton('ranges', button);
   history = null;
   for (const id of ['balance-chart', 'profit-chart']) {
     const canvas = $<HTMLCanvasElement>(id);
     canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
   }
-  text('balance-empty', '');
-  text('profit-empty', '');
-  text('balance-chart-meta', 'Loading');
-  text('profit-chart-meta', 'Loading');
+  $('breakdown').scrollTop = 0;
+  renderHistory('loading');
   void loadHistory();
 });
 

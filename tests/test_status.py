@@ -54,6 +54,7 @@ def test_isolated_authenticated_status(tmp_path):
             assert response.headers["Cache-Control"] == "no-store"
             data = response.json()
             assert data["mode"] == "live"
+            assert data["exit_count"] == 0
             assert data["session"]["started"] == NOW - 20
             assert data["worker"] == "Online"
             assert [(row["slug"], row["status"]) for row in data["rounds"]] == [
@@ -71,7 +72,7 @@ def test_isolated_authenticated_status(tmp_path):
             journal = engine.state("live")
             journal["positions"]["expired"] = {
                 "slug": "expired", "key": "BTC-15", "side": "UP", "qty": "1",
-                "end": NOW - 500, "settlement_pending": True,
+                "end": NOW - 500, "settlement_pending": True, "basis": "0.75",
             }
             now[0] = NOW + 99
             rounds = status.round_activity(engine, engine.automation, journal, list(journal["orders"].values()), now[0])
@@ -82,12 +83,21 @@ def test_isolated_authenticated_status(tmp_path):
             assert journal["positions"]["expired"]["settlement_pending"]
             assert journal["orders"]["earlier"]["state"] == "uncertain"
             assert (await client.get("/api/status/history?hours=2")).status_code == 422
+            journal["blotter"] = [{"time": NOW, "pnl": "1.25", "fees": "0.05", "key": "BTC-15",
+                                   "slug": "current", "side": "UP", "reason": "Settlement", "qty": "2"}]
+            report = (await client.get("/api/status/history?hours=1")).json()
+            assert report["hour"] == report["earnings"]["per_hour"] == "1.25"
+            assert report["earnings"]["daily"][0]["wins"] == 1
+            assert report["earnings"]["per_day"] is None
+            assert (await client.get("/api/status/live")).json()["exit_count"] == 1
             for path in ("live", "history"):
                 assert (await client.get(f"/api/status/{path}?mode=invalid")).status_code == 422
                 response = await client.get(f"/api/status/{path}?mode=paper")
                 assert response.status_code == 200 and response.json()["mode"] == "paper"
                 assert response.headers["Cache-Control"] == "no-store"
                 assert "previous" not in response.text
+                if path == "live":
+                    assert response.json()["exit_count"] == 0
             assert (await client.get("/api/status/context")).json()["month"] == "2026-12"
 
     asyncio.run(workflow())
@@ -184,12 +194,92 @@ def test_paper_history_uses_existing_equity_samples_and_only_realized_exits(tmp_
         assert result["day"] == result["profit"][-1]["value"] == Decimal("2.75")
         assert result["performance"]["drawdown"] == Decimal("1.50")
         assert result["performance"]["count"] == 2
+        assert result["earnings"]["per_day"] == result["day"]
+        assert result["earnings"]["win_pct"] == 50
+        assert result["earnings"]["net_usd"] == Decimal("2.75")
         journal["started"] = NOW - 60
         assert status.history(engine, store, 1, "paper")["day"] is None
         now[0] += 3601
         assert status.history(engine, store, 1, "paper")["balances"] == []
     finally:
         engine.ledger.conn.close()
+
+
+def test_earnings_match_range_after_fees_and_ignore_display_resets(tmp_path):
+    engine = make_engine(tmp_path, [NOW])
+    store = status.StatusHistory(engine.ledger.conn)
+    journal = engine.state("live")
+    journal.update(started=NOW - 2 * 86400, win_rate_reset_index=4, daily_pnl_reset={"time": NOW})
+    journal["blotter"] = [
+        {"time": NOW - 86401, "pnl": "10"},
+        {"time": NOW - 86400, "pnl": "6.00", "fees": ".12"},
+        {"time": NOW - 1, "pnl": "-2.50", "fees": ".03", "slug": "partial"},
+        {"time": NOW - 3600, "pnl": "1.00", "fees": ".05", "slug": "partial"},
+        {"time": NOW, "pnl": "0.00"},
+        {"time": NOW + 1, "pnl": "90.00"},
+    ]
+    try:
+        result = status.history(engine, store, 24)
+        scores = result["earnings"]
+        assert result["day"] == scores["net_usd"] == scores["per_day"] == Decimal("4.50")
+        assert scores["per_hour"] == Decimal(".1875")
+        assert scores["max_realized_drawdown_usd"] == Decimal("2.50")
+        assert scores["fees_usd"] == Decimal(".20")
+        assert scores["mean_net_usd"] == Decimal("1.125")
+        assert (scores["wins"], scores["losses"], scores["flat"], scores["win_pct"]) == (2, 1, 1, 50)
+        assert result["hour"] == Decimal("-1.50")
+        assert result["performance"]["pnl"] == Decimal("14.50")
+        assert scores["hourly"][-1]["start"] == NOW
+        assert scores["hourly"][-1]["count"] == 1
+        assert scores["hourly"][-2]["pnl"] == result["hour"]
+        assert scores["hourly"][-3]["count"] == 0
+        assert [day["pnl"] for day in scores["daily"]] == [Decimal(6), Decimal("-1.50")]
+        for hours in status.RANGES:
+            report = status.history(engine, store, hours)
+            selected = report["earnings"]
+            for buckets in (selected["hourly"], selected["daily"]):
+                assert sum(row["pnl"] for row in buckets) == selected["net_usd"] == report["profit"][-1]["value"]
+                assert sum(row["count"] for row in buckets) == selected["exits"]
+                assert sum(row["fees"] for row in buckets) == selected["fees_usd"]
+        short = status.history(engine, store, 1)["earnings"]
+        assert short["per_hour"] == result["hour"] and short["per_day"] is None
+        assert short["win_pct"] == 33.33
+        # Only two days of journal coverage, even when requesting a full week.
+        assert status.history(engine, store, 168)["earnings"]["per_day"] == Decimal("7.25")
+    finally:
+        engine.ledger.conn.close()
+
+
+def test_earnings_distinguish_missing_history_idle_time_and_flat_exits(tmp_path):
+    engine = make_engine(tmp_path, [NOW])
+    store = status.StatusHistory(engine.ledger.conn)
+    journal = engine.state("live")
+    try:
+        journal["account"] = None
+        assert status.history(engine, store, 24)["earnings"] is None
+        journal["account"] = "test-account"
+        quiet = status.history(engine, store, 24)["earnings"]
+        assert quiet["win_pct"] is quiet["mean_net_usd"] is quiet["per_day"] is None
+        assert quiet["per_hour"] == quiet["net_usd"] == quiet["exits"] == 0
+        journal["started"] = NOW
+        journal["blotter"] = [{"time": NOW, "pnl": "0"}]
+        report = status.history(engine, store, 24)
+        flat = report["earnings"]
+        assert flat["win_pct"] == 0 and flat["flat"] == flat["exits"] == 1
+        assert flat["per_hour"] is flat["per_day"] is report["day"] is report["hour"] is None
+    finally:
+        engine.ledger.conn.close()
+
+
+@pytest.mark.parametrize(("month", "day", "hours"), [(3, 8, 23), (11, 1, 25)])
+def test_earnings_bucket_by_eastern_clock_across_dst(month, day, hours):
+    start = datetime(2026, month, day, tzinfo=ET).timestamp()
+    end = start + hours * 3600
+    exits = [{"time": start + offset, "pnl": "1"} for offset in (3600, 7200)]
+    hourly, daily = status.earnings_breakdown(exits, start, end)
+    assert len(hourly) == hours
+    assert len(daily) == 1 and daily[0]["end"] == end and daily[0]["pnl"] == 2
+    assert hourly[1]["count"] == hourly[2]["count"] == 1
 
 
 def test_five_minute_samples_refresh_worker_without_arming(tmp_path, monkeypatch):

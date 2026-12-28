@@ -98,7 +98,12 @@ Open **Status & Account** from either terminal mode. Use **Paper** or **Funded**
 - **Paper** shows simulated equity, cash, available cash after buy reservations, bot activity and open exposure. Equity includes the estimated proceeds of selling open positions. If a position lacks an executable quote or awaits settlement, equity is unavailable. The chart uses the latest recorded Paper equity in each five-minute interval from up to seven days of local diagnostics. Missing values leave gaps. A funded connection is optional.
 - **Funded** shows exchange balance and buying power, funded automation and app-managed exposure. Balance history starts when an account connects. The original `/status` link opens Funded. Use `/status?mode=paper` for Paper.
 
-Both modes calculate realized P&L from exits and settlements after recorded fees. Editing Paper equity changes the balance without creating trading profit. The 24-hour figure needs a full day of journal coverage. The chart range changes the plots while performance covers up to seven days.
+**Earnings** starts at 24 hours. Choose 1h, 4h, 12h, 24h, 3d or 7d to update the summary, breakdown and both charts. A partial range starts at the earliest available journal time. The page refreshes history every five minutes and when it detects a new exit.
+
+- **Realized P&L** sums exits and settlements after recorded fees. Open positions, changes to Paper cash and terminal display resets do not change these results. **Max drawdown** measures the largest decline from a prior peak in cumulative realized P&L within the range, starting at zero.
+- **Avg per hour** and **Avg per day** divide net earnings by elapsed journal hours or 24-hour periods, including idle time. Each average needs at least one full unit of coverage. **Last hour** and **Last 24h** are separate rolling totals, independent of the selected range. A dash means the figure is unavailable.
+- **Win rate** counts profitable exits divided by all recorded exits, including flat exits. Each partial sale counts separately. With no exits the rate is unavailable. The terminal blotter can show a different rate after a reset or over a different period.
+- Switch **Trend** to **Hourly** or **Daily** to see the actual totals by Eastern clock hour or calendar date. An asterisk marks a partial interval. The two repeated hours at the end of daylight saving time have different zone labels.
 
 Use **Positions** to jump to open holdings. Mint indicates a gain and pink indicates a loss, based on the current mark minus the remaining cost basis. UP and DOWN identify the contract side. Break-even, missing marks and pending settlements stay neutral. The displayed change is an estimate. Execution prices and fees can change the final result. Unfilled orders appear in **Journal → Orders**.
 
@@ -256,6 +261,8 @@ In **Paper**, choose **Edit paper equity** next to the blotter tabs. Enter a dol
 The paper bot switches start paused. Scalping and Range Scalping use up to $3 per paper order. Each strategy is limited to one attempt per round unless the Paper hypervisor allows a follow-up entry. Scalping combines five- and fifteen-second reference momentum with three recent order book midpoints. Range Scalping watches for a contract-price bounce while the reference price chops around the round threshold. These are experimental signals. The $1,000 and $100,000 milestones track progress from the account start. The app sizes trades from its risk limits.
 
 Set **Maximum spread** in **Paper → Strategy signals** to allow a bid–ask spread of 1¢ to 5¢ per contract. New Paper accounts start at 3¢. Changes save independently of the strategy switches and persist across restarts.
+
+Expand **Snipe tests** or **Late Trend rules** in the same panel to review Paper options. The summaries list enabled settings even when collapsed. Expanding or collapsing a group leaves the trading settings unchanged.
 
 Paper Scalping requires the estimated net gain at the target to cover a loss at one tick below the hard stop, including estimated sell fees on both outcomes. Losses can exceed that estimate. A working Scalping bid is canceled if five-second index momentum turns against the trade. The simulator waits for a fresh five-second reading before filling the bid.
 

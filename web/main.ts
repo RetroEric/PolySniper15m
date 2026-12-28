@@ -132,6 +132,7 @@ const dollar = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'US
 const numeric = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 const clockFormat = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 const shortTime = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' });
+const shortDate = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric' });
 const dateFormat = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric' });
 const activeStates = new Set(['working', 'partial', 'submitted', 'submitting', 'uncertain']);
 const cents = (value: Cash) => value == null ? '––' : `${numeric.format(Number(value) * 100)}¢`;
@@ -911,6 +912,14 @@ function renderSignals() {
   const sizingToggle = input('paper-late-trend-dynamic-sizing');
   if (!savingPaperLateTrendSizing) sizingToggle.checked = state?.paper_late_trend_dynamic_sizing === true;
   sizingToggle.disabled = !paperCanSize || savingPaperLateTrendSizing;
+  for (const group of ['snipe', 'late-trend']) {
+    const options = $(group + '-options');
+    const controls = [...options.querySelectorAll<HTMLInputElement>('.signal-settings:not([hidden]) input[type="checkbox"]')];
+    options.hidden = mode !== 'paper' || !controls.length;
+    const enabled = controls.filter(control => control.checked).map(control =>
+      control.labels?.[0]?.textContent?.replace(/^(Snipe|Late Trend) /, '') || control.id);
+    text(group + '-enabled', enabled.length ? 'On · ' + enabled.join(', ') : 'All off');
+  }
   $('funded-strategy-control').hidden = mode === 'paper';
   $('funded-running').hidden = !automation?.active;
   const setup = $<HTMLButtonElement>('automation-setup');
@@ -1040,6 +1049,7 @@ function renderJournal() {
   journalFingerprint = fingerprint;
   const oldTable = $('journal').querySelector('.table-wrap');
   const scroll = oldTable?.scrollLeft ?? 0;
+  const scrollTop = oldTable?.scrollTop ?? 0;
   const focused = $('journal').contains(document.activeElement) ? document.activeElement as HTMLElement : null;
   const focusedAction = focused?.dataset;
   const breakdownOpen = $('journal').querySelector('details')?.open ?? false;
@@ -1111,14 +1121,17 @@ function renderJournal() {
     ];
     $('journal').innerHTML = `<div class="journal-stats">${stats.map(([label, value]) => `<div><span>${label}</span><b>${value}</b></div>`).join('')}</div><div class="milestones">${milestones}</div>` +
       (state?.blotter.length ? table(['TIME ET', 'ROUND', 'SIDE', 'QTY', 'IN', 'OUT', 'HOLD', 'EXIT', 'NET P&L'], state.blotter.map(row => [
-        time(row.time), clean(row.key), clean(row.side), qty(row.qty), cents(row.entry), cents(row.exit),
+        `${shortDate.format(row.time * 1000)} · ${time(row.time)}`, clean(row.key), clean(row.side), qty(row.qty), cents(row.entry), cents(row.exit),
         row.held_seconds == null ? adash : `${numeric.format(row.held_seconds)}s`, clean(row.reason),
         `<span class="${tone(row.pnl)}">${difference(row.pnl)}</span>`,
       ]), 'Closed trades') : empty('Closed trades and settlements will appear here.')) +
       (s?.groups.length ? `<details><summary>Performance by market and strategy <span class="accent">+</span></summary>${table(['MARKET', 'SOURCE', 'EXITS', 'NET P&L'], s.groups.map(group => [clean(group.key), clean(strategyLabels[group.source as Strategy] ?? group.source), String(group.count), difference(group.pnl)]), 'Performance by market and strategy')}</details>` : '');
   }
   const nextTable = $('journal').querySelector<HTMLElement>('.table-wrap');
-  if (nextTable) nextTable.scrollLeft = scroll;
+  if (nextTable && oldTable?.getAttribute('aria-label') === nextTable.getAttribute('aria-label')) {
+    nextTable.scrollLeft = scroll;
+    nextTable.scrollTop = scrollTop;
+  }
   const breakdown = $('journal').querySelector('details');
   if (breakdown) breakdown.open = breakdownOpen;
   if (focused && focused !== $('journal')) {
