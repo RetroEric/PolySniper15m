@@ -16,19 +16,19 @@ from .late_trend import MIN_EDGE
 from .stats_log import INTERVAL, RETENTION, timing_summary
 from .venue import num
 
-EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds "
+EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds loss_recovery "
         "late_trend_rug_test late_trend_slow_reversal")
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
          "submitted_at journaled_at send_by acknowledged_at dispatch_block off_hours_percent snipe_budget snipe_stage snipe_trend "
          "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band late_trend_hypervisor "
          "trigger_book_time cash_out_depth")
-POSITION = ("opened_at end slug key side qty basis entry_gross source high settlement_pending settlement_issue")
+POSITION = ("opened_at end slug key side qty basis entry_gross source high loss_recovery settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
             "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal late_trend_momentum "
             "late_trend_hedge late_trend_offer_band late_trend_cap_only hypervisor_cap hypervisor_enabled hypervisor_reference_balance "
             "off_hours off_hours_percent "
-            "snipe_runner snipe_scale snipe_trend snipe_recovery snipe_edge_filter knn_margin")
+            "loss_recovery snipe_runner snipe_scale snipe_trend snipe_recovery snipe_edge_filter knn_margin")
 
 
 def select(record, fields):
@@ -43,6 +43,8 @@ def export_order(order):
             result["late_trend_signal"] = select(signal, "time start_after confidence")
         if isinstance(estimate := order.get("late_trend_estimate"), dict):
             result["late_trend_estimate"] = select(estimate, "time start_after confidence break_even edge depth")
+    if isinstance(plan := order.get("loss_recovery"), dict):
+        result["loss_recovery"] = select(plan, "base cap budget deficit target target_gain")
     if isinstance(plan := order.get("snipe_recovery"), dict):
         result["snipe_recovery"] = select(plan, "base deficit target_gain stressed_loss stop")
     if isinstance(context := order.get("snipe_range"), dict):

@@ -119,6 +119,7 @@ def test_context_export_from_existing_ledger(tmp_path):
     live["orders"][secret] = {"id": secret, "venue_id": secret, "message": secret, "state": "filled",
                               "slug": "test-round", "action": "buy", "filled": "2", "source": "late_trend",
                               "late_trend_offer_band": False,
+                              "loss_recovery": dict(deficit=".12", budget="2.30", private=secret),
                               "decision": dict(confidence=".92", private=secret),
                               "late_trend_estimate": dict(edge=".01", private=secret)}
     live["positions"]["test-round"] = {"slug": "test-round", "qty": "2", "basis": "1", "end": now + 60, "private": secret}
@@ -188,6 +189,7 @@ def test_context_export_from_existing_ledger(tmp_path):
         assert len(archive.read("paper/exits.ndjson").splitlines()) == 4
         entry = next(o for o in orders if o["action"] == "buy")
         assert "journaled_at" not in entry and "send_by" not in entry
+        assert entry["loss_recovery"] == {"deficit": ".12", "budget": "2.30"}
         assert entry["late_trend_signal"] == {"confidence": ".92"}
         assert entry["late_trend_estimate"] == {"edge": ".01"}
         assert entry["late_trend_offer_band"] is False

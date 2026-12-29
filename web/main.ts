@@ -29,7 +29,7 @@ type VolatilityReading = { ratio?: number | null; adverse_bps?: number | null; c
 type VolatilityStatus = VolatilityReading & { status: string; reason: string };
 type Position = { source: string; key: string; side: Side; slug: string; qty: Cash; basis: Cash; mark: Cash; pending: boolean; exit_bid?: Cash; settlement?: { status: string; detail: string } | null; exits: Exits; late_trend_rug_test?: boolean; rug_cashout_at?: number; volatility?: VolatilityStatus | null };
 type LateTrendSizing = { enabled: boolean; confidence: Cash; fraction: Cash; base_budget: Cash; budget: Cash };
-type Order = { id: string; slug: string; key: string; side: Side; mode: Mode; action: 'buy' | 'sell'; kind: Kind; limit: Cash; qty: Cash; filled: Cash; state: string; message: string; expiry: number; exits: Exits; source: string; end: number; submitted_at?: number; automation_id?: string; late_trend_sizing?: LateTrendSizing; volatility?: VolatilityReading; trigger?: string; trigger_bid?: Cash; hypervisor?: { stage: string; budget: Cash; round_budget: Cash }; hypervisor_reason?: string; decision?: { max_spread?: Cash; edge_check?: { edge: Cash } } };
+type Order = { id: string; slug: string; key: string; side: Side; mode: Mode; action: 'buy' | 'sell'; kind: Kind; limit: Cash; qty: Cash; filled: Cash; state: string; message: string; expiry: number; exits: Exits; source: string; end: number; submitted_at?: number; automation_id?: string; loss_recovery?: { budget: Cash; cap: Cash; deficit: Cash; target_gain: Cash }; late_trend_sizing?: LateTrendSizing; volatility?: VolatilityReading; trigger?: string; trigger_bid?: Cash; hypervisor?: { stage: string; budget: Cash; round_budget: Cash }; hypervisor_reason?: string; decision?: { max_spread?: Cash; edge_check?: { edge: Cash } } };
 type Preview = { token: string; deadline: number; order: Order; estimated_gross: Cash; estimated_qty: Cash; estimated_fee: Cash; venue_fee: Cash };
 type Alert = { id: string; asset: string; minutes: number; side: Side; timestamp: number; label: string };
 type Signal = { side: Side; name: Strategy; status: string; time: number; maker_bid?: Cash; confidence?: Cash; late_trend_sizing?: LateTrendSizing };
@@ -95,6 +95,8 @@ type State = {
   paper_late_trend_early_test?: boolean;
   paper_late_trend_rug_test?: boolean;
   paper_late_trend_slow_reversal?: boolean;
+  paper_loss_recovery?: boolean;
+  recovery_deficits?: Partial<Record<Strategy, Cash>>;
   paper_snipe_recovery?: boolean;
   paper_snipe_trend?: boolean;
   paper_snipe_edge_filter?: boolean;
@@ -188,6 +190,7 @@ let savingPaperLateTrendStart = false;
 let savingPaperRugTest = false;
 let savingPaperSlowReversal = false;
 const paperStrategyTests = [
+  { id: 'paper-loss-recovery', field: 'paper_loss_recovery', label: 'Loss recovery sizing' },
   { id: 'paper-snipe-recovery', field: 'paper_snipe_recovery', label: 'Snipe recovery sizing' },
   { id: 'paper-snipe-scale', field: 'paper_snipe_scale', label: 'Snipe scale-in test' },
   { id: 'paper-snipe-trend', field: 'paper_snipe_trend', label: 'Snipe trend filter' },
@@ -811,6 +814,10 @@ $('save-cycle').addEventListener('click', () => {
     .then(() => { $<HTMLDetailsElement>('paper-cycle').open = false; }));
 });
 
+function deficitLabel(value: Cash) {
+  return Number(value) > 0 && Number(value) < .01 ? '&lt;$0.01' : money(value);
+}
+
 function renderSignals() {
   const stats = state?.mode === mode ? state.stats : undefined;
   const remaining = stats?.daily_risk_remaining;
@@ -875,7 +882,7 @@ function renderSignals() {
     $(`${id}-help`).hidden = !available;
     const checkbox = input(id);
     if (!saving) checkbox.checked = state?.[field] === true;
-    const exclusive = ['paper_snipe_scale', 'paper_snipe_runner', 'paper_snipe_recovery'] as const;
+    const exclusive = ['paper_loss_recovery', 'paper_snipe_scale', 'paper_snipe_runner', 'paper_snipe_recovery'] as const;
     const conflict = exclusive.some(test => test === field)
       && exclusive.some(test => test !== field && state?.[test]);
     checkbox.disabled = !available || saving || !!conflict;
@@ -953,7 +960,9 @@ function renderSignals() {
   const lateTrendMinimum = state?.late_trend_min_confidence;
   const marketModel = state?.late_trend_model;
   const stability = state?.late_trend_stability;
-  const fingerprint = JSON.stringify([mode, key, legacyLateTrend, earlyTest, lateTrendCeiling, lateTrendMinimum,
+  const recovering = mode === 'paper' ? state?.paper_loss_recovery
+    : automation?.active && automation.markets.includes(key) && automation.tests?.includes('loss_recovery');
+  const fingerprint = JSON.stringify([mode, key, recovering, state?.recovery_deficits, legacyLateTrend, earlyTest, lateTrendCeiling, lateTrendMinimum,
     marketModel, stability, scheduled, state?.strategies, stats?.snipe_risk_remaining, remaining,
     automation?.active ? automation.strategies : [],
     state?.signals?.map(({ time: _stamp, ...signal }) => signal)]);
@@ -986,15 +995,19 @@ function renderSignals() {
         ? `<small>Snipe risk budget remaining · ${money(snipeRisk)}</small>` : '';
       const timing = name === 'late_trend' ? `<small>${window}</small>`
         : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 2 min of index history required · In a range, the price to beat must favor the trade by more than one standard deviation from the mean · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' + riskDetail : '';
+      const deficit = state?.recovery_deficits?.[name] ?? 0;
+      const recoveryOn = recovering && (mode === 'paper' || automation?.active && automation.strategies.includes(name));
+      const recovery = recoveryOn || Number(deficit) > 0
+        ? `<small>Loss recovery ${recoveryOn ? 'on' : 'off'} · ${deficitLabel(deficit)} outstanding</small>` : '';
       const sizing = signal?.late_trend_sizing;
       const signalText = signal && (!scheduled || scheduled === name)
         ? [signal.side, signal.confidence == null ? ''
           : `${percent(signal.confidence)} ${name === 'snipe' ? 'market-implied chance' : 'estimated win chance'}`, signal.status,
           name === 'late_trend' && threshold != null && signal.status.startsWith('Skipped') ? `Current threshold ${percent(threshold)}` : '',
-          sizing ? `${money(sizing.budget)} of ${money(sizing.base_budget)} budget` : '',
+          sizing ? `${money(sizing.budget)} of ${money(sizing.base_budget)} budget${recoveryOn ? ' before recovery sizing' : ''}` : '',
           signal.maker_bid == null ? '' : `Maker quote ${cents(signal.maker_bid)}`].filter(Boolean).join(' · ')
         : status + description;
-      return `<div class="signal-row"><div><b>${label}</b><small>${clean(signalText)}</small>${timing}</div><div class="flex items-center gap-2">${control}</div></div>`;
+      return `<div class="signal-row"><div><b>${label}</b><small>${clean(signalText)}</small>${recovery}${timing}</div><div class="flex items-center gap-2">${control}</div></div>`;
     }).join(''));
   }
   renderLateTrendDecision();
@@ -1060,7 +1073,10 @@ function renderJournal() {
       const lateTiming = order.source === 'late_trend' && order.submitted_at != null
         ? ` · Late Trend · ${countdown(order.end, order.submitted_at)} left` : '';
       const sizing = order.late_trend_sizing;
-      const budget = sizing?.enabled
+      const recovery = order.loss_recovery;
+      const budget = recovery
+        ? `<br><small class="muted">Recovery ${money(recovery.budget)} of ${money(recovery.cap)}<br>${deficitLabel(recovery.deficit)} outstanding · ${money(recovery.target_gain)} est. gain at target</small>`
+        : sizing?.enabled
         ? `<br><small class="muted" title="${clean(`${percent(sizing.confidence)} estimated win chance at entry`)}">${money(sizing.budget)} of ${money(sizing.base_budget)}</small>`
         : '';
       const plan = order.hypervisor;
@@ -1365,7 +1381,7 @@ $('gate').addEventListener('click', () => {
 });
 $('funded-running').addEventListener('click', () => changeMode('live'));
 const fundedTests = new Map<string, { label: string; control: HTMLInputElement }>();
-const sizingTests = new Set(['snipe_scale', 'snipe_runner', 'snipe_recovery']);
+const sizingTests = new Set(['loss_recovery', 'snipe_scale', 'snipe_runner', 'snipe_recovery']);
 for (const { id, field, label } of paperStrategyTests) {
   if (field === 'paper_late_trend_cap_only') continue;
   const name = field.slice('paper_'.length);
@@ -1396,10 +1412,12 @@ function renderFundedStrategyOptions() {
   const knn = !!state?.funded_tests && input('funded-knn').checked;
   $('funded-knn-settings').hidden = !knn;
   input('funded-knn-margin').disabled = !knn;
-  const sized = [...sizingTests].some(name => fundedTests.get(name)?.control.checked);
+  const snipe = canSnipe && input('automation-snipe').checked;
+  const sized = [...sizingTests].some(name => (name === 'loss_recovery' || snipe) && fundedTests.get(name)?.control.checked);
   for (const [name, { control }] of fundedTests) {
-    const visible = state?.funded_tests?.includes(name) && (name.startsWith('snipe_')
-      ? canSnipe && input('automation-snipe').checked : enabled);
+    const visible = state?.funded_tests?.includes(name) && (name === 'loss_recovery'
+      ? enabled || snipe : name.startsWith('snipe_') ? snipe : enabled);
+    if (!visible && sizingTests.has(name)) control.checked = false;
     control.parentElement!.hidden = !visible;
     control.disabled = !visible || (sizingTests.has(name) && sized && !control.checked);
   }

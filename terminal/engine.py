@@ -50,8 +50,9 @@ RANGE_LOOKBACK, RANGE_MAX_HOLD, RANGE_CLOSE_BUFFER = 30, 45, 40
 RANGE_MIN_MOVE, RANGE_MAX_TARGET = D(".08"), D(".55")
 SNIPE_RANGE_SECONDS = 120
 SNIPE, SNIPE_TAKE_PROFIT = "snipe", "Snipe take profit"
+SIZING_TESTS = frozenset({"snipe_scale", "snipe_runner", "snipe_recovery", "loss_recovery"})
 FUNDED_TESTS = frozenset({
-    "snipe_scale", "snipe_recovery", "snipe_runner", "snipe_trend", "snipe_edge_filter",
+    *SIZING_TESTS, "snipe_trend", "snipe_edge_filter",
     "late_trend_momentum", "late_trend_hedge", "late_trend_offer_band",
 })
 SNIPE_RECOVER = "Snipe cost recovery"
@@ -193,6 +194,25 @@ def estimate_size(budget, limit, step):
     if quantity > 0 and reserve(quantity, limit) > budget:
         quantity = max(D(0), floor_step((budget - CENT) / (limit + FEE / 4), step))
     return quantity
+
+
+def recovery_budget(market, cap, price, target, deficit, *, maker=False):
+    """Leave room under the normal cap to earn the base gain plus the outstanding loss."""
+    base = floor_step(cap / 2, CENT)
+    step = num(market["step"])
+    quantity = estimate_size(base, price, step)
+    if quantity < num(market["minimum"]):
+        raise TradeError("Loss recovery base is below the market minimum")
+    if not deficit:
+        return base
+    entry_rate = D(0) if maker else FEE * price * (1 - price)
+    gain = target - price - entry_rate - FEE * target * (1 - target)
+    if gain <= 0:
+        raise TradeError("Loss recovery needs a positive target gain after fees")
+    base_gain = quantity * (target - price) - (0 if maker else fee(quantity, price)) - fee(quantity, target)
+    # Allow half a cent per modeled fee and one cent for the buy reserve.
+    needed = ceil_step((base_gain + deficit + CENT) / gain, step)
+    return min(cap, ceil_step(reserve(needed, price) + CENT, CENT))
 
 
 def market_key(market):
@@ -573,6 +593,8 @@ class Engine:
                 orders = orders[1:]
             if orders and (self.strategy_test(mode, "snipe_recovery") or any(o.get("snipe_recovery") for o in orders)):
                 raise TradeError("Snipe recovery sizing allows one filled entry per round")
+        if orders and (self.strategy_test(mode, "loss_recovery") or any(o.get("loss_recovery") for o in orders)):
+            raise TradeError("Loss recovery allows one filled entry per round")
         stage = "entry"
         reference = (self.paper_hypervisor_reference_balance() if mode == "paper"
                      else self.automation.hypervisor_reference_balance)
@@ -1005,10 +1027,11 @@ class Engine:
             if late_only and hypervisor_reference_balance is None:
                 hypervisor_reference_balance = D(100)
         tests = frozenset(tests)
-        if tests - FUNDED_TESTS or any(not any(t.startswith(name + "_") for name in strategies) for t in tests):
+        if tests - FUNDED_TESTS or any(
+                not any(t.startswith(name + "_") for name in strategies) for t in tests - {"loss_recovery"}):
             raise TradeError("Select the matching strategy for each funded test")
-        if len(tests & {"snipe_scale", "snipe_runner", "snipe_recovery"}) > 1:
-            raise TradeError("Choose only one Snipe sizing test")
+        if len(tests & SIZING_TESTS) > 1:
+            raise TradeError("Choose only one Snipe sizing test or loss recovery")
         generation = self.disarm_generation
         validate_schedule(schedule, strategies)
         if hypervisor_reference_balance is not None and (
@@ -1081,6 +1104,7 @@ class Engine:
                    f" · {', '.join(sorted(strategies))} · up to ${budget} per order · {max_orders or 'unlimited'} attempts"
                    f" · {max_spread * 100:.0f}¢ max spread"
                    + (" · BTC 15m edge check enabled" if late_trend_edge_filter else "")
+                   + (" · Loss recovery sizing enabled" if "loss_recovery" in tests else "")
                    + (f" · {off_hours.percent}% budget {off_hours.start}–{off_hours.end} ET" if off_hours.enabled else ""))
         self.ledger.save("live")
         self.automation, self.automation_reason = session, "Armed"
@@ -1826,6 +1850,8 @@ class Engine:
                     "qty": "0", "basis": "0", "entry_gross": "0", "source": order["source"], "high": "0",
                     "exits": order["exits"], "opened_at": self.clock(),
                 }
+                if order.get("loss_recovery"):
+                    position["loss_recovery"] = True
                 if order.get("knn_session"):
                     position["knn_session"] = order["knn_session"]
                 # A cap-only buy uses the full entry checks without enrolling the holding in stops.
@@ -1889,6 +1915,8 @@ class Engine:
             "source": position["source"], "reason": reason,
             "held_seconds": round(max(0, closed_at - opened_at), 2) if opened_at is not None else None,
         })
+        if position.get("loss_recovery"):
+            state["blotter"][-1]["loss_recovery"] = True
         if position["source"] == LATE_TREND:
             # Follow-up buys can have different settings. Record the rules on the holding.
             state["blotter"][-1].update(
@@ -2467,6 +2495,32 @@ class Engine:
             exits["stop"] = str(stop)
         return price, exits
 
+    def recovery_deficits(self, mode, key):
+        # One recovery entry per round. Net partial exits before applying the
+        # zero floor so a profitable trim can offset a later settlement loss.
+        realized = defaultdict(Decimal)
+        for row in self.state(mode)["blotter"]:
+            if row.get("loss_recovery") and row["key"] == key:
+                realized[row["source"], row["slug"]] += num(row["pnl"])
+        deficits = {}
+        for (name, _), pnl in realized.items():
+            deficits[name] = max(D(0), deficits.get(name, D(0)) - pnl)
+        return deficits
+
+    def loss_recovery_plan(self, mode, market, name, cap, price, exits, *, exclude=None):
+        key = market_key(market)
+        if any(o is not exclude and o.get("loss_recovery") and o["key"] == key and o["source"] == name
+               for o in self.active_orders(mode)):
+            raise TradeError("Waiting for the previous loss recovery order to reconcile")
+        if any(p.get("loss_recovery") and p["key"] == key and p["source"] == name
+               for p in self.state(mode)["positions"].values()):
+            raise TradeError("Waiting for the previous loss recovery position to close")
+        deficit = self.recovery_deficits(mode, key).get(name, D(0))
+        target = AUTO_CASH_OUT_PRICE if name == LATE_TREND else num(exits["take"])
+        budget = recovery_budget(market, cap, price, target, deficit, maker=name in STRATEGY_PROFILES)
+        return {"base": str(floor_step(cap / 2, CENT)), "cap": str(cap), "deficit": str(deficit),
+                "budget": str(budget), "target": str(target)}
+
     def snipe_recovery_deficit(self, key, mode="paper"):
         today = et_date(self.clock())
         deficit = D(0)
@@ -2476,21 +2530,11 @@ class Engine:
         return deficit
 
     def snipe_recovery_budget(self, market, cap, price, exits, mode="paper"):
-        # Reserve half the normal ceiling for recovery. Never increase the ceiling.
         base = floor_step(cap / 2, CENT)
         step = num(market["step"])
-        quantity = estimate_size(base, price, step)
-        if quantity < num(market["minimum"]):
-            raise TradeError("Snipe recovery base is below the market minimum")
         deficit = self.snipe_recovery_deficit(market_key(market), mode)
         target = num(exits["take"])
-        gain = target - price - FEE * (price * (1 - price) + target * (1 - target))
-        budget = base
-        if deficit:
-            base_gain = quantity * (target - price) - fee(quantity, price) - fee(quantity, target)
-            # Allow half a cent of rounding on each of the two modeled fees.
-            needed = ceil_step((base_gain + deficit + CENT) / gain, step)
-            budget = min(cap, ceil_step(reserve(needed, price) + CENT, CENT))
+        budget = recovery_budget(market, cap, price, target, deficit)
         size = estimate_size(budget, price, step)
         cost = size * price + fee(size, price)
         reward = size * target - fee(size, target) - cost
@@ -2553,13 +2597,20 @@ class Engine:
             offers = levels_for(book, side, "buy") if side else []
             if offers:
                 price = offers[0][0]
+                if self.strategy_test("paper", "loss_recovery"):
+                    try:
+                        plan = self.loss_recovery_plan("paper", market, LATE_TREND, budget, price, {})
+                        budget = num(plan["budget"])
+                    except TradeError as exc:
+                        sizing_skip = str(exc)
+                        budget = D(0)
                 requested = estimate_size(budget, price, num(market["step"]))
                 order = {"slug": slug, "side": side, "qty": requested, "limit": price, "action": "buy"}
                 estimate = self.late_trend_edge(book, order, confidence)
                 if requested < num(market["minimum"]):
                     estimate["reason"] = ("Dynamic paper size is below the market minimum"
                                           if sizing["enabled"] else "Paper size is below the market minimum")
-                    if sizing["enabled"]:
+                    if sizing["enabled"] and not sizing_skip:
                         sizing_skip = estimate["reason"]
         if not late_trend_window_open(market, now, starts_after=starts_after):
             remaining = market["end"] - now
@@ -2617,17 +2668,22 @@ class Engine:
         maker = name in STRATEGY_PROFILES
         if late and budget < CENT:
             raise TradeError("Balance-based order budget is under 1¢")
+        market = self.markets[slug]
         depth = requested = recovery = None
+        reduced = False
         if name == SNIPE:
             remaining = self.metrics(mode)["snipe_risk_remaining"]
             reduced = remaining < budget
             budget = min(remaining, budget)
-            market = self.markets[slug]
             if self.strategy_test(mode, "snipe_recovery"):
                 budget, recovery = self.snipe_recovery_budget(market, budget, price, exits, mode)
-            # Check the final size, including any further reduction for recovery.
-            if reduced and estimate_size(budget, price, num(market["step"])) < max(D(1), num(market["minimum"])):
-                raise TradeError("Snipe daily risk budget cannot cover a full contract")
+        loss_plan = None
+        if self.strategy_test(mode, "loss_recovery"):
+            loss_plan = self.loss_recovery_plan(mode, market, name, budget, price, exits)
+            budget = num(loss_plan["budget"])
+        # Check the final size, including any further reduction for recovery.
+        if reduced and estimate_size(budget, price, num(market["step"])) < max(D(1), num(market["minimum"])):
+            raise TradeError("Snipe daily risk budget cannot cover a full contract")
         if late:
             market, book = self.market_orderable(slug)
             requested = estimate_size(budget, price, num(market["step"]))
@@ -2640,6 +2696,9 @@ class Engine:
             "mode": mode, "slug": slug, "side": side, "action": "buy", "kind": "limit" if maker else "immediate",
             "budget": budget, "limit": price, "exits": exits,
         }, source=name, scalp_profile=maker, buy_depth=depth if mode == "live" else None, risk_plan=risk_plan)
+        if loss_plan:
+            order["loss_recovery"] = loss_plan
+            self.check_recovery_gain(order)
         schedule = self.state("paper").get("schedule") if mode == "paper" else (
             self.automation.schedule if self.automation else None)
         now = self.clock()
@@ -2684,6 +2743,16 @@ class Engine:
                 (mode == "live" and self.automation and self.automation.late_trend_slow_reversal)):
                 order["late_trend_slow_reversal"] = True
         return order
+
+    @staticmethod
+    def check_recovery_gain(order):
+        plan = order["loss_recovery"]
+        size, price, target = num(order["qty"]), num(order["limit"]), num(plan["target"])
+        entry_fee = 0 if order.get("post_only") else max(fee(size, price), num(order.get("funded_preview_fee", 0)))
+        gain = size * (target - price) - entry_fee - fee(size, target)
+        if gain <= 0:
+            raise TradeError("Loss recovery needs a positive target gain after fees")
+        plan["target_gain"] = str(gain)
 
     def funded_strategy_budget(self, session, market, book, strategy, side):
         budget = min(session.budget, self.per_buy_limit("live"))
@@ -2747,6 +2816,19 @@ class Engine:
                                                 exclude=order)
             if reserve(num(order["qty"]), num(order["limit"])) > min(num(current["budget"]), num(plan["budget"])):
                 raise TradeError("Funded hypervisor cap decreased during order checks")
+        if bool(order.get("loss_recovery")) != ("loss_recovery" in session.tests):
+            raise TradeError("Order differs from the armed loss recovery setting")
+        if "loss_recovery" in session.tests:
+            cap = min(base, num(order["loss_recovery"]["cap"]))
+            if session.hypervisor_cap:
+                cap = min(cap, num(current["budget"]), num(plan["budget"]))
+            if strategy == SNIPE:
+                cap = min(cap, self.metrics("live", exclude=order)["snipe_risk_remaining"])
+            price = num(order["limit"])
+            checked = self.loss_recovery_plan("live", market, strategy, cap, price, order["exits"], exclude=order)
+            if num(order["qty"]) > estimate_size(num(checked["budget"]), price, num(market["step"])):
+                raise TradeError("Funded loss recovery budget decreased during order checks")
+            self.check_recovery_gain(order)
         history = self.reference[market["asset"]]
         if late and order["exits"]:
             raise TradeError("Late Trend entries cannot include maker exits")
@@ -2878,7 +2960,8 @@ class Engine:
                         order["decision"] = {
                             "time": candidate["time"], "book_time": book["time"],
                             "book_observed": book.get("observed"), "confidence": candidate.get("confidence"),
-                            "budget": order.get("snipe_budget", str(budget)), "session_budget": str(session.budget),
+                            "budget": order.get("loss_recovery", {}).get("budget", order.get("snipe_budget", str(budget))),
+                            "session_budget": str(session.budget),
                             "start_after": starts_after, "fee_coefficient": str(FEE),
                             "max_spread": str(session.max_spread),
                         }

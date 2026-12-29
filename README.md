@@ -271,6 +271,18 @@ Paper Scalping requires the estimated net gain at the target to cover a loss at 
 - Range Scalping places an eight-second maker bid at **25–45¢** when the reference price has crossed the round threshold within a choppy 30-second window and the chosen contract has bounced from near its recent low. It needs more than 90 seconds before round close. It targets one tick below the prior 30-second contract midpoint median, capped at **55¢**, and requires at least **8¢** of gross upside. It attempts to exit after 45 seconds in the position or 40 seconds before round close, whichever comes first.
 - Scalping and Range Scalping use the profit target as the minimum sell price for a take-profit IOC. A regular stop is 5¢ below the entry limit and requires at least eight seconds after the first observed fill and at least three seconds of adverse bid quotes. A further 4¢ drop below the stop can trigger immediately.
 
+### Loss recovery sizing
+
+**Paper → Strategy signals → Loss recovery sizing** is off by default. The Paper choice persists. Funded requires a separate selection under **Set up funded automation → Experimental features** each session. This option applies to all selected bots. Manual orders keep their usual sizes.
+
+- The first buy uses half the eligible budget, rounded down to cents. A $3 cap starts at $1.50. Each realized loss increases the amount to recover. The next eligible buy aims to earn the base trade’s modeled profit plus the outstanding amount, up to the normal cap. The calculation uses the buy limit, contract increments, estimated fees and the strategy’s target price (99¢ for Late Trend). It leaves exit rules unchanged.
+- For example, losses of 5¢ and 9¢ raise the deficit to 14¢. A net gain of 6¢ leaves 8¢. Another 8¢ clears it and the next entry returns to half budget. A larger gain creates no credit against future losses.
+- Paper and Funded track each strategy and market separately. Only positions opened with this option count. Partial sales and settlement are combined into one net result after fees, even if recovery has since been switched off. Rejected and unfilled orders contribute nothing. The balance survives midnight, display resets and restarts. Turning the option back on resumes that balance.
+- The bot waits for previous recovery orders in that strategy and market to reconcile and the holding to close. It allows one filled entry per round, with no scale-in or re-entry. Snipe’s separate daily recovery, runner and scale-in options cannot be combined with this setting.
+- **Strategy signals** shows the outstanding amount for the selected market. **Orders** shows the budget, cap, deficit at entry and estimated gain for a full fill at the target. **Download trade context** includes the plan under `loss_recovery`.
+
+A losing streak can reach the cap on the first loss. Confidence sizing, off-hours, Hypervisor allowances, market minimums, liquidity, buying power, exposure and daily limits can reduce or block the next order. A win may cover only part of a loss. Recovery is not guaranteed and larger entries can increase losses.
+
 ### Snipe
 
 Enable **Snipe** in **Paper → Strategy signals**, or select it in **Funded → Set up funded automation** when starting a funded session. Snipe starts paused and supports BTC and ETH 15-minute rounds.

@@ -65,6 +65,7 @@ from .engine import (
     MAX_STRATEGY_SPREAD,
     REPLAY_PAPER_SETTINGS,
     RETIRED_MARKET_KEYS,
+    SIZING_TESTS,
     SNIPE,
     STRATEGIES,
     STRATEGY_PROFILES,
@@ -465,6 +466,8 @@ def snapshot(engine, mode, key):
         "max_per_buy_setting": MAX_FUNDED_PER_BUY if mode == "live" else EXPOSURE,
         "exposure_limit": engine.exposure_limit(mode),
         "can_edit_paper_equity": mode == "paper",
+        "paper_loss_recovery": engine.strategy_test("paper", "loss_recovery"),
+        "recovery_deficits": engine.recovery_deficits(mode, key),
         "paper_snipe_recovery": engine.state("paper").get("snipe_recovery", False),
         "paper_snipe_trend": engine.state("paper").get("snipe_trend", False),
         "paper_snipe_edge_filter": engine.state("paper").get("snipe_edge_filter", False),
@@ -1260,16 +1263,23 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
             engine.ledger.save("paper")
         return {"ok": True}
 
-    @app.post("/api/paper-snipe-recovery")
-    async def paper_snipe_recovery(body: LateTrendTest, engine: E):
+    async def paper_sizing_test(engine, name, label, enabled):
         async with mutate(engine):
             state = engine.state("paper")
-            if body.enabled and (state.get("snipe_runner") or state.get("snipe_scale")):
-                raise TradeError("Turn off the Snipe runner and scale-in tests before testing recovery")
-            state["snipe_recovery"] = body.enabled
-            engine.event("paper", f"Snipe recovery sizing {'enabled' if body.enabled else 'disabled'} for new Paper entries")
+            if enabled and any(state.get(other) for other in SIZING_TESTS - {name}):
+                raise TradeError("Choose only one Snipe sizing test or loss recovery")
+            state[name] = enabled
+            engine.event("paper", f"{label} {'enabled' if enabled else 'disabled'} for new Paper entries")
             engine.ledger.save("paper")
         return {"ok": True}
+
+    @app.post("/api/paper-loss-recovery")
+    async def paper_loss_recovery(body: LateTrendTest, engine: E):
+        return await paper_sizing_test(engine, "loss_recovery", "Loss recovery sizing", body.enabled)
+
+    @app.post("/api/paper-snipe-recovery")
+    async def paper_snipe_recovery(body: LateTrendTest, engine: E):
+        return await paper_sizing_test(engine, "snipe_recovery", "Snipe recovery sizing", body.enabled)
 
     @app.post("/api/paper-snipe-trend")
     async def paper_snipe_trend(body: LateTrendTest, engine: E):
@@ -1289,27 +1299,11 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
 
     @app.post("/api/paper-snipe-runner")
     async def paper_snipe_runner(body: LateTrendTest, engine: E):
-        async with mutate(engine):
-            if body.enabled and engine.state("paper").get("snipe_recovery"):
-                raise TradeError("Turn off Snipe recovery sizing first")
-            if body.enabled and engine.state("paper").get("snipe_scale"):
-                raise TradeError("Turn off the Snipe scale-in test before testing the runner")
-            engine.state("paper")["snipe_runner"] = body.enabled
-            engine.event("paper", f"Snipe runner {'enabled' if body.enabled else 'disabled'} for new Paper positions")
-            engine.ledger.save("paper")
-        return {"ok": True}
+        return await paper_sizing_test(engine, "snipe_runner", "Snipe runner", body.enabled)
 
     @app.post("/api/paper-snipe-scale")
     async def paper_snipe_scale(body: LateTrendTest, engine: E):
-        async with mutate(engine):
-            if body.enabled and engine.state("paper").get("snipe_recovery"):
-                raise TradeError("Turn off Snipe recovery sizing first")
-            if body.enabled and engine.state("paper").get("snipe_runner"):
-                raise TradeError("Turn off the Snipe runner before testing scale-ins")
-            engine.state("paper")["snipe_scale"] = body.enabled
-            engine.event("paper", f"Snipe scale-in test {'enabled' if body.enabled else 'disabled'} for Paper")
-            engine.ledger.save("paper")
-        return {"ok": True}
+        return await paper_sizing_test(engine, "snipe_scale", "Snipe scale-in test", body.enabled)
 
     @app.post("/api/paper-hypervisor-reference")
     async def paper_hypervisor_reference(body: HypervisorReferenceUpdate, engine: E):

@@ -8381,3 +8381,255 @@ def test_funded_snipe_filters_require_alignment_and_full_exchange_depth(rig):
         assert entry["snipe_trend"] and D(entry["snipe_edge"]["edge"]) >= D(".01")
 
     asyncio.run(workflow())
+
+
+def test_loss_recovery_sizes_from_realized_net_exits_until_repaid(rig, tmp_path):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state["loss_recovery"] = True
+    engine.running["snipe"] = True
+    budgets = []
+    for index, result in enumerate(["-.05", "-.09", ".06", ".08", "0"]):
+        # New market each round. Carry the first two losses across midnight.
+        now[0] = START + 30 + 900 * index + (86400 if index >= 2 else 0)
+        slug = f"round-{index}"
+        engine.markets[slug] = dict(engine.markets["btc-15-test"], slug=slug, start=now[0] - 30, end=now[0] + 870)
+        engine.active["BTC-15"] = slug
+        snipe_book(engine, slug=slug)
+        asyncio.run(engine.maintain())
+        [order] = [o for o in state["orders"].values() if o["slug"] == slug]
+        plan = order["loss_recovery"]
+        assert order["state"] == "filled" and order["exits"] == {"take": "0.85"}
+        assert D(plan["deficit"]) == [0, D(".05"), D(".14"), D(".08"), 0][index]
+        assert reserve(D(order["qty"]), D(order["limit"])) <= D(plan["budget"]) <= 3
+        budgets.append(D(plan["budget"]))
+        position = state["positions"][slug]
+        assert position["loss_recovery"]
+        # Split the realized result across two fills, including exit fees.
+        quantity, basis = D(position["qty"]), D(position["basis"])
+        for _ in range(2):
+            engine.dispose("paper", slug, quantity / 2, (basis + D(result)) / 2 + D(".01"), D(".01"), "manual")
+        assert all(row["loss_recovery"] for row in state["blotter"])
+        if index == 1:
+            engine.ledger.save("paper")
+            restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+            try:
+                assert restored.recovery_deficits("paper", "BTC-15") == {"snipe": D(".14")}
+                assert not restored.live_armed
+            finally:
+                restored.ledger.conn.close()
+    assert budgets[0] == budgets[4] == D("1.50") < budgets[1] < budgets[3] < budgets[2] < 3
+    assert not sdk.sent
+
+
+@pytest.mark.parametrize("name,price,target", [
+    ("late_trend", ".83", ".99"), ("scalp", ".90", ".98"), ("range_scalp", ".35", ".52"),
+])
+def test_loss_recovery_only_counts_enrolled_strategy_market_and_mode(rig, name, price, target):
+    engine, _, now = rig
+    state = engine.state("paper")
+    state["loss_recovery"] = True
+    row = dict(slug="loss", time=now[0], source=name, key="BTC-15", pnl="-2", loss_recovery=True)
+    state["blotter"].extend([dict(row, loss_recovery=False), dict(row, source="snipe"), dict(row, key="ETH-15")])
+    engine.state("live")["blotter"].append(row)
+    assert engine.recovery_deficits("paper", "BTC-15") == {"snipe": D(2)}
+    market = engine.markets["btc-15-test"]
+
+    def plan():
+        return engine.loss_recovery_plan("paper", market, name, D(3), D(price), {"take": target})
+
+    assert D(plan()["budget"]) == D("1.50")
+    state["blotter"].extend([dict(row, slug="win", pnl="5"), row, dict(row, slug="partial", pnl=".12")])
+    state["daily_pnl_reset"] = dict(time=now[0], closed_trades=len(state["blotter"]))
+    assert D(plan()["deficit"]) == D("1.88")
+    assert D(plan()["budget"]) == D(plan()["cap"]) == 3
+    assert D(plan()["target"]) == D(target)
+    state["blotter"].append(dict(row, slug="repaid", pnl="1.90"))
+    assert D(plan()["budget"]) == D("1.50")
+    market["minimum"] = "10"
+    with pytest.raises(TradeError, match="below the market minimum"):
+        plan()
+
+
+def test_loss_recovery_late_trend_partial_entry_blocks_reuse_even_if_disabled(rig):
+    engine, sdk, now = rig
+    state = engine.state("paper")
+    state.update(hypervisor_enabled=True, loss_recovery=True, late_trend_percent="10")
+    engine.running["late_trend"] = True
+    now[0] = START + 620
+    late_trend_streak(engine, now, offer=".83")
+    book(engine, bid=".82", ask=".83", size=".25")
+    asyncio.run(engine.maintain())
+    [order] = state["orders"].values()
+    assert D(order["filled"]) == D(".25") < D(order["qty"])
+    assert D(order["loss_recovery"]["cap"]) == D(order["hypervisor"]["budget"])
+    assert not engine.recovery_deficits("paper", "BTC-15")
+    market = engine.markets[order["slug"]]
+    with pytest.raises(TradeError, match="previous loss recovery"):
+        engine.loss_recovery_plan("paper", market, "late_trend", D(3), D(".83"), {})
+    state["loss_recovery"] = False
+    with pytest.raises(TradeError, match="one filled entry"):
+        engine.hypervisor_plan(market, "late_trend", "UP", D(10), D(".84"))
+    engine.dispose("paper", market["slug"], D(".25"), D(0), D(0), "Settlement")
+    loss = D(order["gross"]) + D(order["fees"])
+    for point in engine.reference["BTC"].values():
+        point.update(open=point["close"], high=point["close"], low=point["close"])
+    assert snapshot(engine, "paper", "BTC-15")["recovery_deficits"]["late_trend"] == loss
+    assert not sdk.sent
+
+
+@pytest.mark.parametrize("stage", ["preview", "dispatch", "unchanged"])
+@pytest.mark.parametrize("name", ["snipe", "late_trend"])
+def test_loss_recovery_funded_rechecks_after_net_recovery(rig, stage, name):
+    engine, sdk, now = rig
+    live = engine.state("live")
+    row = dict(slug="old", time=now[0], source=name, key="BTC-15", pnl="-.20", loss_recovery=True)
+    live["blotter"].append(row)
+    place = sdk.place
+
+    async def preview(order, *, manual):
+        if stage == "preview":
+            live["blotter"].append(dict(row, pnl=".20"))
+        return "0"
+
+    async def delayed_place(order, *, before_send):
+        if stage == "dispatch":
+            live["blotter"].append(dict(row, pnl=".20"))
+        return await place(order, before_send=before_send)
+
+    async def workflow():
+        sdk.preview, sdk.place = preview, delayed_place
+        await connect_and_arm_manual(engine)
+        with pytest.raises(TradeError, match="only one"):
+            await arm_auto(engine, tests={"loss_recovery", "snipe_recovery"})
+        await arm_auto(engine, strategies={name}, tests={"loss_recovery"}, late_trend_percent=D(10))
+        if name == "late_trend":
+            now[0] = START + 620
+            late_trend_streak(engine, now, offer=".83")
+        else:
+            snipe_book(engine)
+        await engine.maintain()
+        if stage == "preview":
+            assert not live["orders"] and "recovery budget" in engine.funded_signals["BTC-15", name]["status"]
+        else:
+            [order] = live["orders"].values()
+            plan = order["loss_recovery"]
+            assert D("1.50") < D(plan["budget"]) == D(order["decision"]["budget"]) <= D(3)
+            if stage == "dispatch":
+                assert order["dispatch_block"] == "local_check" and not engine.metrics("live")["reserved"]
+        assert bool(sdk.sent) is (stage == "unchanged")
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("other", ["recovery", "runner", "scale"])
+def test_loss_recovery_opt_in_is_exclusive_and_paper_only(rig, tmp_path, other):
+    engine, sdk, now = rig
+    app = create_app(tmp_path / "settings.sqlite", supplied_engine=engine)
+    origin = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": origin, "X-Roundline-Token": token}
+            path = "/api/paper-loss-recovery"
+            other_path = f"/api/paper-snipe-{other}"
+            paper = (await client.get("/api/state")).json()
+            assert not paper["paper_loss_recovery"] and "loss_recovery" in paper["funded_tests"]
+            assert (await client.post(path, json={"enabled": True})).status_code == 403
+            for endpoint, enabled, expected in [
+                (other_path, True, 200), (path, True, 409), (other_path, False, 200),
+                (path, True, 200), (other_path, True, 409),
+            ]:
+                assert (await client.post(endpoint, headers=headers, json={"enabled": enabled})).status_code == expected
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.strategy_test("paper", "loss_recovery")
+        assert not restored.strategy_test("live", "loss_recovery") and not sdk.sent
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_loss_recovery_nets_profitable_trim_against_losing_settlement(rig):
+    engine, _, _ = rig
+    state = engine.state("paper")
+    state["loss_recovery"] = True
+    engine.running["snipe"] = True
+    snipe_book(engine)
+    asyncio.run(engine.maintain())
+    [order] = state["orders"].values()
+    slug = order["slug"]
+    size = D(order["filled"])
+    engine.dispose("paper", slug, size - D(".10"), (size - D(".10")) * D(".85"), D(".02"), "Take profit")
+    engine.dispose("paper", slug, D(".10"), D(0), D(0), "Settlement")
+    trim, settlement = state["blotter"]
+    assert D(trim["pnl"]) > -D(settlement["pnl"]) > 0
+    assert engine.recovery_deficits("paper", "BTC-15") == {"snipe": 0}
+
+
+@pytest.mark.parametrize("strategy", ["scalp", "range_scalp"])
+def test_loss_recovery_maker_budget_respects_off_hours_and_canceled_orders(rig, strategy):
+    engine, _, _ = rig
+    state = engine.state("paper")
+    state.update(loss_recovery=True, off_hours={"enabled": True})
+    engine.set_paper_strategy(strategy, True)
+    if strategy == "scalp":
+        scalp_signal(engine, bid=".84", ask=".86")
+    else:
+        ranging_market(engine)
+    asyncio.run(engine.evaluate("btc-15-test"))
+    [order] = engine.active_orders("paper")
+    assert D(order["loss_recovery"]["budget"]) == D(".75")
+    assert D(order["loss_recovery"]["cap"]) == D("1.50")
+    assert order["post_only"] and order["loss_recovery"]["target"] == order["exits"]["take"]
+    state["off_hours"]["percent"] = "10"
+    engine.paper_match(order)
+    assert order["state"] == "canceled" and not engine.recovery_deficits("paper", "BTC-15")
+
+
+def test_loss_recovery_keeps_snipe_daily_risk_and_manual_size(rig):
+    engine, _, now = rig
+    state = engine.state("paper")
+    state["loss_recovery"] = True
+    manual = engine.draft(order_payload())
+    assert "loss_recovery" not in manual
+    assert D(manual["qty"]) == estimate_size(D(3), D(manual["limit"]), D(".01"))
+    state["blotter"].append(dict(slug="previous", time=now[0], source="snipe", key="BTC-15",
+                                  loss_recovery=True, pnl="-2"))
+    snipe_book(engine)
+    engine.running["snipe"] = True
+    state["daily_loss_limit"] = "2.60"
+    asyncio.run(engine.maintain())
+    assert not state["orders"] and "full contract" in engine.signals["BTC-15", "snipe"]["status"]
+    state["daily_loss_limit"] = "3.25"
+    asyncio.run(engine.maintain())
+    [order] = state["orders"].values()
+    assert D(order["loss_recovery"]["budget"]) == D("1.25")
+    assert reserve(D(order["qty"]), D(order["limit"])) <= D("1.25")
+
+
+def test_loss_recovery_waits_for_missing_funded_entry_in_prior_round(rig):
+    engine, sdk, _ = rig
+    live = engine.state("live")
+    sdk.preview_fee = "0"
+    previous = dict(slug="previous", key="BTC-15", source="snipe", action="buy", state="submitted",
+                    lookup_missing=True, qty="1", limit=".66", filled="0", loss_recovery={"deficit": ".15"})
+    live["orders"]["missing"] = previous
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, tests={"loss_recovery"})
+        snipe_book(engine)
+        await engine.evaluate_funded()
+        assert not sdk.previews and not sdk.sent
+        assert "previous loss recovery order" in engine.funded_signals["BTC-15", "snipe"]["status"]
+        previous["state"] = "canceled"
+        engine.next_funded_scan.clear()
+        await engine.evaluate_funded()
+        assert len(sdk.sent) == 1
+        assert D(live["orders"][sdk.sent[0]]["loss_recovery"]["budget"]) == D("1.50")
+
+    asyncio.run(workflow())

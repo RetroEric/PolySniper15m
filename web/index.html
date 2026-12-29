@@ -222,6 +222,8 @@
             <button type="button" class="secondary" id="save-cycle">Save schedule</button>
           </details>
           <div id="paper-strategy-control" class="signal-settings"><label for="spread-limit">Maximum spread</label><div class="field"><input id="spread-limit" type="number" min="1" max="5" step="1" value="3" required><i>¢</i></div></div>
+          <div id="paper-loss-recovery-control" class="signal-settings" hidden><label for="paper-loss-recovery">Loss recovery sizing</label><input id="paper-loss-recovery" type="checkbox" aria-describedby="paper-loss-recovery-help"></div>
+          <p id="paper-loss-recovery-help" class="small muted mx-[13px] my-2" hidden>Start at half budget. Each bot sizes up after losses until net gains cover them, within the usual cap. Only trades opened with recovery on count. Balances carry across days by strategy and market. One filled entry per round. Losses can grow. Turn off Snipe sizing tests first.</p>
           <details class="paper-options" id="snipe-options" hidden>
             <summary><span>Snipe tests<small id="snipe-enabled"></small></span><span class="accent">+</span></summary>
             <div id="paper-snipe-scale-control" class="signal-settings" hidden><label for="paper-snipe-scale">Snipe scale-in test</label><input id="paper-snipe-scale" type="checkbox" aria-describedby="paper-snipe-scale-help"></div>

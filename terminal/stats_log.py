@@ -46,6 +46,7 @@ def snapshot(engine):
                         "off_hours": hours.model_dump(),
                         "off_hours_percent": hours.percent_at(now),
                         "max_spread": engine.spread, "late_trend_percent": engine.paper_late_trend_percent(),
+                        "loss_recovery": state.get("loss_recovery", False),
                         "snipe_recovery": state.get("snipe_recovery", False),
                         "snipe_trend": state.get("snipe_trend", False),
                         "snipe_edge_filter": state.get("snipe_edge_filter", False),
