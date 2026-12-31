@@ -45,7 +45,7 @@ from . import (
 )
 from .engine import (
     AUTO_CASH_OUT_PRICE,
-    DEFAULT_LATE_TREND_PERCENT,
+    DEFAULT_FUNDED_LATE_TREND_PERCENT,
     DEFAULT_STRATEGY_SPREAD,
     ET,
     EXPOSURE,
@@ -265,7 +265,7 @@ class FundedSchedule(EntrySchedule):
 
 
 class FundedAutomationArm(FundedSchedule):
-    tests: set[str] = Field(default_factory=set)
+    tests: set[str] = Field(default=None)
     knn_margin: Decimal | None = Field(default=None, ge=0, le=1, decimal_places=4)
     schedule: dict[FundedStrategyName, str] | None = None
     markets: set[Key] = Field(min_length=1, max_length=len(MARKET_KEYS))
@@ -278,7 +278,7 @@ class FundedAutomationArm(FundedSchedule):
     max_orders: int | None = Field(ge=1, le=500)
     duration_minutes: int | None = Field(ge=1, le=1440)
     late_trend_edge_filter: bool = Field(default=False, strict=True)
-    late_trend_percent: BalancePercent = DEFAULT_LATE_TREND_PERCENT
+    late_trend_percent: BalancePercent = DEFAULT_FUNDED_LATE_TREND_PERCENT
     late_trend_rug_test: bool = True
     late_trend_slow_reversal: bool = True
     late_trend_dynamic_sizing: bool = True

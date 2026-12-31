@@ -429,7 +429,7 @@
         </fieldset>
         <fieldset id="live-times" class="daily-cycle"></fieldset>
         <div class="automation-limits">
-          <label><span>Max per buy</span><div class="field"><i>$</i><input id="automation-budget" type="number" min=".01" max="10" step=".01" value="2" required></div></label>
+          <label><span>Max per buy</span><div class="field"><i>$</i><input id="automation-budget" type="number" min=".01" max="10" step=".01" value="8" required></div></label>
           <label><span>Maximum spread</span><div class="field"><input id="automation-max-spread" type="number" min="1" max="5" step="1" value="3" required><i>¢</i></div></label>
           <div class="session-limit">
             <label for="automation-max-orders">Order attempts</label><output id="automation-max-orders-value" for="automation-max-orders">Unlimited</output>
@@ -443,12 +443,12 @@
         <label id="automation-hypervisor-control" class="automation-consent" hidden><input id="automation-hypervisor" type="checkbox" checked> Apply the hypervisor entry cap to this funded session</label>
         <div id="automation-hypervisor-reference-control" hidden>
           <label for="automation-hypervisor-reference">Leveraged Account reference balance ($)</label>
-          <div class="field"><input id="automation-hypervisor-reference" type="number" value="100" min="0.01" max="999999999999.99" step="0.01" placeholder="Default" aria-describedby="automation-hypervisor-reference-help" disabled></div>
+          <div class="field"><input id="automation-hypervisor-reference" type="number" min="0.01" max="999999999999.99" step="0.01" placeholder="Default" aria-describedby="automation-hypervisor-reference-help" disabled></div>
           <p id="automation-hypervisor-reference-help" class="small muted">Optional sizing balance for backup capital. Orders still use verified exchange buying power and the session and risk limits.</p>
         </div>
         <div id="automation-late-trend-size" hidden>
           <label for="automation-late-trend-percent" class="small muted">Late Trend size (% of buying power)</label>
-          <div class="field"><input id="automation-late-trend-percent" type="number" min=".01" max="100" step=".01" value="5" required disabled><i>%</i></div>
+          <div class="field"><input id="automation-late-trend-percent" type="number" min=".01" max="100" step=".01" value="4" required disabled><i>%</i></div>
           <div id="automation-late-trend-start-control" hidden>
             <label for="automation-late-trend-start" class="small muted">Late Trend start (mm:ss elapsed)</label>
             <label id="automation-late-trend-start-auto-control" class="automation-consent"><input id="automation-late-trend-start-auto" type="checkbox" disabled> Auto-adjust start</label>

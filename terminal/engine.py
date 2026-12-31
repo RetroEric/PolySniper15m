@@ -95,7 +95,8 @@ RUG_LOOKBACK, RUG_CONFIRM = 10, 3
 RUG_MIN_INDEX_MOVE, RUG_NOISE_MULTIPLE = .0005, 5
 RUG_BID_DROP = D(".10")
 DEFAULT_LATE_TREND_PERCENT = D("5")
-DEFAULT_FUNDED_LATE_TREND_BUDGET = D("2")
+DEFAULT_FUNDED_LATE_TREND_BUDGET = D("8")
+DEFAULT_FUNDED_LATE_TREND_PERCENT = D("4")
 DEFAULT_PAPER_SETTINGS = {
     "strategy_spread": str(DEFAULT_LATE_TREND_SPREAD), "late_trend_percent": str(DEFAULT_LATE_TREND_PERCENT),
     "late_trend_start_after": DEFAULT_LATE_TREND_START, "late_trend_momentum": True, "late_trend_dynamic_sizing": True,
@@ -1012,11 +1013,11 @@ class Engine:
         }
 
     async def arm_funded_automation(self, *, markets, strategies, budget=None, max_orders, duration_minutes,
-                                    late_trend_percent=DEFAULT_LATE_TREND_PERCENT, late_trend_rug_test=True,
+                                    late_trend_percent=DEFAULT_FUNDED_LATE_TREND_PERCENT, late_trend_rug_test=True,
                                     late_trend_start_after=None, late_trend_start_auto=None, late_trend_slow_reversal=True,
                                     late_trend_dynamic_sizing=True, hypervisor_cap=None,
                                     hypervisor_reference_balance=None, max_spread=None,
-                                    late_trend_edge_filter=False, schedule=None, off_hours=None, tests=(), knn_margin=None):
+                                    late_trend_edge_filter=False, schedule=None, off_hours=None, tests=None, knn_margin=None):
         off_hours = self.off_hours("live") if off_hours is None else OffHours.model_validate(off_hours)
         late_only = strategies == {LATE_TREND}
         if budget is None:
@@ -1025,8 +1026,8 @@ class Engine:
             max_spread = DEFAULT_LATE_TREND_SPREAD if late_only else DEFAULT_STRATEGY_SPREAD
         if hypervisor_cap is None:
             hypervisor_cap = late_only
-            if late_only and hypervisor_reference_balance is None:
-                hypervisor_reference_balance = D(100)
+        if tests is None:
+            tests = ("late_trend_momentum", "late_trend_offer_band") if late_only else ()
         tests = frozenset(tests)
         if tests - FUNDED_TESTS or any(
                 not any(t.startswith(name + "_") for name in strategies) for t in tests - {"loss_recovery"}):

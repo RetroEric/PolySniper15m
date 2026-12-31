@@ -1396,6 +1396,7 @@ for (const { id, field, label } of paperStrategyTests) {
   const control = document.createElement('input');
   control.type = 'checkbox';
   control.id = 'funded-' + name;
+  control.addEventListener('change', () => sessionEdits.add(control.id));
   control.addEventListener('change', renderFundedStrategyOptions);
   const row = document.createElement('label');
   row.className = 'automation-consent';
@@ -1515,12 +1516,23 @@ for (const id of ['automation-budget', 'automation-max-spread', 'automation-late
 }
 // Keep Late Trend's session-wide defaults out of other strategies and saved schedules.
 const sessionEdits = new Set<string>();
-for (const id of ['automation-btc-15', 'automation-eth-15', 'automation-hypervisor', 'automation-hypervisor-reference']) {
+const sessionBudget = input('automation-budget');
+let rememberedBudget = sessionBudget.valueAsNumber;
+sessionBudget.addEventListener('input', () => { rememberedBudget = sessionBudget.valueAsNumber; });
+for (const id of ['automation-budget', 'automation-btc-15', 'automation-eth-15', 'automation-hypervisor', 'automation-hypervisor-reference']) {
   input(id).addEventListener('input', () => sessionEdits.add(id));
 }
 function applySessionDefaults() {
   const lateOnly = input('automation-late-trend').checked &&
     document.querySelectorAll('#automation-form input[name="strategy"]:checked').length === 1;
+  for (const name of ['late_trend_momentum', 'late_trend_offer_band']) {
+    const { control } = fundedTests.get(name)!;
+    if (!sessionEdits.has(control.id)) control.checked = lateOnly;
+  }
+  if (!sessionEdits.has(sessionBudget.id)) {
+    const limit = lateOnly ? Number(sessionBudget.defaultValue) : 2;
+    sessionBudget.value = String(Math.min(limit, rememberedBudget, Number(sessionBudget.max)));
+  }
   const eth = input('automation-eth-15');
   const cap = input('automation-hypervisor');
   const reference = input('automation-hypervisor-reference');
@@ -1568,11 +1580,8 @@ $('automation-setup').addEventListener('click', () => {
     input('automation-late-trend-start').value = durationLabel(timing?.manual_opens_after ?? timing?.opens_after ?? 480);
   }
   renderFundedStrategyOptions();
-  const budget = input('automation-budget');
-  if (budget.validity.rangeOverflow) budget.value = budget.max;
-  for (const control of [budget, input('automation-late-trend-percent')]) {
-    if (control.valueAsNumber > Number(control.defaultValue)) control.value = control.defaultValue;
-  }
+  const percent = input('automation-late-trend-percent');
+  if (percent.valueAsNumber > Number(percent.defaultValue)) percent.value = percent.defaultValue;
   text('automation-error', '');
   $<HTMLDialogElement>('automation-dialog').showModal();
 });

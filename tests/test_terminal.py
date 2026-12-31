@@ -1404,7 +1404,7 @@ async def arm_auto(engine, **settings):
     kwargs = {"markets": {"BTC-15"}, "strategies": {"snipe"}, "budget": D("3.00"),
               "late_trend_percent": D(1), "late_trend_dynamic_sizing": False, "hypervisor_cap": False,
               "late_trend_slow_reversal": False, "max_spread": D(".02"),
-              "max_orders": 6, "duration_minutes": 60}
+              "max_orders": 6, "duration_minutes": 60, "tests": ()}
     await engine.arm_funded_automation(**(kwargs | settings))
 
 
@@ -3717,12 +3717,12 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
             assert response.status_code == 200
             session = response.json()
             assert session["max_orders"] is session["expires"] is None
-            assert session["budget"] == "2" and session["max_spread"] == "0.03"
-            assert session["late_trend_percent"] == "5" and session["late_trend_dynamic_sizing"]
+            assert session["budget"] == "8" and session["max_spread"] == "0.03"
+            assert session["late_trend_percent"] == "4" and session["late_trend_dynamic_sizing"]
             assert session["late_trend_start_after"] == 480 and not session["late_trend_start_auto"]
-            assert session["hypervisor_cap"] and session["hypervisor_reference_balance"] == "100"
-            assert not session["tests"] and not session["late_trend_edge_filter"]
-            assert not session["late_trend_offer_band"]
+            assert session["hypervisor_cap"] and session["hypervisor_reference_balance"] is None
+            assert set(session["tests"]) == {"late_trend_momentum", "late_trend_offer_band"} and not session["late_trend_edge_filter"]
+            assert session["late_trend_offer_band"]
             engine.set_paper_strategy("late_trend", True)
             for elapsed in range(479, 491):
                 now[0] = START + elapsed
@@ -3734,15 +3734,15 @@ def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_pat
             [funded] = engine.state("live")["orders"].values()
             assert sdk.sent == [funded["id"]]
             for order in (simulated, funded):
-                assert order["late_trend_offer_band"] is False
+                assert order["late_trend_offer_band"] is (order is funded)
                 assert order["late_trend_slow_reversal"] and order["late_trend_rug_test"]
                 assert order["late_trend_estimate"]["start_after"] == 480
             assert simulated["hypervisor"]["reference_balance"] == "1000"
             assert simulated["late_trend_hypervisor"] == "full" and "late_trend_hypervisor" not in funded
             assert simulated["late_trend_sizing"]["base_budget"] == 5
             assert D("2.50") < simulated["late_trend_sizing"]["budget"] < 5
-            assert funded["hypervisor"]["reference_balance"] == "100"
-            assert D(1) < D(funded["decision"]["budget"]) <= D(2)
+            assert funded["hypervisor"].get("reference_balance") is None
+            assert D(funded["decision"]["budget"]) == D(".32")
 
     asyncio.run(workflow())
 
@@ -3844,7 +3844,7 @@ def test_funded_late_trend_defaults_respect_account_ceiling_and_explicit_overrid
             headers = {"Origin": origin, "X-Roundline-Token": token}
             body = {"markets": ["BTC-15"], "strategies": ["late_trend"], "max_orders": 3,
                     "duration_minutes": 10, "confirmation": "ARM FUNDED AUTOMATION",
-                    "late_trend_percent": "0.50", "max_spread": "0.01", "hypervisor_cap": False,
+                    "tests": [], "late_trend_percent": "0.50", "max_spread": "0.01", "hypervisor_cap": False,
                     "late_trend_dynamic_sizing": False, "late_trend_rug_test": False,
                     "late_trend_slow_reversal": False}
             path = "/api/funded-automation/arm"
@@ -3854,6 +3854,7 @@ def test_funded_late_trend_defaults_respect_account_ceiling_and_explicit_overrid
             response = await client.post(path, headers=headers, json=body)
             assert response.status_code == 200
             session = response.json()
+            assert not session["tests"]
             assert session["budget"] == "1.25" and session["late_trend_start_after"] == 640
             assert session["max_orders"] == 3 and session["expires"] == engine.clock() + 600
             assert session["late_trend_percent"] == "0.50" and session["max_spread"] == "0.01"
@@ -5313,7 +5314,7 @@ def test_late_trend_start_is_saved_and_controls_each_modes_entry(rig, tmp_path):
             for valid in (0, 709, 495):
                 assert (await client.post(path, json={"seconds": valid}, headers=headers)).status_code == 200
             arm = {
-                "markets": ["BTC-15"], "strategies": ["late_trend"], "budget": "2",
+                "markets": ["BTC-15"], "strategies": ["late_trend"], "budget": "2", "tests": [],
                 "max_orders": 3, "duration_minutes": 60, "confirmation": "ARM FUNDED AUTOMATION",
             }
             path = "/api/funded-automation/arm"
@@ -5362,7 +5363,7 @@ def test_auto_late_trend_honors_learned_start_for_paper_and_funded(rig, tmp_path
             assert (await client.post(path, json={}, headers=headers)).status_code == 422
             assert (await client.post(path, json={"automatic": True}, headers=headers)).status_code == 200
             response = await client.post("/api/funded-automation/arm", json={
-                "markets": ["BTC-15"], "strategies": ["late_trend"], "budget": "2",
+                "markets": ["BTC-15"], "strategies": ["late_trend"], "budget": "2", "tests": [],
                 "max_orders": 3, "duration_minutes": 60, "confirmation": "ARM FUNDED AUTOMATION",
                 "late_trend_start_auto": True,
             }, headers=headers)
