@@ -392,6 +392,30 @@ def test_late_trend_hypervisor_replay_measures_recovery_and_larger_loss(tmp_path
     assert len(exits) == 4 and all(r["arm"] == "baseline" and r["reason"] == "Hypervisor stop" for r in exits)
 
 
+@pytest.mark.parametrize("payout", ["0", "1"])
+def test_late_trend_risk_cap_compares_fixed_and_remaining_risk(tmp_path, payout):
+    path = late_trend_capture(tmp_path, ["ETH", "BTC"], cheaper_after=590, payout=payout)
+    output = io.StringIO()
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), output, "test",
+                                profile=Profile("late-trend-risk-cap", slow=True, rug=True)))
+    holdout = report["partitions"]["holdout"]
+    assert holdout["scored_rounds"] == 2 and holdout["status"]["risk_cap"] == "insufficient_evidence"
+    for scenario in holdout["scenarios"].values():
+        baseline, fixed, capped = (scenario["arms"][key] for key in ("baseline", "fixed_cap", "risk_cap"))
+        comparison = scenario["comparisons"]["risk_cap"]
+        assert comparison["vs_fixed_cap"]["net_improvement"] == capped["net"] - fixed["net"]
+        assert not comparison["gates"]["beats_fixed_cap"]
+        assert all(row["reconciled"] and row["closed_rounds"] == 2 for row in (baseline, fixed, capped))
+        assert baseline["deployed_usd"] > fixed["deployed_usd"] >= capped["deployed_usd"]
+        if payout == "0":
+            assert baseline["net"] < fixed["net"] < capped["net"] < 0
+        else:
+            assert baseline["net"] > fixed["net"] == capped["net"] > 0
+    decisions = [r for r in map(json.loads, output.getvalue().splitlines())
+                 if r["kind"] == "risk_decision" and r["arm"] == "risk_cap"]
+    assert len(decisions) == 4 and all(D(r["worst_cost"]) <= D(r["late_trend_risk"]["cap"]) for r in decisions)
+
+
 def test_late_trend_btc_only_keeps_skipped_eth_winner_in_comparison(tmp_path):
     path = late_trend_capture(tmp_path, ["ETH", "BTC"])
     report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",

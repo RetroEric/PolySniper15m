@@ -29,12 +29,12 @@ type VolatilityReading = { ratio?: number | null; adverse_bps?: number | null; c
 type VolatilityStatus = VolatilityReading & { status: string; reason: string };
 type Position = { source: string; key: string; side: Side; slug: string; qty: Cash; basis: Cash; mark: Cash; pending: boolean; exit_bid?: Cash; settlement?: { status: string; detail: string } | null; exits: Exits; late_trend_rug_test?: boolean; rug_cashout_at?: number; volatility?: VolatilityStatus | null };
 type LateTrendSizing = { enabled: boolean; confidence: Cash; fraction: Cash; base_budget: Cash; budget: Cash };
-type Order = { id: string; slug: string; key: string; side: Side; mode: Mode; action: 'buy' | 'sell'; kind: Kind; limit: Cash; qty: Cash; filled: Cash; state: string; message: string; expiry: number; exits: Exits; source: string; end: number; submitted_at?: number; automation_id?: string; loss_recovery?: { budget: Cash; cap: Cash; deficit: Cash; target_gain: Cash }; late_trend_sizing?: LateTrendSizing; volatility?: VolatilityReading; trigger?: string; trigger_bid?: Cash; hypervisor?: { stage: string; budget: Cash; round_budget: Cash }; hypervisor_reason?: string; decision?: { max_spread?: Cash; edge_check?: { edge: Cash } } };
+type Order = { id: string; slug: string; key: string; side: Side; mode: Mode; action: 'buy' | 'sell'; kind: Kind; limit: Cash; qty: Cash; filled: Cash; state: string; message: string; expiry: number; exits: Exits; source: string; end: number; submitted_at?: number; automation_id?: string; late_trend_risk?: { budget: Cash; before_cap: Cash; cap: Cash; remaining: Cash }; loss_recovery?: { budget: Cash; cap: Cash; deficit: Cash; target_gain: Cash }; late_trend_sizing?: LateTrendSizing; volatility?: VolatilityReading; trigger?: string; trigger_bid?: Cash; hypervisor?: { stage: string; budget: Cash; round_budget: Cash }; hypervisor_reason?: string; decision?: { max_spread?: Cash; edge_check?: { edge: Cash } } };
 type Preview = { token: string; deadline: number; order: Order; estimated_gross: Cash; estimated_qty: Cash; estimated_fee: Cash; venue_fee: Cash };
 type Alert = { id: string; asset: string; minutes: number; side: Side; timestamp: number; label: string };
 type Signal = { side: Side; name: Strategy; status: string; time: number; maker_bid?: Cash; confidence?: Cash; late_trend_sizing?: LateTrendSizing };
 type ClosedTrade = { time: number; key: string; side: Side; entry: Cash; exit: Cash; qty: Cash; fees: Cash; pnl: Cash; source: string; reason: string; held_seconds?: number | null };
-type Stats = { equity: Cash; cash: Cash; exposure: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null; loss_check: Cash; daily_risk_committed?: Cash; daily_risk_remaining?: Cash; snipe_risk_remaining?: Cash; daily_loss_limit: Cash; daily_loss_reached: boolean; fees: Cash; count: number; wins: number; started: number; groups: { key: string; source: string; count: number; pnl: Cash }[] };
+type Stats = { equity: Cash; cash: Cash; exposure: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null; loss_check: Cash; daily_risk_committed?: Cash; daily_risk_remaining?: Cash; snipe_risk_remaining?: Cash; late_trend_buy_cap?: Cash; daily_loss_limit: Cash; daily_loss_reached: boolean; fees: Cash; count: number; wins: number; started: number; groups: { key: string; source: string; count: number; pnl: Cash }[] };
 type Level = [Cash, Cash];
 type Regime = { regime: string; efficiency: number | null };
 type MreaTrend = Regime & { symbol: string; macro: string; trend_tf: string; range_tf: string; timestamp: number; stale: boolean };
@@ -104,6 +104,7 @@ type State = {
   paper_snipe_scale?: boolean;
   paper_late_trend_momentum?: boolean;
   paper_late_trend_offer_band?: boolean;
+  paper_late_trend_risk_cap?: boolean;
   paper_late_trend_cap_only?: boolean;
   paper_late_trend_hedge?: boolean;
   paper_late_trend_filter?: boolean;
@@ -197,6 +198,7 @@ const paperStrategyTests = [
   { id: 'paper-snipe-edge-filter', field: 'paper_snipe_edge_filter', label: 'Snipe after-fee filter' },
   { id: 'paper-snipe-runner', field: 'paper_snipe_runner', label: 'Snipe runner test' },
   { id: 'paper-late-trend-momentum', field: 'paper_late_trend_momentum', label: 'Late Trend momentum test' },
+  { id: 'paper-late-trend-risk-cap', field: 'paper_late_trend_risk_cap', label: 'Late Trend 10% risk cap' },
   { id: 'paper-late-trend-offer-band', field: 'paper_late_trend_offer_band', label: 'Late Trend 80–90¢ offer test' },
   { id: 'paper-late-trend-cap-only', field: 'paper_late_trend_cap_only', label: 'Late Trend entry cap only' },
   { id: 'paper-late-trend-hedge', field: 'paper_late_trend_hedge', label: 'Late Trend partial hedge' },
@@ -963,7 +965,7 @@ function renderSignals() {
   const recovering = mode === 'paper' ? state?.paper_loss_recovery
     : automation?.active && automation.markets.includes(key) && automation.tests?.includes('loss_recovery');
   const fingerprint = JSON.stringify([mode, key, recovering, state?.recovery_deficits, legacyLateTrend, earlyTest, lateTrendCeiling, lateTrendMinimum,
-    marketModel, stability, scheduled, state?.strategies, stats?.snipe_risk_remaining, remaining,
+    marketModel, stability, scheduled, state?.strategies, stats?.snipe_risk_remaining, stats?.late_trend_buy_cap, remaining,
     automation?.active ? automation.strategies : [],
     state?.signals?.map(({ time: _stamp, ...signal }) => signal)]);
   if (fingerprint !== signalFingerprint) {
@@ -993,7 +995,9 @@ function renderSignals() {
       const snipeRisk = stats?.snipe_risk_remaining;
       const riskDetail = snipeRisk != null && (remaining == null || Number(snipeRisk) < Number(remaining))
         ? `<small>Snipe risk budget remaining · ${money(snipeRisk)}</small>` : '';
-      const timing = name === 'late_trend' ? `<small>${window}</small>`
+      const cap = stats?.late_trend_buy_cap;
+      const capDetail = cap == null ? '' : `<small>10% risk cap · ${money(cap)} maximum per buy</small>`;
+      const timing = name === 'late_trend' ? `<small>${window}</small>` + capDetail
         : name === 'snipe' ? '<small>Entry from 20s after open at ≥65% midpoint · 2 min of index history required · In a range, the price to beat must favor the trade by more than one standard deviation from the mean · 85¢ target · Sell half on reversal (35¢ floor, 50¢ fast) · Rest at estimated remaining breakeven or confirmed decline</small>' + riskDetail : '';
       const deficit = state?.recovery_deficits?.[name] ?? 0;
       const recoveryOn = recovering && (mode === 'paper' || automation?.active && automation.strategies.includes(name));
@@ -1004,7 +1008,7 @@ function renderSignals() {
         ? [signal.side, signal.confidence == null ? ''
           : `${percent(signal.confidence)} ${name === 'snipe' ? 'market-implied chance' : 'estimated win chance'}`, signal.status,
           name === 'late_trend' && threshold != null && signal.status.startsWith('Skipped') ? `Current threshold ${percent(threshold)}` : '',
-          sizing ? `${money(sizing.budget)} of ${money(sizing.base_budget)} budget${recoveryOn ? ' before recovery sizing' : ''}` : '',
+          sizing ? `${money(sizing.budget)} of ${money(sizing.base_budget)} budget${cap != null ? ' before risk cap' : recoveryOn ? ' before recovery sizing' : ''}` : '',
           signal.maker_bid == null ? '' : `Maker quote ${cents(signal.maker_bid)}`].filter(Boolean).join(' · ')
         : status + description;
       return `<div class="signal-row"><div><b>${label}</b><small>${clean(signalText)}</small>${recovery}${timing}</div><div class="flex items-center gap-2">${control}</div></div>`;
@@ -1073,9 +1077,13 @@ function renderJournal() {
       const lateTiming = order.source === 'late_trend' && order.submitted_at != null
         ? ` · Late Trend · ${countdown(order.end, order.submitted_at)} left` : '';
       const sizing = order.late_trend_sizing;
+      const cap = order.late_trend_risk;
+      const capDetail = cap ? `<br><small class="muted">10% risk cap ${money(cap.cap)} · ${money(cap.remaining)} left before buy</small>` : '';
       const recovery = order.loss_recovery;
       const budget = recovery
         ? `<br><small class="muted">Recovery ${money(recovery.budget)} of ${money(recovery.cap)}<br>${deficitLabel(recovery.deficit)} outstanding · ${money(recovery.target_gain)} est. gain at target</small>`
+        : cap
+        ? `<br><small class="muted">Budget ${money(cap.budget)} of ${money(cap.before_cap)}</small>`
         : sizing?.enabled
         ? `<br><small class="muted" title="${clean(`${percent(sizing.confidence)} estimated win chance at entry`)}">${money(sizing.budget)} of ${money(sizing.base_budget)}</small>`
         : '';
@@ -1089,7 +1097,7 @@ function renderJournal() {
       return [
         clean(order.key), `${clean(`${order.action.toUpperCase()} ${order.side} · ${order.kind}${origin}${lateTiming}`)}${volatility}${risk}${checks}`
           + (order.trigger ? `<br><small class="muted">${clean(order.trigger)}${order.hypervisor_reason ? ' · ' + clean(order.hypervisor_reason) : ''}${order.trigger_bid == null ? '' : ` · ${cents(order.trigger_bid)} bid`}</small>` : ''),
-        cents(order.limit), `${qty(order.qty)}${budget}`, qty(order.filled), `<span title="${clean(order.message)}">${clean(order.state)}</span>`,
+        cents(order.limit), `${qty(order.qty)}${budget}${capDetail}`, qty(order.filled), `<span title="${clean(order.message)}">${clean(order.state)}</span>`,
         order.state === 'uncertain' ? `<button class="secondary" data-recover="${clean(order.id)}">Reconcile</button>`
           : activeStates.has(order.state) ? `<button class="secondary" data-cancel="${clean(order.id)}">Cancel</button>` : '––',
       ];

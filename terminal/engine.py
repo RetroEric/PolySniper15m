@@ -53,7 +53,7 @@ SNIPE, SNIPE_TAKE_PROFIT = "snipe", "Snipe take profit"
 SIZING_TESTS = frozenset({"snipe_scale", "snipe_runner", "snipe_recovery", "loss_recovery"})
 FUNDED_TESTS = frozenset({
     *SIZING_TESTS, "snipe_trend", "snipe_edge_filter",
-    "late_trend_momentum", "late_trend_hedge", "late_trend_offer_band",
+    "late_trend_momentum", "late_trend_hedge", "late_trend_offer_band", "late_trend_risk_cap",
 })
 SNIPE_RECOVER = "Snipe cost recovery"
 SNIPE_REVERSAL, SNIPE_FAST_REVERSAL = "Snipe reversal", "Snipe high-velocity reversal"
@@ -88,6 +88,7 @@ LATE_TREND_CONFIDENCE_RAMP_START = 300
 LATE_TREND_OPEN_CONFIDENCE, LATE_TREND_CLOSE_CONFIDENCE = D(".80"), D(".75")
 LATE_TREND_FULL_SIZE_CONFIDENCE = D(".95")
 LATE_TREND_MIN_SIZE_FRACTION = D(".50")
+LATE_TREND_RISK_FRACTION = D(".10")
 LATE_TREND_STABLE_SECONDS = 10
 MAX_LATE_TREND_START = LATE_TREND_MINUTES * 60 - LATE_TREND_CLOSE_BUFFER - LATE_TREND_STABLE_SECONDS - 1
 RUG_LOOKBACK, RUG_CONFIRM = 10, 3
@@ -1210,6 +1211,8 @@ class Engine:
         snipe_limit = self.snipe_risk_limit(mode, loss_limit)
         committed = daily_peak - daily + basis + caps
         remaining = floor_step(max(D(0), loss_limit - committed), CENT)
+        late_cap = (floor_step(remaining * LATE_TREND_RISK_FRACTION, CENT)
+                    if self.strategy_test(mode, "late_trend_risk_cap") else None)
         snipe_remaining = floor_step(max(D(0), snipe_limit - committed), CENT)
         allocation = self.funded_allocation() if mode == "live" else None
         cash = num(state["cash"]) if allocation is None else allocation + pnl - basis
@@ -1221,7 +1224,7 @@ class Engine:
                 "realized": pnl, "day": daily if reset_at is None else reported_day,
                 "day_pnl_reset_at": reset_at, "loss_check": loss_check,
                 "daily_risk_committed": committed, "daily_risk_remaining": remaining,
-                "snipe_risk_remaining": snipe_remaining,
+                "snipe_risk_remaining": snipe_remaining, "late_trend_buy_cap": late_cap,
                 "daily_loss_limit": loss_limit, "daily_loss_reached": loss_check <= -loss_limit}
 
     def validate_test_exit(self, order, market, book):
@@ -1312,6 +1315,7 @@ class Engine:
             plan = self.slow_reversal_plan(mode, position, market, book, now)
             if order["kind"] != "immediate" or not plan or plan[:2] != (limit, quantity):
                 raise ExitSignalChanged("Slow-reversal signal or executable depth changed")
+            order["trigger_book_time"] = book["time"]
             order["send_by"] = min(order["expiry"], plan[2])
         elif order["source"] in SNIPE_EXIT_SOURCES:
             order["send_by"] = self.snipe_exit_deadline(order, market, book, now)
@@ -1400,6 +1404,9 @@ class Engine:
         if needed > remaining:
             label = {SNIPE: "Snipe order", LATE_TREND: "Late Trend order"}.get(order["source"], "Order")
             raise TradeError(f"{label} exceeds remaining daily risk budget")
+        if order["source"] == LATE_TREND and totals["late_trend_buy_cap"] is not None:
+            if needed > totals["late_trend_buy_cap"]:
+                raise TradeError("Late Trend order exceeds 10% of remaining daily risk")
         headroom = self.buying_headroom(mode, totals)
         execution = order.get("late_trend_execution")
         if execution and reserve(num(execution["budget_quantity"]), limit) > headroom:
@@ -1568,6 +1575,12 @@ class Engine:
         elif mode == "live" and order["action"] == "buy" and not approved:
             raise TradeError("Funded buys require an unexpired user approval")
         self.validate(order)
+        if order["source"] == SLOW_REVERSAL_EXIT:
+            # Commit the target and intent together before placement. A separate
+            # synchronous save here consumes part of the two-second signal.
+            position = self.state(mode)["positions"][order["slug"]]
+            filled = position.setdefault("slow_trim_filled", "0")
+            position["slow_trim_target"] = str(num(filled) + num(order["qty"]))
         self.state(mode)["orders"][order["id"]] = order
         order["state"] = "working" if mode == "paper" else "submitting"
         order["submitted_at"] = self.clock()
@@ -1990,6 +2003,11 @@ class Engine:
         order.pop("lookup_missing", None)
         if status not in ACTIVE:
             order.pop("cancel_pending", None)
+        if (order["source"] == SLOW_REVERSAL_EXIT and status in {"expired", "canceled"}
+                and filled < quantity and "trigger_book_time" in order and not order.get("slow_retry")):
+            position = self.state("live")["positions"].get(order["slug"])
+            if position:
+                position["slow_retry_id"] = order["id"]
         if delta and order.get("scalp_profile"):
             minimum = num(order.get("entry_min", ".91"))
             maximum = num(order.get("entry_max", ".97"))
@@ -2201,9 +2219,11 @@ class Engine:
                             self.ledger.save("live")
             for order in self.active_orders("paper"):
                 self.paper_match(order)
-            for mode in ("paper", "live"):
-                for position in list(self.state(mode)["positions"].values()):
-                    await self.manage_position(mode, position)
+            # Settlement lookups can take longer than a live exit signal lasts.
+            now = self.clock()
+            holdings = [(mode, p) for mode in ("live", "paper") for p in self.state(mode)["positions"].values()]
+            for mode, position in sorted(holdings, key=lambda item: item[1]["end"] <= now):
+                await self.manage_position(mode, position)
             for mode, slug in list(self.volatility_positions):
                 if slug not in self.state(mode)["positions"]:
                     del self.volatility_positions[mode, slug]
@@ -2574,7 +2594,7 @@ class Engine:
                   else levels_for(book, order["side"], "buy"))
         return sum((size for price, size in levels if price <= num(order["limit"])), D(0))
 
-    def late_trend_decision(self, market):
+    def late_trend_decision(self, market, *, totals=None):
         now, slug = self.clock(), market["slug"]
         starts_after = self.late_trend_start_after("paper", market)
         history = self.reference.get("BTC", {})
@@ -2593,6 +2613,12 @@ class Engine:
         sizing = self.paper_late_trend_sizing(confidence, late_trend_threshold(market["end"] - now))
         budget = sizing["budget"]
         sizing_skip = None
+        risk_capped = self.strategy_test("paper", "late_trend_risk_cap")
+        if risk_capped:
+            cap = (totals or self.metrics("paper"))["late_trend_buy_cap"]
+            budget = min(budget, cap)
+            if not cap:
+                sizing_skip = "Late Trend risk cap is below 1¢"
         if fresh:
             offers = levels_for(book, side, "buy") if side else []
             if offers:
@@ -2610,7 +2636,9 @@ class Engine:
                 if requested < num(market["minimum"]):
                     estimate["reason"] = ("Dynamic paper size is below the market minimum"
                                           if sizing["enabled"] else "Paper size is below the market minimum")
-                    if sizing["enabled"] and not sizing_skip:
+                    if risk_capped and not sizing_skip:
+                        sizing_skip = "Late Trend risk-capped size is below the market minimum"
+                    elif sizing["enabled"] and not sizing_skip:
                         sizing_skip = estimate["reason"]
         if not late_trend_window_open(market, now, starts_after=starts_after):
             remaining = market["end"] - now
@@ -2671,6 +2699,16 @@ class Engine:
         market = self.markets[slug]
         depth = requested = recovery = None
         reduced = False
+        risk = None
+        if late:
+            totals = self.metrics(mode)
+            cap = totals["late_trend_buy_cap"]
+            if cap is not None:
+                risk = {"remaining": str(totals["daily_risk_remaining"]), "cap": str(cap),
+                        "before_cap": str(budget)}
+                budget = min(budget, cap)
+                if estimate_size(budget, price, num(market["step"])) < num(market["minimum"]):
+                    raise TradeError("Late Trend risk-capped size is below the market minimum")
         if name == SNIPE:
             remaining = self.metrics(mode)["snipe_risk_remaining"]
             reduced = remaining < budget
@@ -2688,7 +2726,7 @@ class Engine:
             market, book = self.market_orderable(slug)
             requested = estimate_size(budget, price, num(market["step"]))
             needed = reserve(requested, price)
-            if needed > self.buying_headroom(mode, self.metrics(mode)):
+            if needed > self.buying_headroom(mode, totals):
                 raise TradeError("Buying power or exposure headroom is below the Late Trend entry size")
             probe = {"mode": mode, "slug": slug, "side": side, "action": "buy", "limit": price}
             depth = self.late_trend_entry_depth(probe, book)
@@ -2724,6 +2762,9 @@ class Engine:
             if risk_plan and risk_plan.get("snipe_scale"):
                 order["snipe_stage"] = risk_plan["stage"]
         if late:
+            order["late_trend_risk_cap"] = risk is not None
+            if risk:
+                order["late_trend_risk"] = {**risk, "budget": str(budget)}
             order["late_trend_offer_band"] = self.strategy_test(mode, "late_trend_offer_band")
             order["late_trend_execution"] = {"displayed_depth": str(depth),
                                              "budget_quantity": str(requested)}
@@ -2824,6 +2865,8 @@ class Engine:
                 cap = min(cap, num(current["budget"]), num(plan["budget"]))
             if strategy == SNIPE:
                 cap = min(cap, self.metrics("live", exclude=order)["snipe_risk_remaining"])
+            elif late and "late_trend_risk_cap" in session.tests:
+                cap = min(cap, self.metrics("live", exclude=order)["late_trend_buy_cap"])
             price = num(order["limit"])
             checked = self.loss_recovery_plan("live", market, strategy, cap, price, order["exits"], exclude=order)
             if num(order["qty"]) > estimate_size(num(checked["budget"]), price, num(market["step"])):
@@ -2960,7 +3003,8 @@ class Engine:
                         order["decision"] = {
                             "time": candidate["time"], "book_time": book["time"],
                             "book_observed": book.get("observed"), "confidence": candidate.get("confidence"),
-                            "budget": order.get("loss_recovery", {}).get("budget", order.get("snipe_budget", str(budget))),
+                            "budget": (order.get("loss_recovery") or order.get("late_trend_risk") or {}).get(
+                                "budget", order.get("snipe_budget", str(budget))),
                             "session_budget": str(session.budget),
                             "start_after": starts_after, "fee_coefficient": str(FEE),
                             "max_spread": str(session.max_spread),
@@ -3417,14 +3461,23 @@ class Engine:
                 trigger = LATE_TREND_HEDGE
             if not trigger:
                 return
+            slow_retry = False
+            if slow and "slow_retry_id" in position:
+                previous = self.state(mode)["orders"][position["slow_retry_id"]]
+                if now < previous["submitted_at"] + 5:
+                    if (now < previous["submitted_at"] + 1 or book["time"] <= previous["trigger_book_time"]
+                            or self.active_orders(mode, slug)):
+                        return
+                    slow_retry = True
             if trigger == AUTO_CASH_OUT and "partial_cash_out_id" in position:
                 previous = self.state(mode)["orders"][position["partial_cash_out_id"]]
                 if (previous["state"] not in {"expired", "canceled"} or now < previous["submitted_at"] + 1
                         or book["time"] <= previous["trigger_book_time"]):
                     return
-            elif now < self.last_exit.get((mode, slug), 0) and trigger != "Rug cash-out":
+            elif not slow_retry and now < self.last_exit.get((mode, slug), 0) and trigger != "Rug cash-out":
                 return
-            # Use the shorter delay once. A failure or zero fill restores normal backoff.
+            # A failed check or a second miss restores normal backoff.
+            position.pop("slow_retry_id", None)
             position.pop("partial_cash_out_id", None)
             self.last_exit[mode, slug] = now + 5
             active = self.active_orders(mode, slug)
@@ -3460,6 +3513,8 @@ class Engine:
             elif trigger == SNIPE_RECOVER:
                 sell_qty = snipe_recovery_size(position, market, snipe_limit)
             order = self.draft(draft, source=trigger, sell_quantity=sell_qty)
+            if slow_retry:
+                order["slow_retry"] = True
             if trigger == hypervisor.STOP:
                 order.update(trigger=trigger, trigger_bid=risk_bid, hypervisor_reason=risk_stop)
             if position["source"] == HOURLY_LATE_TREND:
@@ -3467,10 +3522,6 @@ class Engine:
             if mode == "live":
                 async with asyncio.timeout(3 if snipe_limit is not None else None):
                     await self.check_account(order)
-            if slow:
-                filled = position.setdefault("slow_trim_filled", "0")
-                position["slow_trim_target"] = str(num(filled) + slow[1])
-                self.ledger.save(mode)
             await self.submit(order)
         except (TimeoutError, TradeError, VenueError, ArithmeticError, TypeError, KeyError) as exc:
             # Check expiry before logging the failure, which can itself take a journal write.

@@ -20,6 +20,7 @@ from terminal.engine import (
     DEFAULT_STRATEGY_SPREAD,
     LATE_TREND,
     LATE_TREND_CLOSE_BUFFER,
+    LATE_TREND_RISK_FRACTION,
     RANGE_LOOKBACK,
     REPLAY_PAPER_SETTINGS,
     SNIPE,
@@ -56,6 +57,7 @@ PROFILES = {
     "late-trend-markets": ("baseline", "btc_only"),
     "late-trend-offer-band": ("baseline", "offer_band"),
     "late-trend-hypervisor": ("baseline", "cap_only"),
+    "late-trend-risk-cap": ("baseline", "fixed_cap", "risk_cap"),
     mini_llm.STUDY: ("baseline", "contract_momentum", "smollm"),
     "snipe": ("baseline", "no_target", "settlement_only"),
     "snipe-reversal": ("baseline", "full_reversal"),
@@ -202,11 +204,12 @@ class StudyEngine(Engine):
             self.state("paper")["snipe_edge_filter"] = True
         if arm == "offer_band":
             self.state("paper")["late_trend_offer_band"] = True
-        if profile.name == "late-trend-hypervisor":
-            # Run both portfolios independently. Stops and follow-ups change available risk.
+        if profile.name in {"late-trend-hypervisor", "late-trend-risk-cap"}:
+            # The risk study holds entry checks and exits fixed across portfolios.
             self.state("paper").update(hypervisor_enabled=True, hypervisor_reference_balance=str(START_CASH),
                                        late_trend_momentum=True, late_trend_offer_band=True,
-                                       late_trend_cap_only=arm == "cap_only")
+                                       late_trend_cap_only=arm == "cap_only" or profile.name == "late-trend-risk-cap",
+                                       late_trend_risk_cap=arm == "risk_cap")
         if arm == "runner":
             # A retained position consumes risk capacity. Let each arm size its own entries.
             self.state("paper")["snipe_runner"] = True
@@ -307,7 +310,10 @@ class StudyEngine(Engine):
     def paper_late_trend_sizing(self, confidence, threshold):
         if self.profile.name == "late-trend":
             return super().paper_late_trend_sizing(confidence, threshold)
-        return self.late_trend_sizing(self.profile.budget, confidence, threshold, False)
+        budget = self.profile.budget
+        if self.arm == "fixed_cap":
+            budget = min(budget, floor_step(self.limits.session * LATE_TREND_RISK_FRACTION, D(".01")))
+        return self.late_trend_sizing(budget, confidence, threshold, False)
 
     def exposure_limit(self, mode):
         if mode == "paper" and self.profile.name != "late-trend":
@@ -460,6 +466,7 @@ class StudyEngine(Engine):
                         reason = self.smollm_entry(order, ident, market, history)
             self.log("risk_decision", slug, decision_id=ident, reason=reason, side=order["side"],
                      price=order["limit"], quantity=order["qty"], worst_cost=spend,
+                     late_trend_risk=order.get("late_trend_risk"),
                      projected_market=local + spend, projected_total=total + spend,
                      projected_session_loss=projected_loss, decision_book_age=now - book["time"],
                      book_receipt_age=quote_age(book, now), spot_age=spot_age, spot_return=move,
@@ -836,6 +843,7 @@ class Study:
         window_coverage = self.window_coverage(markets, expected)
         days = sorted({et_date(self.markets[slug]["start"]).isoformat() for slug in paired})
         scenarios = {}
+        controls = {"smollm": "contract_momentum", "risk_cap": "fixed_cap"}
         for scenario in SCENARIOS:
             arms = {arm: self.arm_report(self.engines[partition, scenario, arm], paired, days, markets)
                     for arm in self.arms}
@@ -859,18 +867,18 @@ class Study:
                     rounds = arms[arm]["closed_rounds"]
                     comparisons[arm]["gates"]["win_rate_target"] = (
                         rounds > 0 and arms[arm]["winning_rounds"] / rounds >= .75)
-                if arm == "smollm":
-                    # A simple rising contract midpoint can explain much of the filter.
-                    # Require the same evidence against this control as against baseline.
-                    versus = compare_arms("contract_momentum", arm)
-                    comparisons[arm]["vs_contract_momentum"] = versus
-                    comparisons[arm]["gates"]["beats_contract_momentum"] = all(versus["gates"].values())
+                if arm in controls:
+                    # Check whether a simpler rule explains the improvement.
+                    control = controls[arm]
+                    versus = compare_arms(control, arm)
+                    comparisons[arm][f"vs_{control}"] = versus
+                    comparisons[arm]["gates"][f"beats_{control}"] = all(versus["gates"].values())
             scenarios[scenario] = dict(arms=arms, comparisons=comparisons)
         status = {}
         for arm in self.arms[1:]:
             gates = [s["comparisons"][arm]["gates"] for s in scenarios.values()]
-            if arm == "smollm":
-                gates.extend(s["comparisons"][arm]["vs_contract_momentum"]["gates"] for s in scenarios.values())
+            if arm in controls:
+                gates.extend(s["comparisons"][arm][f"vs_{controls[arm]}"]["gates"] for s in scenarios.values())
             evidence = ("depth_coverage", "decision_windows_observed", "minimum_dates",
                         "settlement_coverage", "simulated_reconciliation", "spot_coverage")
             if any(not group[k] for group in gates for k in evidence):
@@ -920,7 +928,7 @@ class Study:
                     open_positions=len(positions), unresolved_basis_usd=sum((num(p["basis"]) for p in positions), D(0)),
                     working_orders=len(engine.active_orders("paper")),
                     cash_difference=cash_difference, reconciled=reconciled)
-        if self.profile.name in {"late-trend-offer-band", "late-trend-hypervisor"}:
+        if self.profile.name in {"late-trend-offer-band", "late-trend-hypervisor", "late-trend-risk-cap"}:
             completed = net_round.keys() - state["positions"].keys()
             wins = sum(net_round[slug] > 0 for slug in completed)
             arm.update(winning_rounds=wins, closed_rounds=len(completed),

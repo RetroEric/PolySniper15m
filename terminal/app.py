@@ -478,6 +478,7 @@ def snapshot(engine, mode, key):
         "paper_late_trend_slow_reversal": engine.paper_slow_reversal(),
         "paper_late_trend_momentum": engine.paper_late_trend_momentum(),
         "paper_late_trend_offer_band": engine.strategy_test("paper", "late_trend_offer_band"),
+        "paper_late_trend_risk_cap": engine.strategy_test("paper", "late_trend_risk_cap"),
         "paper_late_trend_cap_only": engine.strategy_test("paper", "late_trend_cap_only"),
         "paper_late_trend_hedge": engine.paper_late_trend_hedge(),
         "paper_late_trend_filter": engine.paper_late_trend_filter(),
@@ -501,7 +502,7 @@ def snapshot(engine, mode, key):
             "auto_neighbors": timing[1] if timing else None,
             "closes_with_remaining": LATE_TREND_CLOSE_BUFFER,
         },
-        "late_trend_decision": engine.late_trend_decision(market) if research and market else None,
+        "late_trend_decision": engine.late_trend_decision(market, totals=metrics) if research and market else None,
         "late_trend_decisions": list(decision_rows(engine, round_limit=6)) if research else [],
         "funded_automation": engine.funded_automation_status(),
         "alerts": engine.ledger.alerts(), "relay": engine.relay_status,
@@ -1252,6 +1253,14 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with mutate(engine):
             engine.state("paper")["hypervisor_enabled"] = body.enabled
             engine.event("paper", f"Trade hypervisor {'enabled' if body.enabled else 'disabled'} for BTC and ETH paper strategies")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/paper-late-trend-risk-cap")
+    async def paper_late_trend_risk_cap(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            engine.state("paper")["late_trend_risk_cap"] = body.enabled
+            engine.event("paper", f"Late Trend 10% risk cap {'enabled' if body.enabled else 'disabled'} for new buys")
             engine.ledger.save("paper")
         return {"ok": True}
 
