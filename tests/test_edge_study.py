@@ -345,7 +345,7 @@ def test_snipe_edge_replay_requires_value_at_decision_and_depth_after_delay(tmp_
     assert len(decisions) == 2 and all(D(r["fee_edge"]["edge"]) >= D(".01") for r in decisions)
 
 
-def late_trend_capture(tmp_path, assets, *, cheaper_after=None, drop_after=None, payout="1"):
+def late_trend_capture(tmp_path, assets, *, cheaper_after=None, narrow_after=None, drop_after=None, payout="1"):
     start = 1797350400
     path = tmp_path / "late.jsonl"
     with path.open("w") as stream:
@@ -361,11 +361,14 @@ def late_trend_capture(tmp_path, assets, *, cheaper_after=None, drop_after=None,
                 write(t, "reference", dict(asset=asset, time=t, close=3000 + elapsed / 100))
                 bid, ask = ((".84", ".86") if cheaper_after is not None and elapsed >= cheaper_after
                             else (".95", ".97"))
+                if narrow_after is not None and elapsed >= narrow_after:
+                    bid, ask = ".84", ".85"
                 if drop_after is not None and elapsed >= drop_after:
                     bid, ask = ".69", ".71"
                 write(t, "book", dict(slug=slug, time=t, observed=t, open=True, source="REST",
                                       bid=[[bid, "50"]], ask=[[ask, "50"]]))
-            write(start + 903, "settlement", dict(slug=slug, payout=payout))
+            result = payout[asset] if isinstance(payout, dict) else payout
+            write(start + 903, "settlement", dict(slug=slug, payout=result))
             start += 1800
     return path
 
@@ -414,6 +417,44 @@ def test_late_trend_risk_cap_compares_fixed_and_remaining_risk(tmp_path, payout)
     decisions = [r for r in map(json.loads, output.getvalue().splitlines())
                  if r["kind"] == "risk_decision" and r["arm"] == "risk_cap"]
     assert len(decisions) == 4 and all(D(r["worst_cost"]) <= D(r["late_trend_risk"]["cap"]) for r in decisions)
+
+
+@pytest.mark.parametrize("narrow_after", [None, 615, 620])
+def test_price_size_replay_waits_for_lower_offer_and_compares_each_control(tmp_path, narrow_after):
+    path = late_trend_capture(tmp_path, ["ETH", "BTC"], cheaper_after=590, narrow_after=narrow_after,
+                              payout={"ETH": "0", "BTC": "1"})
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("late-trend-price-size", slow=True, rug=True)))
+    holdout = report["partitions"]["holdout"]
+    assert holdout["scored_rounds"] == 2
+    assert set(holdout["status"].values()) == {"insufficient_evidence"}
+    for name, scenario in holdout["scenarios"].items():
+        arms, comparisons = scenario["arms"], scenario["comparisons"]
+        # At 620 the Hypervisor clears at 628. The recording ends before the stressed arrival at 631.
+        fills = narrow_after is not None and (narrow_after < 620 or name == "ordinary")
+        assert arms["baseline"]["closed_rounds"] == 2
+        assert arms["baseline"]["loss_to_win_ratio"] > 1
+        assert arms["baseline"]["break_even_win_pct"] > arms["baseline"]["nonflat_win_pct"] == 50
+        for arm, controls in (("narrow_fixed_cap", ["fixed_cap", "narrow"]),
+                              ("narrow_risk_cap", ["fixed_cap", "risk_cap", "narrow", "narrow_fixed_cap"])):
+            for control in controls:
+                pair = comparisons[arm][f"vs_{control}"]
+                assert pair["net_improvement"] == arms[arm]["net"] - arms[control]["net"]
+                assert not comparisons[arm]["gates"][f"beats_{control}"]
+        for wide, narrow in (("baseline", "narrow"), ("fixed_cap", "narrow_fixed_cap"),
+                             ("risk_cap", "narrow_risk_cap")):
+            result = arms[narrow]
+            assert result["reconciled"] and arms[wide]["reconciled"]
+            assert result["net_per_eligible_round"] == result["net"] / 2
+            if not fills:
+                assert result["filled_entries"] == result["net"] == 0
+                assert result["break_even_win_pct"] is result["loss_to_win_ratio"] is None
+            else:
+                assert result["closed_rounds"] == 2 and result["winning_rounds"] == 1
+                assert result["loss_to_win_ratio"] < arms[wide]["loss_to_win_ratio"]
+        if fills:
+            assert arms["narrow"]["deployed_usd"] > arms["narrow_fixed_cap"]["deployed_usd"]
+            assert arms["narrow_fixed_cap"]["deployed_usd"] > arms["narrow_risk_cap"]["deployed_usd"]
 
 
 def test_late_trend_btc_only_keeps_skipped_eth_winner_in_comparison(tmp_path):

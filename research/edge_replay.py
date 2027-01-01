@@ -48,16 +48,21 @@ from terminal.engine import (
     reserve,
     usable_book,
 )
+from terminal.trade_context import LATE_TREND_LIMIT_SPLIT, round_payoffs
 from terminal.venue import levels_for, num
 
 ARMS = ("baseline", "risk", "liquidity", "spot", "combined")
+RISK_ARMS = ("baseline", "fixed_cap", "risk_cap")
+NARROW_ARMS = ("narrow", "narrow_fixed_cap", "narrow_risk_cap")
+CAP_STUDIES = {"late-trend-risk-cap", "late-trend-price-size"}
 PROFILES = {
     "late-trend": ARMS,
     "late-trend-edge": ("baseline", "fee_edge"),
     "late-trend-markets": ("baseline", "btc_only"),
     "late-trend-offer-band": ("baseline", "offer_band"),
     "late-trend-hypervisor": ("baseline", "cap_only"),
-    "late-trend-risk-cap": ("baseline", "fixed_cap", "risk_cap"),
+    "late-trend-risk-cap": RISK_ARMS,
+    "late-trend-price-size": RISK_ARMS + NARROW_ARMS,
     mini_llm.STUDY: ("baseline", "contract_momentum", "smollm"),
     "snipe": ("baseline", "no_target", "settlement_only"),
     "snipe-reversal": ("baseline", "full_reversal"),
@@ -204,12 +209,11 @@ class StudyEngine(Engine):
             self.state("paper")["snipe_edge_filter"] = True
         if arm == "offer_band":
             self.state("paper")["late_trend_offer_band"] = True
-        if profile.name in {"late-trend-hypervisor", "late-trend-risk-cap"}:
-            # The risk study holds entry checks and exits fixed across portfolios.
+        if profile.name == "late-trend-hypervisor" or profile.name in CAP_STUDIES:
             self.state("paper").update(hypervisor_enabled=True, hypervisor_reference_balance=str(START_CASH),
                                        late_trend_momentum=True, late_trend_offer_band=True,
-                                       late_trend_cap_only=arm == "cap_only" or profile.name == "late-trend-risk-cap",
-                                       late_trend_risk_cap=arm == "risk_cap")
+                                       late_trend_cap_only=arm == "cap_only" or profile.name in CAP_STUDIES,
+                                       late_trend_risk_cap=arm in {"risk_cap", "narrow_risk_cap"})
         if arm == "runner":
             # A retained position consumes risk capacity. Let each arm size its own entries.
             self.state("paper")["snipe_runner"] = True
@@ -307,11 +311,19 @@ class StudyEngine(Engine):
                 self.log("skip", slug, decision_id=self.decision_id(slug), reason="strategy_gate",
                          strategy=name, detail=status, side=signal.get("side"), confidence=signal.get("confidence"))
 
+    def late_trend_quote(self, *args, limit=None, mode="live", **kwargs):
+        price = super().late_trend_quote(*args, limit=limit, mode=mode, **kwargs)
+        # Gate during scanning so a later qualifying quote can still trigger the first buy.
+        worst = price if limit is None else limit  # The engine already checked price <= limit.
+        if self.arm in NARROW_ARMS and mode == "paper" and worst > LATE_TREND_LIMIT_SPLIT:
+            raise TradeError("Replay requires an offer and buy limit from 80¢ to 85¢")
+        return price
+
     def paper_late_trend_sizing(self, confidence, threshold):
         if self.profile.name == "late-trend":
             return super().paper_late_trend_sizing(confidence, threshold)
         budget = self.profile.budget
-        if self.arm == "fixed_cap":
+        if self.arm in {"fixed_cap", "narrow_fixed_cap"}:
             budget = min(budget, floor_step(self.limits.session * LATE_TREND_RISK_FRACTION, D(".01")))
         return self.late_trend_sizing(budget, confidence, threshold, False)
 
@@ -843,7 +855,12 @@ class Study:
         window_coverage = self.window_coverage(markets, expected)
         days = sorted({et_date(self.markets[slug]["start"]).isoformat() for slug in paired})
         scenarios = {}
-        controls = {"smollm": "contract_momentum", "risk_cap": "fixed_cap"}
+        controls = {
+            "smollm": ("contract_momentum",),
+            "risk_cap": ("fixed_cap",),
+            "narrow_fixed_cap": ("narrow", "fixed_cap"),
+            "narrow_risk_cap": ("narrow", "fixed_cap", "risk_cap", "narrow_fixed_cap"),
+        }
         for scenario in SCENARIOS:
             arms = {arm: self.arm_report(self.engines[partition, scenario, arm], paired, days, markets)
                     for arm in self.arms}
@@ -867,9 +884,8 @@ class Study:
                     rounds = arms[arm]["closed_rounds"]
                     comparisons[arm]["gates"]["win_rate_target"] = (
                         rounds > 0 and arms[arm]["winning_rounds"] / rounds >= .75)
-                if arm in controls:
+                for control in controls.get(arm, ()):
                     # Check whether a simpler rule explains the improvement.
-                    control = controls[arm]
                     versus = compare_arms(control, arm)
                     comparisons[arm][f"vs_{control}"] = versus
                     comparisons[arm]["gates"][f"beats_{control}"] = all(versus["gates"].values())
@@ -877,8 +893,8 @@ class Study:
         status = {}
         for arm in self.arms[1:]:
             gates = [s["comparisons"][arm]["gates"] for s in scenarios.values()]
-            if arm in controls:
-                gates.extend(s["comparisons"][arm][f"vs_{controls[arm]}"]["gates"] for s in scenarios.values())
+            for control in controls.get(arm, ()):
+                gates.extend(s["comparisons"][arm][f"vs_{control}"]["gates"] for s in scenarios.values())
             evidence = ("depth_coverage", "decision_windows_observed", "minimum_dates",
                         "settlement_coverage", "simulated_reconciliation", "spot_coverage")
             if any(not group[k] for group in gates for k in evidence):
@@ -928,11 +944,12 @@ class Study:
                     open_positions=len(positions), unresolved_basis_usd=sum((num(p["basis"]) for p in positions), D(0)),
                     working_orders=len(engine.active_orders("paper")),
                     cash_difference=cash_difference, reconciled=reconciled)
-        if self.profile.name in {"late-trend-offer-band", "late-trend-hypervisor", "late-trend-risk-cap"}:
+        if self.profile.name in CAP_STUDIES or self.profile.name in {"late-trend-offer-band", "late-trend-hypervisor"}:
             completed = net_round.keys() - state["positions"].keys()
             wins = sum(net_round[slug] > 0 for slug in completed)
             arm.update(winning_rounds=wins, closed_rounds=len(completed),
-                       win_pct=round(100 * wins / len(completed), 2) if completed else None)
+                       win_pct=round(100 * wins / len(completed), 2) if completed else None,
+                       **round_payoffs(net_round[slug] for slug in completed))
         if markets is not None:
             skips = Counter()
             for (slug, reason), count in engine.skip_counts.items():

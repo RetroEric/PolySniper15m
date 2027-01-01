@@ -16,6 +16,9 @@ from .late_trend import MIN_EDGE
 from .stats_log import INTERVAL, RETENTION, timing_summary
 from .venue import num
 
+# Keep historical price groups comparable if the strategy's offer limits change.
+LATE_TREND_LIMIT_SPLIT = Decimal(".85")
+
 EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds loss_recovery "
         "late_trend_rug_test late_trend_slow_reversal")
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
@@ -168,6 +171,44 @@ def late_trend_settings(entries):
                  for values in (starts, offer_tests, policies, risk_caps, sizes))
 
 
+def late_trend_limit_band(order):
+    try:
+        price = num(order.get("limit"))
+    except (ArithmeticError, KeyError, ValueError):
+        return "unknown"
+    if not 0 < price < 1:
+        return "unknown"
+    if price < Decimal(".80"):
+        return "below_80c"
+    if price <= LATE_TREND_LIMIT_SPLIT:
+        return "80_to_85c"
+    if price <= Decimal(".90"):
+        return "above_85_to_90c"
+    return "above_90c"
+
+
+def round_payoffs(results):
+    """Compare nonflat rounds at their observed mean dollar payoffs."""
+    gains = losses = Decimal(0)
+    won = lost = 0
+    for pnl in results:
+        if pnl > 0:
+            gains += pnl
+            won += 1
+        elif pnl < 0:
+            losses -= pnl
+            lost += 1
+    win = gains / won if won else None
+    loss = losses / lost if lost else None
+    return {
+        "mean_win_usd": win,
+        "mean_loss_usd": -loss if lost else None,
+        "loss_to_win_ratio": loss / win if won and lost else None,
+        "nonflat_win_pct": round(100 * won / (won + lost), 2) if won + lost else None,
+        "break_even_win_pct": float(round(100 * loss / (loss + win), 2)) if won and lost else None,
+    }
+
+
 def round_scorecard(rows, orders, positions):
     rounds = {}
     buys = defaultdict(list)
@@ -197,15 +238,18 @@ def round_scorecard(rows, orders, positions):
                 regime = snipe_entry_regime(entries) if row["deployed"] is not None else "unknown"
                 groups["snipe_entry_regime", regime].append(row)
             if source == LATE_TREND:
-                band = start = offer_test = policy = risk_cap = size = "unknown"
+                band = start = offer_test = policy = risk_cap = size = limit_band = "unknown"
                 if row["deployed"] is not None:
                     start, offer_test, policy, risk_cap, size = late_trend_settings(entries)
-                    estimate = entries[0].get("late_trend_estimate")
-                    if len(entries) == 1 and isinstance(estimate, dict) and estimate.get("edge") is not None:
-                        band = "at_least_1c" if num(estimate["edge"]) >= MIN_EDGE else "below_1c"
+                    if len(entries) == 1:
+                        limit_band = late_trend_limit_band(entries[0])
+                        estimate = entries[0].get("late_trend_estimate")
+                        if isinstance(estimate, dict) and estimate.get("edge") is not None:
+                            band = "at_least_1c" if num(estimate["edge"]) >= MIN_EDGE else "below_1c"
                 groups["late_trend_edge", band].append(row)
                 groups["late_trend_start", start].append(row)
                 groups["late_trend_offer_band", offer_test].append(row)
+                groups["late_trend_buy_limit", limit_band].append(row)
                 groups["late_trend_hypervisor", policy].append(row)
                 groups["late_trend_risk_cap", risk_cap].append(row)
                 groups["late_trend_percent", size].append(row)
@@ -219,8 +263,7 @@ def round_scorecard(rows, orders, positions):
         deployed = sum((row["deployed"] for row in matched), Decimal(0))
         scores["rounds"] = scores.pop("exits")
         return scores | {
-            "mean_win_usd": sum(r["pnl"] for r in bucket if r["pnl"] > 0) / scores["wins"] if scores["wins"] else None,
-            "mean_loss_usd": sum(r["pnl"] for r in bucket if r["pnl"] < 0) / scores["losses"] if scores["losses"] else None,
+            **round_payoffs(row["pnl"] for row in bucket),
             "worst_exit_day_usd": min(sessions.values(), default=None),
             "deployed_usd_matched_rounds": deployed, "rounds_with_matched_entry_cost": len(matched),
             "net_per_dollar_deployed_matched_rounds": sum(row["pnl"] for row in matched) / deployed if deployed else None,
@@ -322,12 +365,15 @@ def build(path, now, demo, revision):
                       "stats.json covers all retained ledger exits, including settlements. Partial exits count separately.",
                       "round_scorecard combines exit legs by strategy and round, excluding that strategy's open holdings.",
                       "Mean wins and signed losses exclude flat rounds. Empty groups have null means.",
+                      "Compare nonflat_win_pct with break_even_win_pct at the observed mean payoffs.",
+                      "loss_to_win_ratio is the mean loss magnitude divided by the mean win. Both outcomes are required.",
                       "snipe_entry_regime uses the earliest created filled buy. Missing or ambiguous context is unknown.",
                       "Late Trend signal is the original forecast. Estimate records the last successful limit and fee check.",
                       "In late_trend_estimate, book_time is the exchange update used for that check.",
                       "The late_trend_edge breakdown needs one matched filled buy with an estimate. Other rounds are unknown.",
                       "late_trend_start uses the validated elapsed start (mm:ss), falling back to the original signal.",
                       "late_trend_offer_band groups rounds by the recorded test setting.",
+                      "late_trend_buy_limit uses one matched filled buy's limit. Multiple buys and missing limits are unknown.",
                       "late_trend_percent groups rounds by the configured buy percentage before size reductions.",
                       "daily_loss_limit is the effective dollar limit. daily_loss_percent optionally tightens the dollar ceiling.",
                       "late_trend_risk_cap groups rounds by the 10% risk cap setting. The cap can exceed the normal budget.",

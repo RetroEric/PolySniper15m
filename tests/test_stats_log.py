@@ -351,6 +351,25 @@ def test_late_trend_scorecard_groups_actual_start_and_recorded_offer_test():
             assert incomplete[field]["unknown"]["rounds"] == 1
 
 
+def test_late_trend_buy_limit_uses_one_matched_order_even_with_price_improvement():
+    leg = dict(slug="round", key="ETH-15", source="late_trend", qty="1", time=1800000000, pnl=".1")
+    buy = dict(slug="round", action="buy", source="late_trend", filled="2", gross="1.54", limit=".86")
+
+    def bands(*orders):
+        return round_scorecard([leg, leg], orders, [])["breakdowns"]["late_trend_buy_limit"]
+
+    for price, band in ((".79", "below_80c"), (".80", "80_to_85c"), (".85", "80_to_85c"),
+                        (".8501", "above_85_to_90c"), (".90", "above_85_to_90c"), (".91", "above_90c")):
+        group = bands(buy | {"limit": price}, buy | {"filled": "0"})
+        assert set(group) == {band}
+        assert group[band]["rounds"] == 1 and group[band]["net_usd"] == Decimal(".2")
+    for invalid in ("", None, True, "NaN", 0, 1, {}):
+        assert bands(buy | {"limit": invalid})["unknown"]["wins"] == 1
+    half = buy | {"filled": "1", "gross": ".77"}
+    assert bands(half)["unknown"]["rounds"] == 1
+    assert bands(half | {"created": 1}, half | {"created": 2})["unknown"]["rounds"] == 1
+
+
 def test_late_trend_scale_ins_require_agreement_for_each_setting():
     leg = dict(slug="round", key="ETH-15", source="late_trend", qty="1", time=1800000000, pnl=".1")
     buy = dict(slug="round", action="buy", source="late_trend", filled="1", gross=".85", fees=".01",
@@ -416,3 +435,10 @@ def test_round_payoffs_exclude_flats_and_separate_losses():
     scores = round_scorecard(rows, [], [])["overall"]
     assert str(scores["mean_win_usd"]) == "0.3"
     assert str(scores["mean_loss_usd"]) == "-1"
+    assert scores["loss_to_win_ratio"] == Decimal(1) / Decimal(".3")
+    assert scores["win_pct"] == 50 and scores["nonflat_win_pct"] == 66.67
+    assert scores["break_even_win_pct"] == 76.92
+    for subset, pct in (([], None), (rows[2:3], None), (rows[:3], 100), (rows[2:], 0)):
+        one_sided = round_scorecard(subset, [], [])["overall"]
+        assert one_sided["nonflat_win_pct"] == pct
+        assert one_sided["loss_to_win_ratio"] is one_sided["break_even_win_pct"] is None
