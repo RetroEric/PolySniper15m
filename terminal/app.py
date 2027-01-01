@@ -184,6 +184,7 @@ class Gate(Strict):
 class DailyLossLimit(Strict):
     mode: Mode
     amount: Decimal = Field(ge=Decimal(".01"), max_digits=12, decimal_places=2)
+    percent: BalancePercent | None = None
 
 
 class TradeLimits(Strict):
@@ -1098,7 +1099,9 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @app.post("/api/daily-loss-limit")
     async def daily_loss_limit(body: DailyLossLimit, engine: E):
         async with mutate(engine):
-            engine.set_daily_loss_limit(body.mode, body.amount)
+            # Older clients only send the dollar ceiling. Explicit null removes the percentage.
+            percent = body.percent if "percent" in body.model_fields_set else engine.state(body.mode).get("daily_loss_percent")
+            engine.set_daily_loss_limit(body.mode, body.amount, percent=percent)
         return {"ok": True}
 
     @app.post("/api/paper-equity")

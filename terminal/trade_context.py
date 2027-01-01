@@ -21,7 +21,7 @@ EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds l
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
          "submitted_at journaled_at send_by acknowledged_at dispatch_block off_hours_percent snipe_budget snipe_stage snipe_trend "
          "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band late_trend_hypervisor "
-         "late_trend_risk_cap trigger_book_time cash_out_depth slow_retry")
+         "late_trend_percent late_trend_risk_cap trigger_book_time cash_out_depth slow_retry")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high loss_recovery settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
@@ -42,7 +42,7 @@ def export_order(order):
         if isinstance(signal, dict):
             result["late_trend_signal"] = select(signal, "time start_after confidence")
         if isinstance(estimate := order.get("late_trend_estimate"), dict):
-            result["late_trend_estimate"] = select(estimate, "time start_after confidence break_even edge depth")
+            result["late_trend_estimate"] = select(estimate, "time book_time start_after confidence break_even edge depth")
         if isinstance(risk := order.get("late_trend_risk"), dict):
             result["late_trend_risk"] = select(risk, "remaining cap before_cap budget")
     if isinstance(plan := order.get("loss_recovery"), dict):
@@ -69,6 +69,7 @@ def diagnostic(sample):
     for mode, data in sample["modes"].items():
         row = select(data, "halted positions active_orders uncertain_orders closed_trades wins per_buy_limit exposure_limit")
         row["metrics"] = select(data["metrics"], "realized day exposure reserved daily_loss_limit daily_loss_reached "
+                                "daily_loss_ceiling daily_loss_percent daily_drawdown "
                                 "daily_risk_committed daily_risk_remaining snipe_risk_remaining late_trend_buy_cap")
         if "settings" in data:
             row["settings"] = select(data["settings"], SETTINGS)
@@ -142,8 +143,8 @@ def late_trend_settings(entries):
         times = [o.get("created") for o in entries]
         if (not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times)
                 or len(set(times)) != len(entries) or any(num(o.get("gross", 0)) <= 0 for o in entries)):
-            return "unknown", "unknown", "unknown", "unknown"
-    starts, offer_tests, policies, risk_caps = set(), set(), set(), set()
+            return ("unknown",) * 5
+    starts, offer_tests, policies, risk_caps, sizes = set(), set(), set(), set(), set()
     for order in entries:
         estimate = order.get("late_trend_estimate")
         signal = order.get("decision") or order.get("late_trend_signal")
@@ -157,8 +158,14 @@ def late_trend_settings(entries):
             values.add(("enabled" if enabled else "disabled") if isinstance(enabled, bool) else "unknown")
         policy = order.get("late_trend_hypervisor")
         policies.add(policy if policy in ("off", "full", "cap_only") else "unknown")
+        try:
+            size = num(order.get("late_trend_percent", 0))
+            valid = Decimal(".01") <= size <= 100 and size == size.quantize(Decimal(".01"))
+            sizes.add(f"{size.normalize():f}%" if valid else "unknown")
+        except (ArithmeticError, ValueError):
+            sizes.add("unknown")
     return tuple(values.pop() if len(values) == 1 else "unknown"
-                 for values in (starts, offer_tests, policies, risk_caps))
+                 for values in (starts, offer_tests, policies, risk_caps, sizes))
 
 
 def round_scorecard(rows, orders, positions):
@@ -190,9 +197,9 @@ def round_scorecard(rows, orders, positions):
                 regime = snipe_entry_regime(entries) if row["deployed"] is not None else "unknown"
                 groups["snipe_entry_regime", regime].append(row)
             if source == LATE_TREND:
-                band = start = offer_test = policy = risk_cap = "unknown"
+                band = start = offer_test = policy = risk_cap = size = "unknown"
                 if row["deployed"] is not None:
-                    start, offer_test, policy, risk_cap = late_trend_settings(entries)
+                    start, offer_test, policy, risk_cap, size = late_trend_settings(entries)
                     estimate = entries[0].get("late_trend_estimate")
                     if len(entries) == 1 and isinstance(estimate, dict) and estimate.get("edge") is not None:
                         band = "at_least_1c" if num(estimate["edge"]) >= MIN_EDGE else "below_1c"
@@ -201,6 +208,7 @@ def round_scorecard(rows, orders, positions):
                 groups["late_trend_offer_band", offer_test].append(row)
                 groups["late_trend_hypervisor", policy].append(row)
                 groups["late_trend_risk_cap", risk_cap].append(row)
+                groups["late_trend_percent", size].append(row)
 
     def summarize_rounds(bucket):
         scores = performance(bucket)
@@ -315,16 +323,19 @@ def build(path, now, demo, revision):
                       "round_scorecard combines exit legs by strategy and round, excluding that strategy's open holdings.",
                       "Mean wins and signed losses exclude flat rounds. Empty groups have null means.",
                       "snipe_entry_regime uses the earliest created filled buy. Missing or ambiguous context is unknown.",
-                      "Late Trend signal is the original forecast. Estimate is the last validated limit plus fee comparison.",
+                      "Late Trend signal is the original forecast. Estimate records the last successful limit and fee check.",
+                      "In late_trend_estimate, book_time is the exchange update used for that check.",
                       "The late_trend_edge breakdown needs one matched filled buy with an estimate. Other rounds are unknown.",
                       "late_trend_start uses the validated elapsed start (mm:ss), falling back to the original signal.",
                       "late_trend_offer_band groups rounds by the recorded test setting.",
+                      "late_trend_percent groups rounds by the configured buy percentage before size reductions.",
+                      "daily_loss_limit is the effective dollar limit. daily_loss_percent optionally tightens the dollar ceiling.",
                       "late_trend_risk_cap groups rounds by the 10% risk cap setting. The cap can exceed the normal budget.",
                       "late_trend_risk shows daily risk left, cap, budget before the cap and final budget at drafting.",
                       "late_trend_hypervisor records Paper entry policy (full, cap_only or off). Older and Funded entries are unknown.",
                       "Each setting must agree across all matched filled buys. Ambiguous rounds stay unknown.",
                       "Late Trend exit flags describe the holding's enabled rules. Missing flags are unknown.",
-                      "For 99¢ sales, trigger_book_time and cash_out_depth describe the last qualifying book check.",
+                      "For 99¢ and rug cash-outs, trigger_book_time and cash_out_depth describe the last qualifying book check.",
                       "For slow-reversal sales, slow_retry marks an early retry on a newer book after a terminal report.",
                       "Depth is the quantity at or above the sell limit. It does not guarantee a fill.",
                       "Capital uses reconciled entry quantities, including buy fees. Rebate credits are unverified in this export.",

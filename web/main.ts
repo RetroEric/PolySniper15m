@@ -34,7 +34,13 @@ type Preview = { token: string; deadline: number; order: Order; estimated_gross:
 type Alert = { id: string; asset: string; minutes: number; side: Side; timestamp: number; label: string };
 type Signal = { side: Side; name: Strategy; status: string; time: number; maker_bid?: Cash; confidence?: Cash; late_trend_sizing?: LateTrendSizing };
 type ClosedTrade = { time: number; key: string; side: Side; entry: Cash; exit: Cash; qty: Cash; fees: Cash; pnl: Cash; source: string; reason: string; held_seconds?: number | null };
-type Stats = { equity: Cash; cash: Cash; exposure: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null; loss_check: Cash; daily_risk_committed?: Cash; daily_risk_remaining?: Cash; snipe_risk_remaining?: Cash; late_trend_buy_cap?: Cash; daily_loss_limit: Cash; daily_loss_reached: boolean; fees: Cash; count: number; wins: number; started: number; groups: { key: string; source: string; count: number; pnl: Cash }[] };
+type Stats = {
+  equity: Cash; cash: Cash; exposure: Cash; reserved: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null;
+  loss_check: Cash; daily_risk_committed?: Cash; daily_risk_remaining?: Cash; snipe_risk_remaining?: Cash; late_trend_buy_cap?: Cash;
+  daily_loss_limit: Cash; daily_loss_reached: boolean; daily_loss_ceiling?: Cash; daily_loss_percent?: Cash;
+  daily_loss_base?: Cash; daily_drawdown?: Cash; fees: Cash; count: number; wins: number; started: number;
+  groups: { key: string; source: string; count: number; pnl: Cash }[];
+};
 type Level = [Cash, Cash];
 type Regime = { regime: string; efficiency: number | null };
 type MreaTrend = Regime & { symbol: string; macro: string; trend_tf: string; range_tf: string; timestamp: number; stale: boolean };
@@ -178,6 +184,7 @@ let exitScope = '';
 let pendingPreview = false;
 let limitExitSlug = '';
 let dailyLossDirty = false;
+let dailyPercentDirty = false;
 let savingDailyLoss = false;
 let tradeLimitsDirty = false;
 let savingTradeLimits = false;
@@ -823,7 +830,8 @@ function deficitLabel(value: Cash) {
 function renderSignals() {
   const stats = state?.mode === mode ? state.stats : undefined;
   const remaining = stats?.daily_risk_remaining;
-  const riskText = remaining == null ? '' :
+  const waiting = stats?.daily_loss_percent != null && stats.daily_loss_base == null;
+  const riskText = remaining == null ? '' : waiting ? 'Waiting for today’s buying power · New buys blocked' :
     `Daily risk remaining · ${money(remaining)} of ${money(stats?.daily_loss_limit ?? null)}`
     + (Number(remaining) === 0 ? ' · New buys blocked' : '');
   for (const id of ['strategy-risk', 'settings-risk']) {
@@ -1189,10 +1197,22 @@ function renderSettings() {
     input('funded-allocation').value = String(state.funded_allocation);
     input('funded-exposure-limit').value = String(state.exposure_limit);
   }
-  const dailyLoss = state?.stats.daily_loss_limit;
+  const stats = state?.mode === mode ? state.stats : undefined;
+  const dailyLoss = stats?.daily_loss_ceiling ?? stats?.daily_loss_limit;
+  const supportsPercent = stats?.daily_loss_ceiling != null;
+  const funds = mode === 'paper' ? 'Paper cash' : 'Funded buying power';
   text('daily-loss-label', `${mode === 'paper' ? 'Paper' : 'Funded'} daily loss limit`);
   if (!dailyLossDirty) input('daily-loss-limit').value = dailyLoss == null ? '' : String(dailyLoss);
   input('daily-loss-limit').disabled = dailyLoss == null || savingDailyLoss;
+  $('daily-percent-field').hidden = $('daily-percent-help').hidden = !supportsPercent;
+  if (!dailyPercentDirty) input('daily-loss-percent').value = String(stats?.daily_loss_percent ?? '');
+  input('daily-loss-percent').disabled = !supportsPercent || savingDailyLoss;
+  text('daily-percent-help', `The lower limit applies. The percentage uses today’s lowest recorded ${funds}. Trades and withdrawals can lower it. Deposits can raise this limit and the Late Trend sizing balance only from midnight ET. Leave blank for dollars only.`);
+  $('daily-limit-detail').hidden = stats?.daily_drawdown == null;
+  if (stats?.daily_drawdown != null) {
+    const base = stats.daily_loss_base == null ? '' : `Daily low ${money(stats.daily_loss_base)} · `;
+    text('daily-limit-detail', base + `${money(stats.daily_drawdown)} drawdown · ${money(Number(stats.exposure) - Number(stats.reserved))} open · ${money(stats.reserved)} pending`);
+  }
   $<HTMLButtonElement>('save-daily-loss').disabled = dailyLoss == null || savingDailyLoss;
 }
 
@@ -1720,6 +1740,7 @@ input('paper-late-trend-rug-test').addEventListener('change', () => {
 });
 function openSettings() {
   dailyLossDirty = false;
+  dailyPercentDirty = false;
   tradeLimitsDirty = false;
   text('trade-limits-message', '');
   text('daily-loss-message', '');
@@ -1883,16 +1904,22 @@ input('daily-loss-limit').addEventListener('input', () => {
   dailyLossDirty = true;
   text('daily-loss-message', '');
 });
+input('daily-loss-percent').addEventListener('input', () => {
+  dailyPercentDirty = true;
+  text('daily-loss-message', '');
+});
 $('daily-loss-form').addEventListener('submit', event => {
   event.preventDefault();
-  if (savingDailyLoss || !state) return;
+  if (savingDailyLoss || state?.mode !== mode) return;
   const selectedMode = mode;
   const amount = input('daily-loss-limit').value;
+  const percent = dailyPercentDirty ? input('daily-loss-percent').value || null : undefined;
   savingDailyLoss = true;
   text('daily-loss-message', 'Saving daily loss limit…');
   renderSettings();
-  void command('/api/daily-loss-limit', { mode: selectedMode, amount }).then(() => {
+  void command('/api/daily-loss-limit', { mode: selectedMode, amount, percent }).then(() => {
     dailyLossDirty = false;
+    dailyPercentDirty = false;
     if (selectedMode === mode) text('daily-loss-message', 'Daily loss limit saved.');
   }).catch(error => {
     if (selectedMode === mode) text('daily-loss-message', message(error));

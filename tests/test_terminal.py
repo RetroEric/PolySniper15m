@@ -844,6 +844,222 @@ def test_daily_loss_limit_api_persists_by_mode_and_rechecks_buy_approvals(rig, t
     asyncio.run(workflow())
 
 
+def test_daily_percentage_api_keeps_separate_dollar_ceiling_and_legacy_clients(rig, tmp_path):
+    engine, _, _ = rig
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client):
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+
+            async def save(**params):
+                return await client.post("/api/daily-loss-limit", headers=headers, json={"mode": "paper", **params})
+
+            assert (await save(amount="10", percent="2.25")).status_code == 200
+            stats = (await client.get("/api/state")).json()["stats"]
+            assert D(stats["daily_loss_ceiling"]) == 10 and D(stats["daily_loss_limit"]) == D("2.25")
+            assert D(stats["daily_loss_percent"]) == D("2.25") and D(stats["daily_loss_base"]) == 100
+            for bad in ("0", "-1", "1.001", "100.01", "NaN", "Infinity", True):
+                assert (await save(amount="99", percent=bad)).status_code == 422
+            assert engine.metrics("paper")["daily_loss_ceiling"] == 10
+            assert (await save(amount="1")).status_code == 200
+            assert engine.metrics("paper")["daily_loss_limit"] == 1
+            assert (await save(amount="8")).status_code == 200
+            assert engine.metrics("paper")["daily_loss_limit"] == D("2.25")
+            assert (await save(amount="8", percent=None)).status_code == 200
+            assert engine.metrics("paper")["daily_loss_limit"] == 8
+            assert engine.metrics("paper")["daily_loss_percent"] is None
+            assert engine.metrics("live")["daily_loss_limit"] == 10
+
+    asyncio.run(workflow())
+
+
+def test_paper_daily_percentage_tracks_cash_changes_without_resetting_drawdown(rig, tmp_path):
+    engine, sdk, now = rig
+    now[0] = datetime.fromisoformat("2026-12-31T23:59:59-05:00").timestamp()
+    state = engine.state("paper")
+    state["blotter"] = [{"time": now[0] - 3, "pnl": "5"}, {"time": now[0] - 2, "pnl": "-2"}]
+    state["late_trend_risk_cap"] = True
+    engine.set_daily_loss_limit("paper", D(12), percent=D(10))
+    engine.set_paper_equity(D("50.09"))
+    engine.set_paper_equity(D(150))
+    stats = engine.metrics("paper")
+    assert stats["daily_loss_limit"] == 5 and stats["daily_drawdown"] == 2
+    assert stats["day"] == 3 and stats["daily_risk_remaining"] == 3
+    assert stats["late_trend_buy_cap"] == D(".30") and stats["snipe_risk_remaining"] == 3
+    assert engine.late_trend_budget("paper", D(4)) == 2
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert restored.metrics("paper") == stats
+        now[0] += 1
+        restored.set_paper_equity(D(200))
+        current = restored.metrics("paper")
+        assert current["daily_loss_base"] == 150 and current["daily_risk_remaining"] == 12
+        assert current["day"] == current["daily_drawdown"] == 0
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_paper_daily_percentage_honors_fills_and_keeps_exits_open(rig):
+    engine, _, _ = rig
+
+    async def workflow():
+        engine.set_daily_loss_limit("paper", D(10), percent=D(3))
+        buy = await manual_accept(engine)
+        totals = engine.metrics("paper")
+        assert totals["daily_loss_base"] == totals["cash"] < 100
+        assert totals["daily_risk_committed"] == D(buy["gross"]) + D(buy["fees"])
+        engine.set_paper_equity(D(3))
+        assert engine.metrics("paper")["daily_risk_remaining"] == 0
+        assert (await accept(engine, order_payload(action="sell")))["state"] == "filled"
+        stats = engine.metrics("paper")
+        assert stats["daily_loss_base"] < stats["cash"] and stats["daily_loss_reached"]
+        with pytest.raises(TradeError, match="Daily loss limit reached"):
+            await accept(engine, order_payload())
+
+    asyncio.run(workflow())
+
+
+def test_funded_daily_percentage_persists_low_and_waits_for_current_day_balance(rig, tmp_path):
+    engine, sdk, now = rig
+    now[0] = datetime.fromisoformat("2026-12-31T23:59:59-05:00").timestamp()
+    engine.set_daily_loss_limit("live", D(12), percent=D(10))
+    assert engine.metrics("live")["daily_risk_remaining"] == 0
+    engine.update_account_balance(AccountBalance(D(100), D(140)))
+    live = engine.state("live")
+    live["blotter"] = [{"time": now[0] - 1, "pnl": "-2"}]
+    live["positions"]["pending"] = dict(slug="pending", end=now[0] - 1, basis=".45", hidden_pending=True)
+    engine.reset_funded_daily_pnl()
+    engine.update_account_balance(AccountBalance(D(40)))
+    engine.update_account_balance(AccountBalance(D(150)))
+    stats = engine.metrics("live")
+    assert stats["daily_loss_base"] == 40 and stats["daily_loss_limit"] == 4
+    assert stats["day"] == 0 and stats["realized"] == -2
+    assert stats["daily_risk_remaining"] == D("1.55")
+    assert engine.late_trend_budget("live", D(4)) == D("1.60")
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        assert not restored.live_armed and restored.metrics("live")["daily_risk_remaining"] == 0
+        restored.update_account_balance(AccountBalance(D(150)))
+        assert restored.metrics("live")["daily_risk_remaining"] == D("1.55")
+        now[0] += 1
+        waiting = restored.metrics("live")
+        assert not waiting["daily_loss_reached"] and waiting["daily_loss_base"] is None
+        assert waiting["daily_risk_remaining"] == 0 and restored.late_trend_budget("live", D(4)) == 0
+        restored.update_account_balance(AccountBalance(D(150)))
+        assert restored.metrics("live")["daily_risk_remaining"] == D("11.55")
+        assert restored.late_trend_budget("live", D(4)) == 6
+    finally:
+        restored.ledger.conn.close()
+
+
+@pytest.mark.parametrize("stage", ["approval", "dispatch", "working"])
+def test_funded_daily_percentage_withdrawal_blocks_buys_despite_subsequent_deposit(rig, stage):
+    engine, sdk, _ = rig
+    place = sdk.place
+
+    def transfer():
+        engine.update_account_balance(AccountBalance(D("19.99")))
+        engine.update_account_balance(AccountBalance(D(100)))
+
+    async def delayed(order, *, before_send):
+        if stage == "dispatch":
+            transfer()
+        return await place(order, before_send=before_send)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_daily_loss_limit("live", D(10), percent=D(5))
+        sdk.place = delayed
+        preview = await engine.manual_preview(manual_payload(mode="live", kind="limit", limit=".45"))
+        if stage == "approval":
+            transfer()
+            with pytest.raises(TradeError, match="remaining daily risk budget"):
+                await engine.confirm(preview["token"])
+            assert not sdk.sent
+        else:
+            order = await engine.confirm(preview["token"])
+            if stage == "dispatch":
+                assert not sdk.sent and order["dispatch_block"] == "local_check"
+                assert "remaining daily risk budget" in order["message"]
+            else:
+                transfer()
+                await engine.cancel_paused_funded_entries()
+                assert sdk.canceled == [order["venue_id"]] and order["cancel_pending"]
+                assert engine.metrics("live")["reserved"] == preview["max_cost"]
+        assert engine.metrics("live")["daily_loss_limit"] == D(".99")
+
+    asyncio.run(workflow())
+
+
+def test_funded_daily_percentage_rechecks_drawdown_after_arming_balance_read(rig):
+    engine, sdk, now = rig
+
+    async def reduced():
+        return AccountBalance(D(30))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_daily_loss_limit("live", D(10), percent=D(10))
+        engine.state("live")["blotter"] = [{"time": now[0] - 2, "pnl": "5"}, {"time": now[0], "pnl": "-3"}]
+        assert not engine.metrics("live")["daily_loss_reached"]
+        sdk.balance = reduced
+        with pytest.raises(TradeError, match="Daily loss limit reached"):
+            await arm_auto(engine)
+        assert not engine.automation and not sdk.sent
+
+    asyncio.run(workflow())
+
+
+def test_funded_daily_percentage_overnight_snipe_uses_one_new_balance_before_sizing(rig):
+    engine, sdk, now = rig
+    midnight = datetime.fromisoformat("2027-01-01T00:00:00-05:00").timestamp()
+    reads = []
+
+    async def reduced():
+        reads.append(now[0])
+        return AccountBalance(D(42))
+
+    async def workflow():
+        now[0] = midnight - 1
+        await connect_and_arm_manual(engine)
+        engine.set_daily_loss_limit("live", D(10), percent=D(5))
+        await arm_auto(engine)
+        sdk.balance = reduced
+        now[0] = midnight + 30
+        engine.markets["btc-15-test"].update(start=midnight, end=midnight + 900)
+        snipe_book(engine)
+        assert not engine.metrics("live")["daily_risk_remaining"]
+        await engine.maintain()
+        [entry] = engine.active_orders("live")
+        assert reads == [now[0]] and sdk.sent == [entry["id"]]
+        assert D(entry["snipe_budget"]) == D("2.10")
+        assert engine.metrics("live")["daily_risk_committed"] <= D("2.10")
+
+    asyncio.run(workflow())
+
+
+def test_funded_daily_percentage_stops_on_zero_and_does_not_restart_on_deposit(rig):
+    engine, sdk, _ = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_daily_loss_limit("live", D(10), percent=D(3))
+        await arm_auto(engine)
+        engine.update_account_balance(AccountBalance(D(0)))
+        engine.update_account_balance(AccountBalance(D(75)))
+        await engine.maintain()
+        assert engine.automation is None and not sdk.sent
+        assert engine.metrics("live")["daily_loss_reached"]
+        with pytest.raises(TradeError, match="Daily loss limit reached"):
+            await arm_auto(engine)
+
+    asyncio.run(workflow())
+
+
 def test_paper_equity_api_adjusts_cash_and_preserves_positions_pnl_and_funded_ledger(rig, tmp_path):
     engine, _, now = rig
     app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
@@ -2693,6 +2909,41 @@ def test_funded_ioc_final_receipt_controls_retry_without_lookup(rig, status):
     asyncio.run(workflow())
 
 
+def test_funded_late_trend_zero_fill_retry_waits_for_newer_book_than_dispatch(rig):
+    engine, sdk, now = rig
+    now[0] = START + 620
+    place = sdk.place
+
+    async def missed_order(order, *, before_send):
+        now[0] += 2
+        late_trend_offer(engine, offer=".85")
+        result = await place(order, before_send=before_send)
+        return OrderPlacement(result.id, ("canceled", D(0), D(0), D(0)))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"late_trend"})
+        sdk.preview_fee = "0"
+        sdk.place = missed_order
+        late_trend_streak(engine, now, offer=".85")
+        await engine.maintain()
+        [first] = engine.state("live")["orders"].values()
+        sdk.place = place
+        # The scan delay runs from decision time. The dispatch book is still fresh after it.
+        for _ in range(2):
+            now[0] += 2
+            late_trend_index(engine, now[0], offset=100)
+            await engine.maintain()
+        assert sdk.sent == [first["id"]] and len(sdk.previews) == 1
+        late_trend_offer(engine, offer=".85")
+        await engine.maintain()
+        [retry] = engine.active_orders("live")
+        assert sdk.sent == [first["id"], retry["id"]] and len(sdk.previews) == 2
+        assert retry["late_trend_estimate"]["book_time"] > first["late_trend_estimate"]["book_time"]
+
+    asyncio.run(workflow())
+
+
 def test_lowering_funded_daily_loss_limit_stops_active_automation(rig):
     engine, sdk, now = rig
 
@@ -3686,6 +3937,85 @@ def late_trend_streak(engine, now, **quote):
         late_trend_offer(engine, **quote)
 
 
+@pytest.mark.parametrize("change,reason", [
+    ("streak gap", "continuous seconds"),
+    ("reversal", "aligned trend"),
+    ("filtered depth", "Insufficient depth"),
+    ("valid", None),
+])
+def test_paper_late_trend_rechecks_after_journal_write(rig, monkeypatch, change, reason):
+    engine, sdk, now = rig
+    slug = engine.active["BTC-15"]
+    state = engine.state("paper")
+    engine.running["late_trend"] = True
+    state["late_trend_edge_filter"] = True
+    now[0] = START + 620
+    late_trend_streak(engine, now, offer=".85")
+    save = engine.ledger.save
+
+    def delayed_save(mode):
+        save(mode)
+        if mode == "paper" and engine.active_orders(mode):
+            now[0] += 4 if change == "streak gap" else 1
+            if change == "reversal":
+                late_trend_index(engine, now[0], direction=-1, offset=-100)
+            elif change == "filtered depth":
+                book(engine, bid=".84", ask=".85", size=".50")
+
+    monkeypatch.setattr(engine.ledger, "save", delayed_save)
+    asyncio.run(engine.evaluate(slug))
+    [order] = state["orders"].values()
+    assert not sdk.sent and not engine.metrics("paper")["reserved"]
+    if reason:
+        assert order["state"] == "canceled" and reason in order["message"]
+        assert not state["positions"] and not state["spent_depth"] and D(state["cash"]) == 100
+    else:
+        assert order["state"] == "filled" and order["late_trend_estimate"]["time"] == now[0]
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("confidence,allowed", [(".863", False), (".87", True)])
+def test_late_trend_checks_rounded_fee_on_executable_partial_size(rig, monkeypatch, mode, confidence, allowed):
+    engine, sdk, now = rig
+    now[0] = START + 620
+    monkeypatch.setattr(late_trend, "up_probability", lambda *_: float(2 * D(confidence) - D(".845")))
+    place = sdk.place
+
+    async def thinner_book(order, *, before_send):
+        book(engine, bid=".84", ask=".85", size=".57")
+        return await place(order, before_send=before_send)
+
+    async def workflow():
+        if mode == "live":
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine, strategies={"late_trend"})
+            sdk.preview_fee = "0"
+            sdk.place = thinner_book
+        else:
+            engine.running["late_trend"] = True
+        late_trend_streak(engine, now, offer=".85")
+        if mode == "paper":
+            book(engine, bid=".84", ask=".85", size=".57")
+        await engine.maintain()
+
+    asyncio.run(workflow())
+    # At 85¢, the rounded 1¢ fee on the visible 0.57 contracts costs over 1.75¢ per contract.
+    state = engine.state(mode)
+    if mode == "live":
+        [order] = state["orders"].values()
+        assert bool(sdk.sent) == allowed
+        if not allowed:
+            assert order["state"] == "rejected" and "after entry fees" in order["message"]
+            assert not engine.metrics(mode)["reserved"]
+    elif allowed:
+        [position] = state["positions"].values()
+        assert D(position["qty"]) == D(".57") and D(position["basis"]) == D(".4945")
+    else:
+        assert not state["orders"] and "after entry fees" in engine.signals["BTC-15", "late_trend"]["status"]
+        decision = engine.late_trend_decision(engine.markets["btc-15-test"])
+        assert decision["edge"] < 0 and "after entry fees" in decision["reason"]
+
+
 @pytest.mark.parametrize("rig", ["new_setup"], indirect=True)
 def test_late_trend_new_paper_and_funded_defaults_through_execution(rig, tmp_path):
     engine, sdk, now = rig
@@ -4481,12 +4811,18 @@ def test_paper_late_trend_rug_cashout_retries_partial_fill_after_restart(rig, tm
         await engine.maintain()
         assert position["rug_cashout_at"] == now[0] and D(position["qty"]) == original_qty - D(".50")
         assert engine.state("paper")["blotter"][-1]["reason"] == "Rug cash-out"
+        await engine.maintain()
+        assert len(engine.state("paper")["orders"]) == 2
 
         restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
         try:
             restored.markets[slug] = market
             restored.active["BTC-15"] = slug
             restored.set_paper_late_trend_rug_test(False)
+            # Another observation of the same exchange update cannot authorize another sale.
+            book(restored, **rug_quote)
+            await restored.maintain()
+            assert len(restored.state("paper")["orders"]) == 2
             now[0] += 5
             book(restored, **rug_quote)
             await restored.maintain()
@@ -4498,6 +4834,120 @@ def test_paper_late_trend_rug_cashout_retries_partial_fill_after_restart(rig, tm
             restored.ledger.conn.close()
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("mode,stage", [
+    ("paper", "journal"), ("live", "account"), ("live", "dispatch"), ("live", "deadline"),
+])
+def test_late_trend_rug_cashout_rechecks_executable_bid(rig, monkeypatch, mode, stage):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = START + 630
+    position = slow_position(engine, market, now[0])
+    position.update(late_trend_rug_test=True, rug_cashout_at=now[0])
+    state = engine.state(mode)
+    if mode == "live":
+        state["account"] = "account"
+        state["positions"][market["slug"]] = engine.state("paper")["positions"].pop(market["slug"])
+        sdk.remote_net = D(10)
+    cash_out_book(engine, "UP", ".32")
+    save, place = engine.ledger.save, sdk.place
+
+    def delayed_save(mode):
+        save(mode)
+        if engine.active_orders(mode):
+            now[0] += 5
+            engine.books[market["slug"]]["observed"] = now[0]
+
+    async def check_net(slug):
+        cash_out_book(engine, "UP", ".29")
+        return sdk.remote_net
+
+    async def delayed_place(order, *, before_send):
+        if stage == "deadline":
+            now[0] += 5
+            cash_out_book(engine, "UP", ".32")
+        else:
+            cash_out_book(engine, "UP", ".29")
+        return await place(order, before_send=before_send)
+
+    if stage == "journal":
+        monkeypatch.setattr(engine.ledger, "save", delayed_save)
+    elif stage == "account":
+        sdk.net = check_net
+    else:
+        sdk.place = delayed_place
+    asyncio.run(engine.manage_position(mode, position))
+    assert not sdk.sent and not state["blotter"] and D(position["qty"]) == 10
+    assert not engine.active_orders(mode)
+    if stage == "account":
+        assert not state["orders"]
+    else:
+        [order] = state["orders"].values()
+        assert D(order["limit"]) == D(".30") and D(order["filled"]) == 0
+        if mode == "live":
+            assert order["dispatch_block"] == ("deadline" if stage == "deadline" else "local_check")
+
+
+@pytest.mark.parametrize("filled", [D(0), D(2)])
+def test_funded_rug_cashout_waits_for_terminal_report_and_new_exchange_book(rig, tmp_path, filled):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    slug = market["slug"]
+    position = slow_position(engine, market, now[0], "DOWN")
+    position.update(late_trend_rug_test=True, rug_cashout_at=now[0])
+    live = engine.state("live")
+    live["account"] = "account"
+    live["positions"][slug] = engine.state("paper")["positions"].pop(slug)
+    sdk.remote_net = D(-10)
+    place = sdk.place
+
+    async def refreshed_place(order, *, before_send):
+        now[0] += 1
+        cash_out_book(engine, "DOWN", ".31", size="2")
+        return await place(order, before_send=before_send)
+
+    sdk.place = refreshed_place
+    cash_out_book(engine, "DOWN", ".32")
+    asyncio.run(engine.maintain())
+    [first] = engine.active_orders("live")
+    assert first["trigger_book_time"] == now[0] and D(first["cash_out_depth"]) == 2
+    sdk.place = place
+    sdk.remote_net += filled
+    if filled:
+        engine.apply_order_report(first, first["venue_id"], ("partial", filled, D(".31"), D(0)))
+        asyncio.run(engine.manage_position("live", position))
+        assert sdk.sent == [first["id"]]
+    engine.apply_order_report(first, first["venue_id"], ("expired", filled, D(".31"), D(0)))
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        restored.active.update(engine.active)
+        restored.markets[slug] = market
+        now[0] += 1
+        cash_out_book(restored, "DOWN", ".31", stamp=now[0] - 1)
+        asyncio.run(restored.maintain())
+        assert sdk.sent == [first["id"]]
+        cash_out_book(restored, "DOWN", ".28")
+        asyncio.run(restored.maintain())
+        [retry] = restored.active_orders("live")
+        assert sdk.sent == [first["id"], retry["id"]]
+        assert D(retry["qty"]) == 10 - filled and D(retry["limit"]) == D(".26")
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_paper_rug_cashout_uses_best_unspent_bid_for_limit(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    position = slow_position(engine, market, now[0])
+    position.update(late_trend_rug_test=True, rug_cashout_at=now[0])
+    quote = book(engine, bid=".45", ask=".46", size="1")
+    engine.update_book({**quote, "bid": [*quote["bid"], (D(".38"), D(5)), (D(".35"), D(8))]})
+    engine.state("paper")["spent_depth"][market["slug"]] = {"time": now[0], "levels": {"ASK:0.45": "1"}}
+    asyncio.run(engine.manage_position("paper", position))
+    [order] = engine.state("paper")["orders"].values()
+    assert D(order["limit"]) == D(".36") and D(order["cash_out_depth"]) == D(order["filled"]) == 5
+    assert D(position["qty"]) == 5
 
 
 @pytest.mark.parametrize("case", ["disabled", "stale index", "stale book", "slow move", "no bid drop", "failed confirmation"])
@@ -4661,6 +5111,7 @@ def test_late_trend_risk_cap_includes_other_markets_and_drawdown(rig, recovery):
     asyncio.run(engine.evaluate("btc-15-test"))
     [entry] = state["orders"].values()
     risk = entry["late_trend_risk"]
+    assert D(entry["late_trend_percent"]) == 5
     assert D(risk["remaining"]) == D("8.55") and D(risk["cap"]) == D(".85")
     budget = D(".42") if recovery else D(".85")
     assert D(risk["before_cap"]) == 5 and D(risk["budget"]) == forecast["budget"] == budget
@@ -4737,6 +5188,7 @@ def test_funded_late_trend_risk_cap_rechecks_without_self_reservation(rig, stage
         else:
             [order] = live["orders"].values()
             risk = order["late_trend_risk"]
+            assert D(order["late_trend_percent"]) == 10
             assert D(risk["cap"]) == 1 and D(risk["before_cap"]) == 3
             assert D(risk["budget"]) == D(order["decision"]["budget"]) == (D(".50") if recovery else 1)
             if stage == "dispatch":
@@ -5908,6 +6360,27 @@ def test_slow_reversal_conditions(rig, side, case):
         assert D(order["limit"]) >= D('.20')
     else:
         assert not rows and "slow_trim_target" not in position
+
+
+def test_paper_slow_reversal_cannot_match_after_signal_deadline(rig, monkeypatch):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    now[0] = START + 620
+    position = slow_position(engine, market, now[0])
+    slow_readings(engine, now[0])
+    book(engine, bid=".50", ask=".52")
+    save = engine.ledger.save
+
+    def delayed_save(mode):
+        save(mode)
+        if engine.active_orders(mode):
+            now[0] += 2
+
+    monkeypatch.setattr(engine.ledger, "save", delayed_save)
+    asyncio.run(engine.manage_position("paper", position))
+    [order] = engine.state("paper")["orders"].values()
+    assert order["state"] == "canceled" and "deadline" in order["message"]
+    assert D(position["qty"]) == 10 and not engine.state("paper")["blotter"]
 
 
 def test_slow_reversal_partial_restart(rig, tmp_path):

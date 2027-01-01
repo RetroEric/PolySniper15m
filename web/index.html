@@ -347,14 +347,21 @@
         <button id="save-trade-limits" type="submit" class="secondary">Save trading limits</button>
         <p id="trade-limits-message" class="small muted" role="status"></p>
       </form>
-      <form id="daily-loss-form">
-        <label id="daily-loss-label" for="daily-loss-limit">Paper daily loss limit</label>
-        <div class="daily-loss-controls">
-          <div class="field"><i>$</i><input id="daily-loss-limit" type="number" min=".01" step=".01" required aria-describedby="daily-loss-help"></div>
-          <button id="save-daily-loss" type="submit" class="secondary" disabled>Save limit</button>
+      <form id="daily-loss-form" aria-labelledby="daily-loss-label">
+        <b id="daily-loss-label">Paper daily loss limit</b>
+        <div class="form-grid daily-loss-controls">
+          <label for="daily-loss-limit"><span>Dollar ceiling</span>
+            <div class="field"><i>$</i><input id="daily-loss-limit" type="number" min=".01" step=".01" required aria-describedby="daily-loss-help"></div>
+          </label>
+          <label id="daily-percent-field" for="daily-loss-percent" hidden><span>Optional daily cap</span>
+            <div class="field"><input id="daily-loss-percent" type="number" min=".01" max="100" step=".01" placeholder="Off" aria-describedby="daily-percent-help"><i>%</i></div>
+          </label>
         </div>
+        <p id="daily-percent-help" class="small muted" hidden></p>
+        <button id="save-daily-loss" type="submit" class="secondary" disabled>Save limit</button>
         <p id="settings-risk" class="small" hidden></p>
-        <p id="daily-loss-help" class="small muted">Every buy must fit the remaining daily limit, including fees. Losses from today’s realized P&amp;L peak reduce it until midnight ET. Open positions and pending buys count across days. Exits stay available.</p>
+        <p id="daily-limit-detail" class="small muted" hidden></p>
+        <p id="daily-loss-help" class="small muted">Every buy must fit after fees. Losses from today’s profit peak count until midnight ET. Open positions and pending buys carry over. Exits stay available.</p>
         <p id="daily-loss-message" role="status"></p>
       </form>
       <p class="small muted">Display controls apply to the selected Paper or Funded mode. Clearing pending positions hides expired positions only. Their records and risk checks remain active.</p>
