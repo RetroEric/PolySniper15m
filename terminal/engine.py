@@ -39,6 +39,7 @@ MAX_FUNDED_EXPOSURE = D(200)
 ACTIVE = {"working", "partial", "submitting", "submitted", "uncertain"}
 JOURNAL_ERRORS = (sqlite3.Error, ValueError, TypeError, OverflowError)
 AUTO_CASH_OUT, AUTO_CASH_OUT_PRICE = "99¢ cash-out", D(".99")
+LATE_TREND_CASH_OUT, LATE_TREND_CASH_OUT_PRICE = "Late Trend cash-out", D(".95")
 MANUAL_DESK = "manual_desk"
 MARKET_KEYS = FUNDED_MARKET_KEYS = ("BTC-15", "ETH-15")
 RETIRED_SHORT_KEYS = ("BTC-5", "ETH-5")
@@ -73,6 +74,7 @@ SNIPE_CLOSE_BUFFER = 10
 SNIPE_ENTRY_DELAY = 20
 CONFIDENCE_SAMPLE_GAP = 3
 LATE_TREND = "late_trend"
+LATE_TREND_CASH_OUT_CLOSE_BUFFER = 10
 RUG_CASH_OUT = "Rug cash-out"
 SLOW_REVERSAL_EXIT = "Slow-reversal exit"
 LATE_TREND_HEDGE = "Late Trend partial hedge"
@@ -1393,8 +1395,6 @@ class Engine:
             if rug and (position["source"] != LATE_TREND or not position.get("late_trend_rug_test")
                         or "rug_cashout_at" not in position):
                 raise TradeError("Rug cash-out requires a triggered Late Trend holding")
-            if not rug and self.late_trend_hold(position, market, now):
-                raise TradeError("Late Trend distance qualifies to hold through settlement")
             depth = self.cash_out_depth(mode, position, book, now, limit)
             if order["kind"] != "immediate" or (not rug and limit < AUTO_CASH_OUT_PRICE) or not depth:
                 raise TradeError(f"The {order['source']} needs a fresh executable bid at the sell limit")
@@ -1404,6 +1404,19 @@ class Engine:
             order["trigger_book_time"] = book["time"]
             order["cash_out_depth"] = str(depth)
             order["send_by"] = deadline
+        elif order["source"] == LATE_TREND_CASH_OUT:
+            if (position["source"] != LATE_TREND or not position.get("late_trend_cash_out_triggered")
+                    or order["kind"] != "immediate"):
+                raise TradeError("Late Trend cash-out requires a triggered holding")
+            bids = (self.paper_depth({"slug": position["slug"], "side": position["side"], "action": "sell"}, book)
+                    if mode == "paper" else levels_for(book, position["side"], "sell"))
+            bid = next((px for px, size in bids if size > 0), None)
+            deadline = min(order["expiry"], book["time"] + 5, book.get("observed", book["time"]) + 5)
+            if (bid is None or now >= deadline or not self.cash_out_depth(mode, position, book, now, limit)
+                    or limit < bid - 2 * num(market["tick"])):
+                raise TradeError("Late Trend cash-out needs a fresh executable bid")
+            order.update(trigger_book_time=book["time"], send_by=deadline,
+                         cash_out_depth=str(self.cash_out_depth(mode, position, book, now, limit)))
         elif order["source"] == SLOW_REVERSAL_EXIT:
             plan = self.slow_reversal_plan(mode, position, market, book, now)
             if order["kind"] != "immediate" or not plan or plan[:2] != (limit, quantity):
@@ -1841,7 +1854,7 @@ class Engine:
                 if position and position["source"] == LATE_TREND:
                     if now >= order["send_by"]:
                         raise TradeError("Late Trend exit deadline passed before matching")
-                    if order["source"] in {AUTO_CASH_OUT, RUG_CASH_OUT}:
+                    if order["source"] in {AUTO_CASH_OUT, RUG_CASH_OUT, LATE_TREND_CASH_OUT}:
                         self.validate_sell(order, position, market, book, now)
         except TradeError as exc:
             if order["kind"] == "immediate":
@@ -2008,7 +2021,7 @@ class Engine:
                 position["slow_trim_filled"] = str(num(position.get("slow_trim_filled", "0")) + quantity)
             if order["source"] == LATE_TREND_HEDGE:
                 position["late_trend_hedged"] = True
-            if order["source"] == AUTO_CASH_OUT and position and position["source"] == LATE_TREND:
+            if order["source"] in {AUTO_CASH_OUT, LATE_TREND_CASH_OUT} and position and position["source"] == LATE_TREND:
                 # A partial receipt can precede the terminal order report.
                 if num(order["filled"]) + quantity < num(order["qty"]) and "trigger_book_time" in order:
                     position["partial_cash_out_id"] = order["id"]
@@ -3189,7 +3202,9 @@ class Engine:
             now = self.clock()
             rug_test = position["source"] == LATE_TREND and position.get("late_trend_rug_test")
             competing, _ = self.primary_exit(mode, position, market, book, bid, now,
-                                             bid >= AUTO_CASH_OUT_PRICE, rug_test)
+                                             self.late_trend_cash_out_ready(position, market, bid, now)
+                                             if position["source"] == LATE_TREND else bid >= AUTO_CASH_OUT_PRICE,
+                                             rug_test)
             if competing:
                 raise TradeError(f"{competing} has priority")
         order["volatility"] = {"stamp": reading.stamp, "ratio": reading.ratio, "adverse_bps": reading.adverse_bps,
@@ -3221,9 +3236,19 @@ class Engine:
             return False
         try:
             distance = num(history[stamp]["close"]) - num(market["target"])
-            return distance * (1 if position["side"] == "UP" else -1) > threshold
+            return (distance * (1 if position["side"] == "UP" else -1) > threshold
+                    and late_trend.confirms_direction(history, position["side"], now))
         except (KeyError, ValueError, TypeError, ArithmeticError):
             return False
+
+    def late_trend_cash_out_ready(self, position, market, bid, now):
+        if position.get("late_trend_cash_out_triggered"):
+            return True
+        if bid >= AUTO_CASH_OUT_PRICE:
+            return True
+        armed = position.get("late_trend_cash_out_armed") or bid >= LATE_TREND_CASH_OUT_PRICE
+        return bool(armed and (market["end"] - now <= LATE_TREND_CASH_OUT_CLOSE_BUFFER
+                               or not self.late_trend_hold(position, market, now)))
 
     def slow_reversal_plan(self, mode, position, market, book, now):
         if position["source"] != LATE_TREND or not position.get("late_trend_slow_reversal"):
@@ -3278,11 +3303,12 @@ class Engine:
         if high != num(position["high"]):
             position["high"] = str(high)
             self.ledger.save(mode)
-        cash_out = cash_out and position["source"] != MANUAL_DESK and not self.late_trend_hold(position, market, now)
+        cash_out = cash_out and position["source"] != MANUAL_DESK
         exits = position["exits"]
         if position["source"] == SNIPE:
             exits = {rule: value for rule, value in exits.items() if rule != "take"}
-        trigger = AUTO_CASH_OUT if cash_out else exit_trigger(exits, bid, high, position["end"] - now)
+        trigger = (LATE_TREND_CASH_OUT if position["source"] == LATE_TREND and bid < AUTO_CASH_OUT_PRICE
+                   else AUTO_CASH_OUT) if cash_out else exit_trigger(exits, bid, high, position["end"] - now)
         if not trigger and position["source"] == SNIPE:
             plan = self.snipe_exit_plan(mode, position, market, book, now)
             if plan:
@@ -3539,7 +3565,7 @@ class Engine:
         order = None
         try:
             market, book = self.market_orderable(slug)
-            if mode == "paper" and rug_test:
+            if mode == "paper" and position["source"] == LATE_TREND:
                 probe = {"slug": slug, "side": position["side"], "action": "sell"}
                 levels = [(px, size) for px, size in self.paper_depth(probe, book) if size > 0]
             else:
@@ -3549,7 +3575,21 @@ class Engine:
                     self.update_volatility_status(mode, position, reading, "Blocked", "No bid on the held side")
                 return
             bid = levels[0][0]
-            cash_out = bid >= AUTO_CASH_OUT_PRICE and self.cash_out_depth(mode, position, book, now) > 0
+            if position["source"] == LATE_TREND:
+                cash_out = False
+                if self.cash_out_depth(mode, position, book, now, bid) > 0:
+                    changed = False
+                    if bid >= LATE_TREND_CASH_OUT_PRICE and not position.get("late_trend_cash_out_armed"):
+                        position["late_trend_cash_out_armed"] = True
+                        changed = True
+                    cash_out = self.late_trend_cash_out_ready(position, market, bid, now)
+                    if cash_out and not position.get("late_trend_cash_out_triggered"):
+                        position["late_trend_cash_out_triggered"] = True
+                        changed = True
+                    if changed:
+                        self.ledger.save(mode)
+            else:
+                cash_out = bid >= AUTO_CASH_OUT_PRICE and self.cash_out_depth(mode, position, book, now) > 0
             risk_stop = None
             if mode == "paper" and position.get("hypervisor") and self.state(mode).get("hypervisor_enabled"):
                 average = num(position["entry_gross"]) / num(position["qty"])
@@ -3598,7 +3638,7 @@ class Engine:
                             or self.active_orders(mode, slug)):
                         return
                     slow_retry = True
-            if trigger == AUTO_CASH_OUT and "partial_cash_out_id" in position:
+            if trigger in {AUTO_CASH_OUT, LATE_TREND_CASH_OUT} and "partial_cash_out_id" in position:
                 previous = self.state(mode)["orders"][position["partial_cash_out_id"]]
                 if (previous["state"] not in {"expired", "canceled"} or now < previous["submitted_at"] + 1
                         or book["time"] <= previous["trigger_book_time"]):
@@ -3632,6 +3672,9 @@ class Engine:
             if trigger == AUTO_CASH_OUT:
                 tick = num(market["tick"])
                 draft["limit"] = str((AUTO_CASH_OUT_PRICE / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
+            elif trigger == LATE_TREND_CASH_OUT:
+                tick = num(market["tick"])
+                draft["limit"] = str(max(tick, bid - 2 * tick))
             elif trigger == RUG_CASH_OUT:
                 tick = num(market["tick"])
                 draft["limit"] = max(tick, bid - 2 * tick)

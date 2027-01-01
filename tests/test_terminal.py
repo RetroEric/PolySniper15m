@@ -474,13 +474,9 @@ def test_late_trend_partial_cash_out_uses_new_depth_only_and_survives_restart(ri
         now[0] += .5
         cash_out_book(restored, side, ".98")
         asyncio.run(restored.maintain())
-        assert len(state["orders"]) == 1
-        now[0] += 1
-        cash_out_book(restored, side, ".99")
-        asyncio.run(restored.maintain())
         assert not state["positions"]
         assert [D(row["qty"]) for row in state["blotter"]] == [D(".78"), D("11.44")]
-        assert all(D(row["exit"]) == D(".99") for row in state["blotter"])
+        assert [D(row["exit"]) for row in state["blotter"]] == [D(".99"), D(".98")]
     finally:
         restored.ledger.conn.close()
 
@@ -579,8 +575,11 @@ def test_funded_late_trend_fast_cash_out_retry_keeps_safeguards(rig, block):
         if block != "net":
             sdk.remote_net -= filled
         await engine.maintain()
-        assert sdk.sent == [first["id"]]
         assert D(live["positions"][slug]["qty"]) == 10 - filled
+        if block == "hold":
+            assert len(sdk.sent) == 2 and len(live["orders"]) == 2
+            return
+        assert sdk.sent == [first["id"]]
         if block == "bid":
             _, retry = live["orders"].values()
             assert retry["dispatch_block"] == "local_check"
@@ -638,8 +637,11 @@ def test_funded_99_cent_cash_out_rechecks_after_throttle(rig, change):
     cash_out_book(engine, "UP", ".99")
     asyncio.run(engine.maintain())
     [sale] = live["orders"].values()
-    assert sale["source"] == "99¢ cash-out" and not sdk.sent
-    assert sale["state"] == "rejected" and sale["dispatch_block"] == "local_check"
+    assert sale["source"] == "99¢ cash-out"
+    if change == "bid":
+        assert not sdk.sent and sale["state"] == "rejected" and sale["dispatch_block"] == "local_check"
+    else:
+        assert sdk.sent == [sale["id"]] and sale["state"] == "submitted"
     assert D(position["qty"]) == 10 and not live["blotter"]
 
 
@@ -4472,7 +4474,7 @@ def test_paper_partial_hedge_uses_depth_once_and_survives_restart(rig, tmp_path,
 @pytest.mark.parametrize("asset,threshold", [("BTC", 150), ("ETH", 6)])
 @pytest.mark.parametrize("side", ["UP", "DOWN"])
 @pytest.mark.parametrize("mode", ["paper", "live"])
-def test_late_trend_99_cent_distance_exception(rig, asset, threshold, side, mode):
+def test_late_trend_95_cent_momentum_then_market_exit(rig, asset, threshold, side, mode):
     engine, sdk, now = rig
     market = late_trend_market(engine)
     now[0] = market["end"] - 290
@@ -4490,22 +4492,26 @@ def test_late_trend_99_cent_distance_exception(rig, asset, threshold, side, mode
         if mode == "live":
             sdk.report = ("filled", D(entry["qty"]), D(".97"), D(".01"))
             sdk.remote_net = D(entry["qty"]) * (1 if side == "UP" else -1)
+            cash_out_book(engine, side, ".94")
             await engine.maintain()
         market["asset"] = asset
         # Keep this fixture's BTC market key while exercising both asset thresholds.
         engine.active[f"{asset}-15"] = market["slug"]
         direction = 1 if side == "UP" else -1
         now[0] += 1
-        cash_out_book(engine, side, ".99")
-        engine.reference[asset] = {now[0]: {"close": 60000 + direction * (threshold + 1)}}
+        cash_out_book(engine, side, ".95")
+        engine.reference[asset] = {
+            now[0] - 10: {"close": 60000 + direction * threshold},
+            now[0]: {"close": 60000 + direction * (threshold + 1)},
+        }
         await engine.maintain()
         assert len(engine.state(mode)["orders"]) == 1
         now[0] += 1
-        cash_out_book(engine, side, ".99")
+        cash_out_book(engine, side, ".94")
         engine.reference[asset] = {now[0]: {"close": 60000 + direction * threshold}}
         await engine.maintain()
         [sale] = [o for o in engine.state(mode)["orders"].values() if o["action"] == "sell"]
-        assert sale["source"] == "99¢ cash-out" and sale["limit"] == "0.99"
+        assert sale["source"] == "Late Trend cash-out" and sale["limit"] == "0.92"
 
     asyncio.run(workflow())
 
@@ -4518,9 +4524,67 @@ def test_late_trend_hold_requires_fresh_favorable_reference(rig):
     assert not engine.late_trend_hold(position, market, now[0])
     engine.reference["BTC"] = {now[0] - 6: {"close": 60200}}
     assert not engine.late_trend_hold(position, market, now[0])
-    engine.reference["BTC"] = {now[0]: {"close": 60200}}
+    engine.reference["BTC"] = {now[0] - 10: {"close": 60190}, now[0]: {"close": 60200}}
     assert engine.late_trend_hold(position, market, now[0])
     assert not engine.late_trend_hold({**position, "source": "manual"}, market, now[0])
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_late_trend_market_exit_retries_after_failed_attempt(rig, monkeypatch, mode):
+    engine, sdk, now = rig
+    market = late_trend_market(engine)
+    now[0] = market["end"] - 290
+
+    async def workflow():
+        if mode == "live":
+            sdk.preview_fee = "0.00"
+            await connect_and_arm_manual(engine)
+            await arm_auto(engine, markets={"BTC-15"}, strategies={"late_trend"})
+        else:
+            engine.running["late_trend"] = True
+        late_trend_streak(engine, now)
+        await engine.maintain()
+        [entry] = engine.state(mode)["orders"].values()
+        if mode == "live":
+            sdk.report = ("filled", D(entry["qty"]), D(".97"), D(0))
+            sdk.remote_net = D(entry["qty"])
+            cash_out_book(engine, "UP", ".94")
+            await engine.maintain()
+        submit = engine.submit
+        attempts = []
+
+        async def fail_once(order, **kwargs):
+            if order["action"] == "sell":
+                attempts.append(order["limit"])
+                if len(attempts) == 1:
+                    raise TradeError("simulated sale failure")
+            return await submit(order, **kwargs)
+
+        monkeypatch.setattr(engine, "submit", fail_once)
+        now[0] += 1
+        cash_out_book(engine, "UP", ".95")
+        engine.reference["BTC"] = {now[0]: {"close": 60000}}
+        await engine.maintain()
+        assert attempts == ["0.93"]
+        now[0] += 5
+        cash_out_book(engine, "UP", ".92")
+        await engine.maintain()
+        assert attempts == ["0.93", "0.90"]
+        [sale] = [o for o in engine.state(mode)["orders"].values() if o["action"] == "sell"]
+        assert sale["source"] == "Late Trend cash-out"
+
+    asyncio.run(workflow())
+
+
+def test_late_trend_cash_out_waits_for_momentum_until_close(rig):
+    engine, _, now = rig
+    market = late_trend_market(engine)
+    position = {"source": "late_trend", "side": "UP", "late_trend_cash_out_armed": True}
+    engine.reference["BTC"] = {now[0] - 10: {"close": 60200}, now[0]: {"close": 60210}}
+    assert not engine.late_trend_cash_out_ready(position, market, D(".95"), now[0])
+    assert engine.late_trend_cash_out_ready(position, market, D(".99"), now[0])
+    market["end"] = now[0] + 10
+    assert engine.late_trend_cash_out_ready(position, market, D(".96"), now[0])
 
 
 @pytest.mark.parametrize("mode", ["paper", "live"])
@@ -4547,11 +4611,12 @@ def test_late_trend_positions_cash_out_at_99_cents(rig, mode, side, offer, band)
         if mode == "live":
             sdk.report = ("filled", D(entry["qty"]), D(offer), D(".01"))
             sdk.remote_net = D(entry["qty"]) * (1 if side == "UP" else -1)
+            cash_out_book(engine, side, ".94")
             await engine.maintain()
         assert engine.state(mode)["positions"][market["slug"]]["source"] == "late_trend"
 
         now[0] += 1
-        cash_out_book(engine, side, ".98")
+        cash_out_book(engine, side, ".94")
         await engine.maintain()
         assert len(engine.state(mode)["orders"]) == 1
         now[0] += 1
@@ -4999,6 +5064,7 @@ def test_funded_rug_cashout_uses_existing_exit_path_when_session_is_stopped(rig)
         quantity = D(entry["qty"])
         sdk.report = ("filled", quantity, D(entry["limit"]), D(".01"))
         sdk.remote_net = -quantity
+        cash_out_book(engine, "DOWN", ".94")
         await engine.maintain()
         assert engine.state("live")["positions"][slug]["late_trend_rug_test"]
         await engine.halt("live", True)
@@ -6428,7 +6494,7 @@ def test_synthetic_slow_reversal_replay_comparison(tmp_path):
             stamp = end - 360 + i
             price = 60200 + .2 * min(i, 71) if i < 72 else max(59999, 60214.2 - (i - 71) * 2.2)
             add(stamp, "reference", {"asset": "BTC", "time": stamp, "close": price})
-            bid, ask = (".50", ".52") if i >= 180 else (".95", ".96")
+            bid, ask = (".50", ".52") if i >= 180 else (".94", ".95")
             add(stamp, "book", {"slug": slug, "time": stamp, "open": True, "volume": "0",
                                 "bid": [[bid, "20"]], "ask": [[ask, "20"]]})
         add(end, "settlement", {"slug": slug, "payout": number})
@@ -6515,6 +6581,7 @@ def test_funded_slow_trim_partial_reconciliation_and_restart(rig, tmp_path, side
         quantity = D(entry["qty"])
         sdk.report = ("filled", quantity, D(entry["limit"]), D('.01'))
         sdk.remote_net = quantity if side == "UP" else -quantity
+        cash_out_book(engine, side, ".94")
         await engine.maintain()
         position = engine.state("live")["positions"][slug]
         assert position["late_trend_slow_reversal"]
