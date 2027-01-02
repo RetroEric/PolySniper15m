@@ -347,6 +347,10 @@ In **Funded → Set up funded automation → Experimental features**, select a s
 
 Late Trend skips any buy whose proposed cost including fees exceeds the smallest remaining risk budget. Paper and Funded each enforce their own limit. This check also applies during Paper replay, so replay results can differ from earlier versions.
 
+**Late Trend loss pause** is an optional test in **Paper → Strategy signals → Late Trend rules** and **Funded → Experimental features**. It starts off. Paper saves the choice and each Funded session starts fresh. The worker checks the selected account's history even if the loss predates activation. BTC and ETH are independent.
+
+Before a Late Trend buy, the worker looks for a closed Late Trend position on that asset with negative total P&L after fees. It sums all exit legs and ignores open holdings. If the final exit timestamp falls between the previous 15-minute interval's start and now, the worker skips the buy. For example, a BTC loss at 10:14 blocks further BTC buys through 10:29:59. A loss recorded at 10:15 counts through 10:44:59. A delayed result can only block buys once known. Sells and other strategies continue.
+
 **Late Trend 10% risk cap** is an optional per-buy sizing test. Enable it in **Paper → Strategy signals → Late Trend rules**. Paper remembers the setting. Funded starts with it off in each new session under **Experimental features**. With $100 in buying power and $10 of daily risk left, a 4% Late Trend size starts at $4. This switch limits that buy to $1 including fees. If the daily limit is $3 and none has been used, the switch limits the buy to $0.30. Other sizing rules can reduce it further.
 
 - Each BTC or ETH buy can use at most 10% of the smallest remaining risk budget, rounded down to cents. With $6.57 remaining, the next buy can reserve up to $0.65 including fees. Drawdown, open positions and working buys across strategies all reduce the amount available.
@@ -580,6 +584,7 @@ Add `--compare-exits` to the edge-study replay command to compare default exits,
 - `late-trend-offer-band` compares the 80–90¢ offer test with baseline on the same recorded markets. Each arm can enter independently. The report includes wins and win percentage for closed rounds. The candidate must win at least 75% of closed rounds in each execution scenario in addition to passing the profitability and coverage checks below.
 - `late-trend-hypervisor` compares full Paper management with entry cap only on independent ledgers. Both use a $100 Hypervisor reference, momentum confirmation and the 80–90¢ offer test. Use `--study late-trend-hypervisor --fixed-budget 2 --late-start 480 --spread 0.03 --rug-exit --slow-exit` with the replay command above. Stops, additional buys and cash tied up in positions can change later trades. Compare net, drawdown and worst day across all scored markets, including skips.
 - `late-trend-risk-cap` compares the usual fixed budget, a smaller ceiling of 10% of the initial daily limit (`fixed_cap`) and 10% of remaining daily risk (`risk_cap`). All three use independent Paper ledgers, the $100 Hypervisor reference with entry cap only, momentum and the 80–90¢ offer test. Use `--study late-trend-risk-cap --fixed-budget 2 --late-start 480 --spread 0.03 --rug-exit --slow-exit --market-limit 3 --combined-limit 6 --session-limit 10`. The shrinking cap must pass the checks below against both controls. See `comparisons.risk_cap.vs_fixed_cap` in each scenario. This replay uses Paper fills and omits the Funded account checks and early slow-reversal retry.
+- `late-trend-loss-pause` uses the same replay flags as `late-trend-risk-cap` with the study name changed. Compare `baseline` and `loss_pause` on fresh recordings with consecutive rounds of the same asset. Check net after fees, maximum realized drawdown and closed rounds under both ordinary and stressed fills. A skipped winner can outweigh avoided losses.
 - `late-trend-price-size` repeats those three portfolios with an 80–85¢ entry range as well. Use the same flags as `late-trend-risk-cap`, changing only the study name. With those flags, `baseline` and `narrow` start at $2, `fixed_cap` and `narrow_fixed_cap` have a $1 ceiling, and `risk_cap` and `narrow_risk_cap` can use up to 10% of remaining daily risk. All six retain the other entry and exit checks. The narrower range is replay only. It can enter later or skip the round. Compare net per eligible round including skips, dollars deployed, drawdown and loss-to-win ratio. A combined rule must also beat the simpler alternatives in its `vs_*` comparisons under both delays.
 - `late-trend-edge` compares the existing 1¢ fee-adjusted edge and full displayed size check with baseline entries at the same fixed budget. The research implementation runs separately on BTC and ETH and reports Brier scores for both the forecast and decision-time midpoint on a common pool of paired observations.
 - `schedule` compares the default Eastern-time Late Trend and Snipe schedule with each strategy independently and with no trade. Run this study after evaluating the individual strategies.
@@ -629,3 +634,21 @@ In **Paper → Strategy signals → Daily schedule & off-hours** or **Funded →
 The default window runs from **9 PM until 9 AM New York time** every day. The start is inclusive and the end is exclusive. You can also set a daytime window. Choose **50%** (default), **25%** or **Custom** (0.01% through 100%, up to two decimal places). This is the share of the normal automated buy budget. A $2 budget becomes $1 at 50%, or $0.50 at 25%. For Late Trend the percentage applies after the balance and dollar ceilings and before confidence sizing. The same reduction applies to a separate Hypervisor sizing reference. The worker rounds budgets down to cents and skips amounts below the market minimum.
 
 Daily limits, spread checks, trading windows and position protections remain in force. An entry awaiting submission cannot carry the higher budget into off-hours. Manual trades and exits are unaffected.
+
+### Offline Hypervisor price archive
+
+Stop the worker that owns the ledger before using this command. Specify the ledger path explicitly. First inspect the eligible count and estimated reclaimable payload bytes:
+
+```sh
+python -m terminal.archive_prices --db /path/to/terminal.sqlite --dry-run
+```
+
+To archive, choose a new path on reliable storage with enough free space for the archive and database transaction:
+
+```sh
+python -m terminal.archive_prices --db /path/to/terminal.sqlite --archive /path/to/prices-archive.sqlite
+```
+
+The command takes the worker's ledger lock, copies observations only for rounds with both a payout and settlement timestamp, checks SQLite integrity and compares every archived row with the ledger before pruning. Pending and incomplete rounds and all trading records remain. IDs are preserved and future observations receive IDs above the pre-prune high-water mark. The archive is a SQLite database containing `hypervisor_prices` and their `hypervisor_rounds`. Keep it with your backups. If a failure leaves an archive file, inspect it and choose a fresh filename when retrying.
+
+The dry-run payload size is an estimate, not the number of bytes the database file will shrink. The post-prune reusable byte count reports whole free SQLite pages, which SQLite can reuse. Pruning does not shrink the file; reclaiming filesystem space requires a separate offline `VACUUM`, after making and verifying a full ledger backup and ensuring adequate free disk space. To recover observations, stop the worker and restore rows from the archive into a disposable ledger copy first, checking for ID and `(slug, bucket)` conflicts. The archive contains original payloads and round settlement metadata.

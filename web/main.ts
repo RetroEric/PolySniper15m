@@ -115,6 +115,7 @@ type State = {
   paper_late_trend_momentum?: boolean;
   paper_late_trend_offer_band?: boolean;
   paper_late_trend_risk_cap?: boolean;
+  paper_late_trend_loss_pause?: boolean;
   paper_late_trend_cap_only?: boolean;
   paper_late_trend_hedge?: boolean;
   paper_late_trend_filter?: boolean;
@@ -211,6 +212,7 @@ const paperStrategyTests = [
   { id: 'paper-snipe-runner', field: 'paper_snipe_runner', label: 'Snipe runner test' },
   { id: 'paper-late-trend-momentum', field: 'paper_late_trend_momentum', label: 'Late Trend momentum test' },
   { id: 'paper-late-trend-risk-cap', field: 'paper_late_trend_risk_cap', label: 'Late Trend 10% risk cap' },
+  { id: 'paper-late-trend-loss-pause', field: 'paper_late_trend_loss_pause', label: 'Late Trend loss pause' },
   { id: 'paper-late-trend-offer-band', field: 'paper_late_trend_offer_band', label: 'Late Trend 80–90¢ offer test' },
   { id: 'paper-late-trend-cap-only', field: 'paper_late_trend_cap_only', label: 'Late Trend entry cap only' },
   { id: 'paper-late-trend-hedge', field: 'paper_late_trend_hedge', label: 'Late Trend partial hedge' },

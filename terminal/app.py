@@ -494,6 +494,7 @@ def snapshot(engine, mode, key):
         "paper_late_trend_momentum": engine.paper_late_trend_momentum(),
         "paper_late_trend_offer_band": engine.strategy_test("paper", "late_trend_offer_band"),
         "paper_late_trend_risk_cap": engine.strategy_test("paper", "late_trend_risk_cap"),
+        "paper_late_trend_loss_pause": engine.strategy_test("paper", "late_trend_loss_pause"),
         "paper_late_trend_cap_only": engine.strategy_test("paper", "late_trend_cap_only"),
         "paper_late_trend_hedge": engine.paper_late_trend_hedge(),
         "paper_late_trend_filter": engine.paper_late_trend_filter(),
@@ -1280,6 +1281,14 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with mutate(engine):
             engine.state("paper")["late_trend_risk_cap"] = body.enabled
             engine.event("paper", f"Late Trend 10% risk cap {'enabled' if body.enabled else 'disabled'} for new buys")
+            engine.ledger.save("paper")
+        return {"ok": True}
+
+    @app.post("/api/paper-late-trend-loss-pause")
+    async def paper_late_trend_loss_pause(body: LateTrendTest, engine: E):
+        async with mutate(engine):
+            engine.state("paper")["late_trend_loss_pause"] = body.enabled
+            engine.event("paper", f"Late Trend loss pause {'enabled' if body.enabled else 'disabled'} for new buys")
             engine.ledger.save("paper")
         return {"ok": True}
 

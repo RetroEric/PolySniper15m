@@ -352,8 +352,8 @@ def late_trend_capture(tmp_path, assets, *, cheaper_after=None, narrow_after=Non
         def write(t, kind, data):
             stream.write(json.dumps(dict(received=t, kind=kind, data=data)) + "\n")
 
-        for asset in assets:
-            slug = f"{asset}-round"
+        for index, asset in enumerate(assets):
+            slug = f"{asset}-round" + (str(index) if asset in assets[:index] else "")
             write(start, "market", dict(slug=slug, asset=asset, minutes=15, start=start, end=start + 900,
                                         tick=".01", step=".01", minimum="1", target="2900"))
             for elapsed in range(540, 631):
@@ -658,3 +658,15 @@ def test_snipe_recovery_replay_two_stops_then_one_target(tmp_path):
         assert recovery["deployed_usd"] > fixed["deployed_usd"]
         assert recovery["max_realized_drawdown"] > fixed["max_realized_drawdown"]
         assert recovery["net"] > max(0, fixed["net"])
+
+
+@pytest.mark.parametrize("payout", ["0", "1"])
+def test_loss_pause_replay_uses_known_settlement(tmp_path, payout):
+    path = late_trend_capture(tmp_path, ["BTC", "BTC"], cheaper_after=590, payout=payout)
+    report = asyncio.run(replay([path], date(2026, 12, 15), Limits(D(3), D(6), D(10)), io.StringIO(), "test",
+                                profile=Profile("late-trend-loss-pause", slow=True, rug=True)))
+    for scenario in report["partitions"]["holdout"]["scenarios"].values():
+        baseline, pause = (scenario["arms"][key] for key in ("baseline", "loss_pause"))
+        assert baseline["reconciled"] and pause["reconciled"]
+        assert baseline["closed_rounds"] == 2
+        assert pause["closed_rounds"] == (1 if payout == "0" else 2)

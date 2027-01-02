@@ -54,13 +54,14 @@ from terminal.venue import levels_for, num
 ARMS = ("baseline", "risk", "liquidity", "spot", "combined")
 RISK_ARMS = ("baseline", "fixed_cap", "risk_cap")
 NARROW_ARMS = ("narrow", "narrow_fixed_cap", "narrow_risk_cap")
-CAP_STUDIES = {"late-trend-risk-cap", "late-trend-price-size"}
+CAP_STUDIES = {"late-trend-risk-cap", "late-trend-price-size", "late-trend-loss-pause"}
 PROFILES = {
     "late-trend": ARMS,
     "late-trend-edge": ("baseline", "fee_edge"),
     "late-trend-markets": ("baseline", "btc_only"),
     "late-trend-offer-band": ("baseline", "offer_band"),
     "late-trend-hypervisor": ("baseline", "cap_only"),
+    "late-trend-loss-pause": ("baseline", "loss_pause"),
     "late-trend-risk-cap": RISK_ARMS,
     "late-trend-price-size": RISK_ARMS + NARROW_ARMS,
     mini_llm.STUDY: ("baseline", "contract_momentum", "smollm"),
@@ -213,6 +214,7 @@ class StudyEngine(Engine):
             self.state("paper").update(hypervisor_enabled=True, hypervisor_reference_balance=str(START_CASH),
                                        late_trend_momentum=True, late_trend_offer_band=True,
                                        late_trend_cap_only=arm == "cap_only" or profile.name in CAP_STUDIES,
+                                       late_trend_loss_pause=arm == "loss_pause",
                                        late_trend_risk_cap=arm in {"risk_cap", "narrow_risk_cap"})
         if arm == "runner":
             # A retained position consumes risk capacity. Let each arm size its own entries.

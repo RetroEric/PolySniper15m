@@ -24,13 +24,13 @@ EXIT = ("time slug key side qty entry exit fees pnl source reason held_seconds l
 ORDER = ("created expiry end slug key side action kind limit qty filled gross fees source state post_only lookup_missing "
          "submitted_at journaled_at send_by acknowledged_at dispatch_block off_hours_percent snipe_budget snipe_stage snipe_trend "
          "snipe_runner late_trend_model late_trend_hedge late_trend_offer_band late_trend_hypervisor "
-         "late_trend_percent late_trend_risk_cap trigger_book_time cash_out_depth slow_retry")
+         "late_trend_percent late_trend_loss_pause late_trend_risk_cap trigger_book_time cash_out_depth slow_retry")
 POSITION = ("opened_at end slug key side qty basis entry_gross source high loss_recovery settlement_pending settlement_issue")
 SETTINGS = ("active strategies markets schedule scheduled max_spread budget max_orders attempts expires "
             "late_trend_percent late_trend_start_after late_trend_start_auto late_trend_rug_test "
             "late_trend_edge_filter late_trend_dynamic_sizing late_trend_slow_reversal late_trend_momentum "
             "late_trend_hedge late_trend_offer_band late_trend_cap_only hypervisor_cap hypervisor_enabled hypervisor_reference_balance "
-            "late_trend_risk_cap off_hours off_hours_percent "
+            "late_trend_loss_pause late_trend_risk_cap off_hours off_hours_percent "
             "loss_recovery snipe_runner snipe_scale snipe_trend snipe_recovery snipe_edge_filter knn_margin")
 
 

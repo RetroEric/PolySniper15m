@@ -4329,7 +4329,7 @@ def test_late_trend_cap_only_is_a_persisted_paper_preference(rig, tmp_path):
         restored.ledger.conn.close()
 
 
-@pytest.mark.parametrize("name", ["late_trend_offer_band", "late_trend_risk_cap"])
+@pytest.mark.parametrize("name", ["late_trend_offer_band", "late_trend_risk_cap", "late_trend_loss_pause"])
 def test_late_trend_http_settings_are_mode_and_session_specific(rig, tmp_path, name):
     engine, sdk, _ = rig
     app = create_app(tmp_path / "settings.sqlite", supplied_engine=engine)
@@ -9654,3 +9654,58 @@ def test_history_indexes_upgrade_existing_ledger(tmp_path):
         indexes = {row[0] for row in ledger.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert {"alerts_recent", "late_trend_pending"} <= indexes
         ledger.conn.close()
+
+
+def test_loss_pause_uses_complete_same_asset_rounds(rig):
+    engine, _, now = rig
+    now[0] = START + 620
+    market = engine.markets["btc-15-test"]
+    state = engine.state("paper")
+    loss = dict(time=START - 900, slug="prior", key="BTC-15", source="late_trend", pnl="-1")
+    state["blotter"].extend([loss, loss | dict(time=START - 901, pnl="1"),
+                             loss | dict(slug="other", key="ETH-15"), loss | dict(slug="manual", source="manual"),
+                             loss | dict(slug="later", time=now[0] + 1), loss | dict(slug="old", time=START - 901)])
+    assert not engine.late_trend_loss_pause("paper", market, now[0])
+    loss["pnl"] = "-1.01"
+    state["positions"]["prior"] = {"qty": "1"}
+    assert not engine.late_trend_loss_pause("paper", market, now[0])
+    del state["positions"]["prior"]
+    assert engine.late_trend_loss_pause("paper", market, now[0])
+    assert not engine.late_trend_loss_pause("live", market, now[0])
+
+
+def test_loss_pause_skips_paper_entry_without_consuming_attempt(rig):
+    engine, _, now = rig
+    now[0] = START + 620
+    state = engine.state("paper")
+    state["blotter"].append(dict(time=START, slug="prior", key="BTC-15", source="late_trend", pnl="-1"))
+    engine.running["late_trend"] = True
+    late_trend_streak(engine, now, offer=".85")
+    market = engine.markets["btc-15-test"]
+    assert engine.late_trend_decision(market)["baseline_ready"]
+    state["late_trend_loss_pause"] = True
+    assert "loss pause" in engine.late_trend_decision(market)["reason"]
+    asyncio.run(engine.evaluate(market["slug"]))
+    assert not state["orders"]
+
+
+def test_funded_loss_pause_rechecks_after_preview(rig):
+    engine, sdk, now = rig
+    live = engine.state("live")
+
+    async def preview(order, *, manual):
+        live["blotter"].append(dict(time=START, slug="prior", key="BTC-15", source="late_trend", pnl="-1"))
+        return "0"
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine, strategies={"late_trend"}, tests={"late_trend_loss_pause"}, late_trend_percent=D(10),
+                       hypervisor_cap=True, hypervisor_reference_balance=D(100))
+        sdk.preview = preview
+        now[0] = START + 620
+        late_trend_streak(engine, now, side="DOWN", offer=".85")
+        await engine.maintain()
+        assert live["blotter"] and not live["orders"] and not sdk.sent
+        assert "loss pause" in engine.funded_signals["BTC-15", "late_trend"]["status"]
+
+    asyncio.run(workflow())

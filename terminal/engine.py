@@ -54,7 +54,7 @@ SNIPE, SNIPE_TAKE_PROFIT = "snipe", "Snipe take profit"
 SIZING_TESTS = frozenset({"snipe_scale", "snipe_runner", "snipe_recovery", "loss_recovery"})
 FUNDED_TESTS = frozenset({
     *SIZING_TESTS, "snipe_trend", "snipe_edge_filter",
-    "late_trend_momentum", "late_trend_hedge", "late_trend_offer_band", "late_trend_risk_cap",
+    "late_trend_momentum", "late_trend_hedge", "late_trend_offer_band", "late_trend_risk_cap", "late_trend_loss_pause",
 })
 SNIPE_RECOVER = "Snipe cost recovery"
 SNIPE_REVERSAL, SNIPE_FAST_REVERSAL = "Snipe reversal", "Snipe high-velocity reversal"
@@ -2540,6 +2540,24 @@ class Engine:
             return max(0, streak.latest - max(streak.started, market["start"] + starts_after))
         return 0
 
+    def late_trend_loss_pause(self, mode, market, now):
+        """Use completed rounds only. Delayed settlements can arrive out of order."""
+        state = self.state(mode)
+        key = market_key(market)
+        cutoff = market["start"] - LATE_TREND_MINUTES * 60
+        rows = state["blotter"]
+        candidates = {row["slug"] for row in rows
+                      if cutoff <= row["time"] <= now and row.get("source") == LATE_TREND
+                      and row["key"] == key and row["slug"] not in state["positions"]}
+        if not candidates:
+            return False
+        # Include earlier partial exits when computing each round's net after fees.
+        totals = dict.fromkeys(candidates, D(0))
+        for row in rows:
+            if row.get("slug") in candidates and row.get("source") == LATE_TREND and row["time"] <= now:
+                totals[row["slug"]] += num(row["pnl"])
+        return any(net < 0 for net in totals.values())
+
     def late_trend_quote(self, market, book, side, spread, *, confidence, now=None, limit=None,
                          starts_after=DEFAULT_LATE_TREND_START, mode="live"):
         now = self.clock() if now is None else now
@@ -2576,6 +2594,9 @@ class Engine:
             raise TradeError(f"Estimated win chance must exceed {required:.2%} at the entry limit")
         if self.late_trend_stable_seconds(market, side, now, starts_after=starts_after, mode=mode) < LATE_TREND_STABLE_SECONDS:
             raise TradeError(f"Waiting for {LATE_TREND_STABLE_SECONDS} continuous seconds above the threshold")
+        if (mode is not None and self.strategy_test(mode, "late_trend_loss_pause")
+                and self.late_trend_loss_pause(mode, market, now)):
+            raise TradeError(f"Late Trend loss pause: skipping {market['asset']} this round after a net loss")
         return price
 
     def strategy_quote(self, market, book, side, spread, *, strategy):
@@ -2966,6 +2987,7 @@ class Engine:
             if risk:
                 order["late_trend_risk"] = {**risk, "budget": str(budget)}
             order["late_trend_offer_band"] = self.strategy_test(mode, "late_trend_offer_band")
+            order["late_trend_loss_pause"] = self.strategy_test(mode, "late_trend_loss_pause")
             order["late_trend_execution"] = {"displayed_depth": str(depth),
                                              "budget_quantity": str(requested)}
             if mode == "paper":

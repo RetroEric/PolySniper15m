@@ -61,6 +61,7 @@ def snapshot(engine):
                         "late_trend_momentum": engine.paper_late_trend_momentum(),
                         "late_trend_offer_band": engine.strategy_test(mode, "late_trend_offer_band"),
                         "late_trend_risk_cap": engine.strategy_test(mode, "late_trend_risk_cap"),
+                        "late_trend_loss_pause": engine.strategy_test(mode, "late_trend_loss_pause"),
                         "late_trend_cap_only": state.get("late_trend_cap_only", False),
                         "late_trend_hedge": state.get("late_trend_hedge", False),
                         "hypervisor_enabled": state.get("hypervisor_enabled", False),
