@@ -436,6 +436,12 @@ class Ledger:
         self.late_trend_timing = late_trend_timing.Model(self.conn)
         self.prices = hypervisor.PriceJournal(self.conn)
         self.conn.commit()
+        # Keep dashboard refreshes and settlement polls independent of settled history.
+        with self.conn:
+            self.conn.execute("BEGIN")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS alerts_recent ON alerts(ts DESC)")
+            self.conn.execute("""CREATE INDEX IF NOT EXISTS late_trend_pending
+                                 ON late_trend_rounds(next_poll, round_end) WHERE payout IS NULL""")
         self.data = {}
         for mode in ("paper", "live"):
             row = self.conn.execute("SELECT journal FROM ledger WHERE mode = ?", (mode,)).fetchone()

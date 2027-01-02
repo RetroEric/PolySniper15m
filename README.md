@@ -76,6 +76,8 @@ For headless operation, supply **both** `ROUNDLINE_KEY_ID` and `ROUNDLINE_SECRET
 
 The [systemd unit](scripts/polysniper15m.service) calls `run.sh` at boot and retries if the worker fails. Funded automation starts disarmed and Paper bots start paused.
 
+For a one-vCPU host, run one worker per ledger and build the frontend before startup. Each open terminal stream generates a snapshot every second. Start with one tab and check CPU, memory, readiness and maintenance age under representative Paper load before relying on the host for Funded execution. The first startup after upgrading builds SQLite indexes for recent alerts and pending Late Trend settlements, which can take extra time and disk space on large ledgers.
+
 On an existing deployment, first run `systemctl is-enabled polysniper15m.service` (or `roundline.service` for an installation using that name). Reuse the existing unit if present. Enable a disabled unit with `sudo systemctl enable <unit>` to start it at the next boot. Check `systemctl status <unit>` for the current process state.
 
 For a new service, adapt the template's user, `HOME`, `PATH`, checkout, data directory, and optional environment file to the host. Give the service user access to the checkout and instance data, install uv on its `PATH`, and build the frontend and set the login before starting the service. For an existing instance, carry over its credential configuration and any startup arguments, including proxy settings. Stop any foreground worker using the same ledger before the service starts.

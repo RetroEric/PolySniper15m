@@ -9631,3 +9631,26 @@ def test_loss_recovery_waits_for_missing_funded_entry_in_prior_round(rig):
         assert D(live["orders"][sdk.sent[0]]["loss_recovery"]["budget"]) == D("1.50")
 
     asyncio.run(workflow())
+
+
+def test_history_indexes_upgrade_existing_ledger(tmp_path):
+    path = tmp_path / "history.sqlite"
+    old = Ledger(path)
+    old.conn.execute("DROP INDEX alerts_recent")
+    old.conn.execute("DROP INDEX late_trend_pending")
+    old.import_alerts([{"id": str(i), "timestamp": i} for i in range(105)])
+    for i in range(8):
+        old.late_trend.save(str(i), i, 1, {})
+    old.late_trend.settle("0", 1)
+    old.late_trend.tried("1", 5)
+    old.conn.close()
+
+    for _ in range(2):
+        ledger = Ledger(path)
+        assert [a["timestamp"] for a in ledger.alerts()] == list(range(104, 4, -1))
+        assert ledger.late_trend.due(6) == ["2", "3", "4", "5"]
+        assert ledger.conn.execute("SELECT count(*) FROM alerts").fetchone()[0] == 105
+        assert len(list(ledger.late_trend.rows())) == 8
+        indexes = {row[0] for row in ledger.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert {"alerts_recent", "late_trend_pending"} <= indexes
+        ledger.conn.close()
