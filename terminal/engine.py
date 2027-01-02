@@ -12,7 +12,7 @@ import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_EVEN, Decimal
 from itertools import pairwise
 from pathlib import Path
@@ -135,17 +135,31 @@ def et_date(timestamp):
     return datetime.fromtimestamp(timestamp, ET).date()
 
 
-def rolling_drawdowns(recent, now):
-    """Calculate both current drawdowns from the last 72 hours of realized exits."""
+def et_day_bounds(today):
+    # New York midnights can be 23 or 25 hours apart.
+    start = datetime.combine(today, datetime.min.time(), ET)
+    return start.timestamp(), (start + timedelta(days=1)).timestamp()
+
+
+def realized_drawdowns(recent, now, midnight):
+    """Calculate today's net and drawdown alongside the elapsed-hour windows."""
     # Reconciliation can append older exits. Preserve journal order for equal timestamps.
     recent.sort(key=lambda item: item[0])
-    day = three_days = D(0)
+    daily = peak = rolling_24h = rolling_72h = D(0)
+    cutoff = now - 86400
     for stamp, pnl in recent:
+        if stamp >= midnight:
+            daily += pnl
+            peak = max(peak, daily)
+        # Preserve the calendar day's recorded exits if the clock moves back.
+        # Elapsed windows always end at the current instant.
+        if stamp > now:
+            continue
         # Gains reduce the decline to zero at a new peak, never below it.
-        three_days = max(D(0), three_days - pnl)
-        if stamp > now - 86400:
-            day = max(D(0), day - pnl)
-    return {"24h": day, "72h": three_days}
+        rolling_72h = max(D(0), rolling_72h - pnl)
+        if stamp > cutoff:
+            rolling_24h = max(D(0), rolling_24h - pnl)
+    return daily, peak - daily, {"24h": rolling_24h, "72h": rolling_72h}
 
 
 def snipe_trim_size(position, market):
@@ -1283,9 +1297,10 @@ class Engine:
         marks = [self.mark(p) for p in positions]
         pending = any(mark is None for mark in marks)
         rows = state["blotter"]
-        pnl = daily = daily_peak = reported_day = D(0)
+        pnl = reported_day = D(0)
         now = self.clock()
         today = et_date(now)
+        midnight, tomorrow = et_day_bounds(today)
         recent = []
         cutoff = now - 72 * 3600
         reset = state.get("daily_pnl_reset")
@@ -1297,13 +1312,13 @@ class Engine:
         for index, row in enumerate(rows):
             trade_pnl = num(row["pnl"])
             pnl += trade_pnl
-            if cutoff < row["time"] <= now:
-                recent.append((row["time"], trade_pnl))
-            if et_date(row["time"]) == today:
-                daily += trade_pnl
-                daily_peak = max(daily_peak, daily)
-                if index >= report_from:
+            stamp = row["time"]
+            if cutoff < stamp < tomorrow:
+                recent.append((stamp, trade_pnl))
+                # Display resets follow journal insertion order, even for late settlements.
+                if index >= report_from and stamp >= midnight:
                     reported_day += trade_pnl
+        daily, drawdown, declines = realized_drawdowns(recent, now, midnight)
         # Value unavailable open positions at zero for the entry risk check.
         loss_check = daily + sum((min(D(0), (mark or D(0)) - num(p["basis"]))
                                   for p, mark in zip(positions, marks)), D(0))
@@ -1316,7 +1331,6 @@ class Engine:
         waiting = percent is not None and base is None
         if percent is not None:
             loss_limit = min(ceiling, floor_step((base or D(0)) * num(percent) / 100, CENT))
-        drawdown = daily_peak - daily
         # Await today's first balance without terminating an overnight session.
         reached = not waiting and (loss_check <= -loss_limit or (percent is not None and drawdown >= loss_limit))
         # Reserve the full downside of every holding and working buy once.
@@ -1329,7 +1343,7 @@ class Engine:
         reason = "Daily loss limit reached" if reached else None
         rolling = {}
         limits = state.get("rolling_limits", {})
-        for name, decline in rolling_drawdowns(recent, now).items():
+        for name, decline in declines.items():
             cap = limits.get(name)
             left = None
             if cap is not None:
@@ -2712,11 +2726,13 @@ class Engine:
                 "budget": str(budget), "target": str(target)}
 
     def snipe_recovery_deficit(self, key, mode="paper"):
-        today = et_date(self.clock())
+        midnight, tomorrow = et_day_bounds(et_date(self.clock()))
+        exits = [row for row in self.state(mode)["blotter"]
+                 if row.get("source") == SNIPE and row.get("key") == key and midnight <= row["time"] < tomorrow]
+        exits.sort(key=lambda row: row["time"])
         deficit = D(0)
-        for row in self.state(mode)["blotter"]:
-            if row.get("source") == SNIPE and row.get("key") == key and et_date(row["time"]) == today:
-                deficit = max(D(0), deficit - num(row["pnl"]))
+        for row in exits:
+            deficit = max(D(0), deficit - num(row["pnl"]))
         return deficit
 
     def snipe_recovery_budget(self, market, cap, price, exits, mode="paper"):

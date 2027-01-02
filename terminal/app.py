@@ -381,6 +381,27 @@ def jarvis_watch(market, history, book, now):
             "short": short, "long": long}
 
 
+def blotter_stats(state):
+    rows = state["blotter"]
+    # Only the win rate resets. Fees and strategy totals always cover the full journal.
+    win_from = slice(state.get("win_rate_reset_index", 0), None).indices(len(rows))[0]
+    wins = 0
+    fees = D(0)
+    groups = {}
+    for index, row in enumerate(rows):
+        pnl = num(row["pnl"])
+        fees += num(row["fees"])
+        if index >= win_from and pnl > 0:
+            wins += 1
+        ident = (row["key"], row["source"])
+        if ident not in groups:
+            groups[ident] = {"key": row["key"], "source": row["source"], "count": 0, "pnl": D(0)}
+        group = groups[ident]
+        group["count"] += 1
+        group["pnl"] += pnl
+    return {"count": len(rows) - win_from, "wins": wins, "fees": fees, "groups": list(groups.values())}
+
+
 def snapshot(engine, mode, key):
     state = engine.state(mode)
     now = engine.clock()
@@ -397,20 +418,12 @@ def snapshot(engine, mode, key):
     for side in ("UP", "DOWN"):
         depth[side] = {action: levels_for(book, side, action)[:8] if book else []
                        for action in ("buy", "sell")}
-    rows = state["blotter"]
-    groups = {}
-    for row in rows:
-        ident = (row["key"], row["source"])
-        group = groups.setdefault(ident, {"key": row["key"], "source": row["source"], "count": 0, "pnl": D(0)})
-        group["count"] += 1
-        group["pnl"] += num(row["pnl"])
     active_order_slugs = {order["slug"] for order in engine.active_orders(mode)}
     positions = [{**p, "exits": engine.position_exits(p), "mark": engine.mark(p), "pending": now >= p["end"],
                   "settlement": engine.position_settlement(mode, p, now=now, has_active_order=p["slug"] in active_order_slugs),
                   "volatility": engine.volatility_status(mode, p),
                   "exit_bid": engine.position_exit_bid(p) if p["key"] in RETIRED_MARKET_KEYS else None} for p in state["positions"].values()
                  if not (p.get("hidden_pending") and now >= p["end"])]
-    win_rows = rows[state.get("win_rate_reset_index", 0):]
     metrics = engine.metrics(mode)
     research = mode == "paper" and key == late_trend.MARKET
     fresh = bool(book and profile_open(market, now) and usable_book(book, now))
@@ -453,10 +466,8 @@ def snapshot(engine, mode, key):
         "volatility_settings": engine.volatility_settings[mode].model_dump(),
         "orders": sorted(state["orders"].values(), key=lambda o: (o["state"] == "uncertain", o["created"]),
                          reverse=True)[:80],
-        "blotter": rows[-100:][::-1], "events": state["events"][-80:][::-1],
-        "stats": {**metrics, "count": len(win_rows), "wins": sum(num(row["pnl"]) > 0 for row in win_rows),
-                  "fees": sum((num(row["fees"]) for row in rows), D(0)), "groups": list(groups.values()),
-                  "started": state["started"]},
+        "blotter": state["blotter"][-100:][::-1], "events": state["events"][-80:][::-1],
+        "stats": {**metrics, **blotter_stats(state), "started": state["started"]},
         "signals": [signals[key, name] for name in names
                     if (key, name) in signals and signals[key, name]["slug"] == slug],
         "funded_schedule_preset": preset, "funded_schedule_review": review_times,

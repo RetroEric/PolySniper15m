@@ -889,6 +889,56 @@ def test_rolling_limits_api_legacy_journal_mode_isolation_and_explicit_clear(rig
         restored.ledger.conn.close()
 
 
+def test_late_settlement_restores_daily_peak_and_stops_funded_session(rig, tmp_path):
+    engine, sdk, now = rig
+    state = engine.state("live")
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_daily_loss_limit("live", D(10), percent=D(8))  # $6 on $75 buying power
+        await arm_auto(engine)
+        state["blotter"].append(dict(time=now[0], pnl="-6"))
+        engine.reset_funded_daily_pnl()
+        # A recovered entry settles at its original round end, before the recorded loss.
+        state["positions"]["older"] = dict(key="BTC-15", side="UP", source="snipe",
+                                           qty="10", basis="2", entry_gross="2")
+        engine.dispose("live", "older", D(10), D(10), D(0), "Settlement", closed_at=now[0] - 60)
+        stats = engine.metrics("live")
+        assert stats["daily_drawdown"] == stats["rolling_risk"]["24h"]["drawdown"] == 6
+        assert stats["day"] == 8 and stats["realized"] == stats["loss_check"] == 2
+        assert stats["risk_remaining"] == 0 and stats["daily_loss_reached"]
+        assert [row["pnl"] for row in state["blotter"]] == ["-6", "8"]
+        await engine.evaluate_funded()
+        assert engine.automation is None and engine.automation_reason == "Daily loss limit reached"
+        assert not sdk.sent
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        stats = restored.metrics("live")
+        assert stats["daily_drawdown"] == 6 and stats["day"] == 8
+    finally:
+        restored.ledger.conn.close()
+
+
+@pytest.mark.parametrize("midnight, hours", [
+    ("2026-03-08T00:00:00-05:00", 23),
+    ("2026-11-01T00:00:00-04:00", 25),
+])
+def test_daily_drawdown_uses_et_midnight_and_stable_exit_order(rig, midnight, hours):
+    engine, _, now = rig
+    start = datetime.fromisoformat(midnight).timestamp()
+    now[0] = start + hours * 3600 - 1
+    state = engine.state("paper")
+    state["blotter"] = [dict(time=stamp, pnl=pnl, key="BTC-15", source="snipe") for stamp, pnl in (
+        (start - 1, "-20"), (now[0], "1"), (now[0], "-6"), (start, "8"))]
+    stats = engine.metrics("paper")
+    assert stats["daily_drawdown"] == engine.snipe_recovery_deficit("BTC-15") == 6
+    assert stats["day"] == 3 and stats["daily_risk_remaining"] == 4
+    now[0] += 1
+    assert engine.metrics("paper")["daily_drawdown"] == engine.snipe_recovery_deficit("BTC-15") == 0
+
+
 def test_rolling_drawdown_uses_exit_times_and_survives_midnight_and_display_reset(rig):
     engine, _, now = rig
     # Midnight in New York, after the 25-hour day at the end of daylight saving.
@@ -3550,6 +3600,31 @@ def test_edit_funded_limits_and_refresh_balance_without_arming(rig, tmp_path):
             restored.ledger.conn.close()
 
     asyncio.run(workflow())
+
+
+def test_snapshot_win_reset_keeps_full_fees_and_strategy_totals(rig):
+    engine, _, now = rig
+    state = engine.state("paper")
+    state["blotter"] = [
+        dict(time=now[0] - age, key=key, source=source, pnl=pnl, fees=".01")
+        for age, key, source, pnl in (
+            (2, "BTC-15", "manual", "4"),
+            (0, "BTC-15", "manual", "-2"),
+            (1, "ETH-15", "manual", "0"),
+            (3, "BTC-15", "snipe", ".35"),
+        )
+    ]
+    state["win_rate_reset_index"] = 1
+    result = snapshot(engine, "paper", "BTC-15")
+    stats = result["stats"]
+    assert stats["count"] == 3 and stats["wins"] == 1
+    assert stats["fees"] == D(".04") and stats["realized"] == D("2.35")
+    assert stats["groups"] == [
+        dict(key="BTC-15", source="manual", count=2, pnl=D(2)),
+        dict(key="ETH-15", source="manual", count=1, pnl=D(0)),
+        dict(key="BTC-15", source="snipe", count=1, pnl=D(".35")),
+    ]
+    assert result["blotter"] == state["blotter"][::-1]
 
 
 def test_display_resets_preserve_positions_and_trade_history(rig, tmp_path):
