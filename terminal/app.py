@@ -306,7 +306,9 @@ class FundedAutomationUpdate(FundedAutomationSettings):
                     "tests", "knn_margin", "schedule", "off_hours"}
         if "late_trend" in self.strategies:
             required.update({"late_trend_percent", "late_trend_rug_test", "late_trend_slow_reversal",
-                             "late_trend_dynamic_sizing", "late_trend_edge_filter", "late_trend_start_auto"})
+                             "late_trend_dynamic_sizing", "late_trend_edge_filter"})
+            if self.late_trend_start_auto is None:
+                raise ValueError("Choose automatic or manual Late Trend timing")
             if not self.late_trend_start_auto and self.late_trend_start_after is None:
                 raise ValueError("Include the manual Late Trend start time")
         if not required <= self.model_fields_set:

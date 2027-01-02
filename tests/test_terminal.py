@@ -3491,6 +3491,14 @@ def test_funded_update_keeps_session_and_rejects_stale_edits(rig, tmp_path):
                         tests=[], knn_margin=None, schedule=None, off_hours=None)
             assert (await client.post(path, json=body)).status_code == 403
             assert (await client.post(path, headers=headers, json=body | {"revision": None})).status_code == 422
+            late = body | dict(strategies=["late_trend"], late_trend_percent="4",
+                               late_trend_rug_test=True, late_trend_slow_reversal=True,
+                               late_trend_dynamic_sizing=True, late_trend_edge_filter=False,
+                               late_trend_start_after=480)
+            for invalid in (late, late | {"late_trend_start_auto": None},
+                            late | {"late_trend_start_auto": False, "late_trend_start_after": None}):
+                assert (await client.post(path, headers=headers, json=invalid)).status_code == 422
+                assert engine.automation is original
             now[0] += 70
             assert (await client.post(path, headers=headers, json=body | {"duration_minutes": 1})).status_code == 409
             assert engine.automation is original
@@ -3510,6 +3518,16 @@ def test_funded_update_keeps_session_and_rejects_stale_edits(rig, tmp_path):
             assert (await client.post(path, headers=headers, json=body | {"max_orders": 1})).status_code == 409
             result = await client.post(path, headers=headers, json=body | {"max_orders": None, "duration_minutes": None})
             assert result.json()["attempts"] == 1 and result.json()["expires"] is None
+            for automatic in (False, True):
+                late.update(revision=result.json()["revision"], late_trend_start_auto=automatic)
+                if automatic:
+                    late.pop("late_trend_start_after")
+                result = await client.post(path, headers=headers, json=late)
+                assert result.status_code == 200, result.text
+                assert result.json()["late_trend_start_auto"] is automatic
+                assert engine.late_trend_manual_start("live") == 480
+                assert result.json()["late_trend_start_after"] == engine.late_trend_start_after("live")
+                assert engine.automation.id == original.id and result.json()["attempts"] == 1
             engine.stop_funded_automation("Operator stop")
             body["revision"] = result.json()["revision"]
             assert (await client.post(path, headers=headers, json=body)).status_code == 409
