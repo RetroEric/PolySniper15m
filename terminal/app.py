@@ -114,6 +114,7 @@ Key = Literal["BTC-15", "ETH-15"]
 FundedStrategyName = Literal["late_trend", "snipe"]
 StrategyName = Literal[FundedStrategyName, "scalp", "range_scalp"]
 BalancePercent = Annotated[Decimal, Field(ge=Decimal(".01"), le=Decimal(100), decimal_places=2)]
+LossLimit = Annotated[Decimal, Field(ge=Decimal(".01"), max_digits=12, decimal_places=2)]
 LateTrendStartTime = Annotated[int, Field(strict=True, ge=0, le=MAX_LATE_TREND_START)]
 Probability = Annotated[Decimal, Field(gt=0, lt=1, max_digits=6, decimal_places=4)]
 VenueId = Annotated[str, Field(min_length=1, max_length=150, pattern=r"^[a-zA-Z0-9_.:-]+$")]
@@ -183,8 +184,10 @@ class Gate(Strict):
 
 class DailyLossLimit(Strict):
     mode: Mode
-    amount: Decimal = Field(ge=Decimal(".01"), max_digits=12, decimal_places=2)
+    amount: LossLimit
     percent: BalancePercent | None = None
+    rolling_24h: LossLimit | None = None
+    rolling_72h: LossLimit | None = None
 
 
 class TradeLimits(Strict):
@@ -1099,9 +1102,11 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
     @app.post("/api/daily-loss-limit")
     async def daily_loss_limit(body: DailyLossLimit, engine: E):
         async with mutate(engine):
-            # Older clients only send the dollar ceiling. Explicit null removes the percentage.
+            # Older clients omit optional limits. Only an explicit null removes one.
             percent = body.percent if "percent" in body.model_fields_set else engine.state(body.mode).get("daily_loss_percent")
-            engine.set_daily_loss_limit(body.mode, body.amount, percent=percent)
+            rolling = {name: getattr(body, f"rolling_{name}") for name in ("24h", "72h")
+                       if f"rolling_{name}" in body.model_fields_set}
+            engine.set_daily_loss_limit(body.mode, body.amount, percent=percent, rolling=rolling)
         return {"ok": True}
 
     @app.post("/api/paper-equity")

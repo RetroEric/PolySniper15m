@@ -156,6 +156,9 @@ def test_paper_status_uses_only_simulation_and_respects_schedule_and_pauses(tmp_
         assert read()["gate"] == "Daily risk budget exhausted"
         assert read()["rounds"][0]["status"] == "Monitoring"
         del journal["daily_loss_limit"]
+        journal["rolling_limits"] = {"24h": "2.29"}
+        assert read()["gate"] == "24h risk budget exhausted"
+        del journal["rolling_limits"]
         engine.markets["current"]["start"] = NOW - 300
         assert read()["rounds"][0]["detail"] == "Scans from 8:00 elapsed"
         engine.markets["current"]["start"] = NOW - 630

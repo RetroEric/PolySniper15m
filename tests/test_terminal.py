@@ -846,6 +846,151 @@ def test_daily_loss_limit_api_persists_by_mode_and_rechecks_buy_approvals(rig, t
     asyncio.run(workflow())
 
 
+def test_rolling_limits_api_legacy_journal_mode_isolation_and_explicit_clear(rig, tmp_path):
+    engine, sdk, now = rig
+    paper = engine.state("paper")
+    paper["blotter"].append(dict(time=now[0] - 90000, pnl="-4", key="ETH-15", source="manual", fees="0"))
+    engine.ledger.save("paper")
+    app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client):
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+
+            async def save(**changes):
+                return await client.post("/api/daily-loss-limit", headers=headers,
+                                         json={"mode": "paper", "amount": "10", **changes})
+
+            initial = (await client.get("/api/state")).json()["stats"]
+            assert D(initial["risk_remaining"]) == 10 and initial["risk_window"] == "daily"
+            assert initial["rolling_risk"]["72h"]["limit"] is None
+            for invalid in ("0", "-1", "2.001", "NaN", "Infinity", "10000000000"):
+                assert (await save(rolling_24h="1", rolling_72h=invalid)).status_code == 422
+            assert "rolling_limits" not in paper
+            assert (await save(percent="5", rolling_24h="3", rolling_72h="6")).status_code == 200
+            assert (await save(amount="9")).status_code == 200
+            stats = (await client.get("/api/state")).json()["stats"]
+            assert D(stats["daily_risk_remaining"]) == 5 and D(stats["risk_remaining"]) == 2
+            assert stats["risk_window"] == "72h" and D(stats["rolling_risk"]["24h"]["limit"]) == 3
+            assert (await save(rolling_72h=None)).status_code == 200
+
+    asyncio.run(workflow())
+    restored = Engine(Ledger(tmp_path / "engine.sqlite"), sdk, clock=lambda: now[0])
+    try:
+        stats = restored.metrics("paper")
+        assert stats["rolling_risk"]["72h"] == {"drawdown": D(4), "limit": None, "remaining": None}
+        assert stats["risk_window"] == "24h" and stats["risk_remaining"] == 3
+        assert restored.metrics("live")["risk_remaining"] == 10 and not restored.live_armed
+        assert restored.state("paper")["blotter"] == paper["blotter"]
+    finally:
+        restored.ledger.conn.close()
+
+
+def test_rolling_drawdown_uses_exit_times_and_survives_midnight_and_display_reset(rig):
+    engine, _, now = rig
+    # Midnight in New York, after the 25-hour day at the end of daylight saving.
+    midnight = int(datetime.fromisoformat("2026-11-02T00:00:00-05:00").timestamp())
+    now[0] = midnight - 1
+    state = engine.state("live")
+    state["blotter"] = [{"time": midnight - age, "pnl": pnl} for age, pnl in (
+        (72 * 3600, "-15"), (86400, "-3"), (10, "-4"), (3, "1"), (12, "2"))]
+    engine.set_daily_loss_limit("live", D(20), rolling={"24h": D(8), "72h": D(8)})
+    assert engine.metrics("live")["rolling_risk"]["24h"]["drawdown"] == 4
+    now[0] = midnight
+    engine.reset_funded_daily_pnl()
+    stats = engine.metrics("live")
+    assert stats["day"] == 0 and stats["daily_risk_remaining"] == 20
+    assert stats["rolling_risk"]["24h"]["drawdown"] == 3
+    assert stats["rolling_risk"]["72h"]["drawdown"] == 4
+    assert stats["risk_remaining"] == 4
+    now[0] += 86400
+    assert engine.metrics("live")["rolling_risk"]["24h"]["drawdown"] == 0
+    assert engine.metrics("live")["risk_remaining"] == 4
+    now[0] += 2 * 86400
+    assert engine.metrics("live")["risk_remaining"] == 8
+
+
+def test_rolling_budget_counts_unresolved_exposure_and_fees_once_before_sizing(rig):
+    engine, _, now = rig
+    state = engine.state("paper")
+    state["late_trend_risk_cap"] = True
+    state["blotter"] = [dict(time=now[0] - 90000, pnl="-2.001")]
+    state["positions"]["old"] = dict(slug="old", end=now[0] - 1, basis="1.25", hidden_pending=True)
+    state["orders"]["buy"] = dict(slug="other", action="buy", qty="5", filled="2", limit=".66",
+                                  state="uncertain", lookup_missing=True)
+    engine.set_daily_loss_limit("paper", D(20), rolling={"72h": D(8)})
+    stats = engine.metrics("paper")
+    assert stats["risk_headroom"] == 8 - D("2.001") - D("1.25") - reserve(D(3), D(".66"))
+    assert stats["risk_remaining"] == stats["snipe_risk_remaining"] == D("2.70")
+    assert stats["late_trend_buy_cap"] == D(".27")
+    assert stats["loss_limit_reason"] is None
+    with pytest.raises(TradeError, match="remaining 72h risk budget"):
+        engine.draft(order_payload())
+
+
+def test_rolling_limit_blocks_pending_approval_but_permits_exits(rig):
+    engine, _, now = rig
+
+    async def workflow():
+        preview = await engine.preview(order_payload())
+        engine.state("paper")["blotter"].append(dict(time=now[0] - 90000, pnl="-3"))
+        engine.set_daily_loss_limit("paper", D(10), rolling={"72h": D(3)})
+        with pytest.raises(TradeError, match="72h rolling drawdown limit reached"):
+            await engine.confirm(preview["token"])
+        engine.set_daily_loss_limit("paper", D(10), rolling={"72h": D(6)})
+        assert (await accept(engine, order_payload()))["state"] == "filled"
+        engine.set_daily_loss_limit("paper", D(10), rolling={"72h": D(3)})
+        assert (await accept(engine, order_payload(action="sell")))["state"] == "filled"
+
+    asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("excess", [D(0), D(".0001")])
+def test_funded_dispatch_rechecks_exact_rolling_reserve_after_late_settlement(rig, excess):
+    engine, sdk, now = rig
+    place = sdk.place
+
+    async def delayed(order, *, before_send):
+        cost = reserve(D(order["qty"]), D(order["limit"]))
+        engine.state("live")["blotter"].append(dict(time=now[0] - 90000, pnl=str(cost - 3 - excess)))
+        return await place(order, before_send=before_send)
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_daily_loss_limit("live", D(10), rolling={"72h": D(3)})
+        sdk.place = delayed
+        order = await manual_accept(engine, mode="live", kind="limit", limit=".45")
+        if excess:
+            assert not sdk.sent and "remaining 72h risk budget" in order["message"]
+            assert engine.metrics("live")["reserved"] == 0
+        else:
+            assert sdk.sent == [order["id"]] and engine.metrics("live")["risk_headroom"] == 0
+
+    asyncio.run(workflow())
+
+
+def test_rolling_loss_stops_funded_session_and_never_rearms_it(rig):
+    engine, sdk, now = rig
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        engine.set_daily_loss_limit("live", D(10), rolling={"72h": D(3)})
+        await arm_auto(engine, duration_minutes=None, max_orders=None)
+        engine.state("live")["blotter"].append(dict(time=now[0] - 90000, pnl="-3"))
+        await engine.evaluate_funded()
+        assert engine.automation is None and engine.automation_reason == "72h rolling drawdown limit reached"
+        with pytest.raises(TradeError, match="72h rolling"):
+            await arm_auto(engine)
+        now[0] += 72 * 3600
+        await engine.evaluate_funded()
+        assert engine.metrics("live")["risk_remaining"] == 3 and engine.automation is None and not sdk.sent
+
+    asyncio.run(workflow())
+
+
 def test_daily_percentage_api_keeps_separate_dollar_ceiling_and_legacy_clients(rig, tmp_path):
     engine, _, _ = rig
     app = create_app(tmp_path / "web.sqlite", supplied_engine=engine)
@@ -5221,7 +5366,7 @@ def test_late_trend_risk_cap_respects_smaller_budget_and_working_reservations(ri
     assert D(risk["budget"]) == D(risk["before_cap"]) == D(".49")
 
 
-@pytest.mark.parametrize("stage", ["unchanged", "preview", "dispatch"])
+@pytest.mark.parametrize("stage", ["unchanged", "preview", "dispatch", "rolling_dispatch"])
 @pytest.mark.parametrize("recovery", [False, True])
 def test_funded_late_trend_risk_cap_rechecks_without_self_reservation(rig, stage, recovery):
     engine, sdk, now = rig
@@ -5237,6 +5382,8 @@ def test_funded_late_trend_risk_cap_rechecks_without_self_reservation(rig, stage
     async def delayed(order, *, before_send):
         if stage == "dispatch":
             live["daily_loss_limit"] = "8"
+        elif stage == "rolling_dispatch":
+            live["rolling_limits"] = {"24h": "8"}
         return await place(order, before_send=before_send)
 
     async def workflow():
@@ -5257,7 +5404,7 @@ def test_funded_late_trend_risk_cap_rechecks_without_self_reservation(rig, stage
             assert D(order["late_trend_percent"]) == 10
             assert D(risk["cap"]) == 1 and D(risk["before_cap"]) == 3
             assert D(risk["budget"]) == D(order["decision"]["budget"]) == (D(".50") if recovery else 1)
-            if stage == "dispatch":
+            if stage in ("dispatch", "rolling_dispatch"):
                 assert order["dispatch_block"] == "local_check" and not engine.metrics("live")["reserved"]
                 assert ("recovery budget" if recovery else "10%") in order["message"]
 
@@ -7986,7 +8133,7 @@ def test_manual_desk_rechecks_exact_reserve_after_preview(rig, excess):
     asyncio.run(workflow())
 
 
-@pytest.mark.parametrize("limit", ["daily", "per_buy"])
+@pytest.mark.parametrize("limit", ["daily", "per_buy", "rolling"])
 def test_paper_partial_buy_rechecks_full_commitment_before_next_fill(rig, limit):
     engine, _, now = rig
 
@@ -8001,6 +8148,8 @@ def test_paper_partial_buy_rechecks_full_commitment_before_next_fill(rig, limit)
         assert totals["reserved"] < D("1.75") < totals["daily_risk_committed"] <= 2
         if limit == "daily":
             engine.set_daily_loss_limit("paper", D("1.75"))
+        elif limit == "rolling":
+            engine.set_daily_loss_limit("paper", D(2), rolling={"24h": D("1.75")})
         else:
             engine.set_trade_limits("paper", D("1.75"))
         now[0] += 1
@@ -8013,7 +8162,7 @@ def test_paper_partial_buy_rechecks_full_commitment_before_next_fill(rig, limit)
     asyncio.run(workflow())
 
 
-@pytest.mark.parametrize("limit", ["daily", "per_buy", "allocation", "exposure_limit"])
+@pytest.mark.parametrize("limit", ["daily", "per_buy", "allocation", "exposure_limit", "rolling"])
 def test_funded_resting_buy_keeps_reserve_until_limit_cancellation_confirmed(rig, limit):
     engine, sdk, _ = rig
 
@@ -8027,6 +8176,8 @@ def test_funded_resting_buy_keeps_reserve_until_limit_cancellation_confirmed(rig
         assert not sdk.canceled
         if limit == "daily":
             engine.set_daily_loss_limit("live", D("1.90"))
+        elif limit == "rolling":
+            engine.set_daily_loss_limit("live", D(2), rolling={"72h": D("1.90")})
         else:
             engine.set_trade_limits("live", **({"per_buy": D(2)} | {limit: D("1.90")}))
         await engine.cancel_paused_funded_entries()

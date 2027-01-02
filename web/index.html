@@ -252,7 +252,7 @@
             <div id="paper-late-trend-sizing-control" class="signal-settings" hidden><label for="paper-late-trend-dynamic-sizing">Late Trend dynamic sizing</label><input id="paper-late-trend-dynamic-sizing" type="checkbox" aria-describedby="paper-late-trend-sizing-help"></div>
             <p id="paper-late-trend-sizing-help" class="signal-settings" hidden>Eligible orders use about half the budget just above the current win-chance threshold, increasing to full size at 95%.</p>
             <div id="paper-late-trend-risk-cap-control" class="signal-settings" hidden><label for="paper-late-trend-risk-cap">Late Trend 10% risk cap</label><input id="paper-late-trend-risk-cap" type="checkbox" aria-describedby="paper-late-trend-risk-cap-help"></div>
-            <p id="paper-late-trend-risk-cap-help" class="signal-settings" hidden>Limit each BTC or ETH buy, including the fee reserve, to 10% of remaining daily risk. With $6 left, each new buy can use up to $0.60. Smaller trades can reduce both gains and losses.</p>
+            <p id="paper-late-trend-risk-cap-help" class="signal-settings" hidden>Limit each BTC or ETH buy, including the fee reserve, to 10% of the smallest remaining risk budget. With $6 left, each new buy can use up to $0.60. Smaller trades can reduce both gains and losses.</p>
             <div id="paper-late-trend-test-control" class="signal-settings" hidden><label for="paper-late-trend-test">Late Trend early-entry test</label><input id="paper-late-trend-test" type="checkbox" aria-describedby="paper-late-trend-test-help"></div>
             <p id="paper-late-trend-test-help" class="signal-settings" hidden>Strong trends can enter from 7:00 remaining. Buys must be below 98¢.</p>
             <div id="paper-late-trend-rug-control" class="signal-settings" hidden><label for="paper-late-trend-rug-test">Late Trend rug cash-out test</label><input id="paper-late-trend-rug-test" type="checkbox" aria-describedby="paper-late-trend-rug-help"></div>
@@ -348,9 +348,9 @@
         <p id="trade-limits-message" class="small muted" role="status"></p>
       </form>
       <form id="daily-loss-form" aria-labelledby="daily-loss-label">
-        <b id="daily-loss-label">Paper daily loss limit</b>
+        <b id="daily-loss-label">Paper loss limits</b>
         <div class="form-grid daily-loss-controls">
-          <label for="daily-loss-limit"><span>Dollar ceiling</span>
+          <label for="daily-loss-limit"><span>Daily ceiling</span>
             <div class="field"><i>$</i><input id="daily-loss-limit" type="number" min=".01" step=".01" required aria-describedby="daily-loss-help"></div>
           </label>
           <label id="daily-percent-field" for="daily-loss-percent" hidden><span>Optional daily cap</span>
@@ -358,10 +358,21 @@
           </label>
         </div>
         <p id="daily-percent-help" class="small muted" hidden></p>
-        <button id="save-daily-loss" type="submit" class="secondary" disabled>Save limit</button>
+        <div id="rolling-controls" class="form-grid daily-loss-controls" hidden>
+          <label for="rolling-24h"><span>Rolling 24h limit</span>
+            <div class="field"><i>$</i><input id="rolling-24h" type="number" min=".01" step=".01" placeholder="Off" aria-describedby="rolling-help rolling-detail-24h"></div>
+          </label>
+          <label for="rolling-72h"><span>Rolling 72h limit</span>
+            <div class="field"><i>$</i><input id="rolling-72h" type="number" min=".01" step=".01" placeholder="Off" aria-describedby="rolling-help rolling-detail-72h"></div>
+          </label>
+        </div>
+        <p id="rolling-help" class="small muted" hidden>Rolling limits continue past midnight. Each counts the drop from its realized profit peak, open costs and pending buys. Reaching a limit in realized losses stops Funded automation until you start a new session. Leave blank to disable.</p>
+        <button id="save-daily-loss" type="submit" class="secondary" disabled>Save limits</button>
         <p id="settings-risk" class="small" hidden></p>
         <p id="daily-limit-detail" class="small muted" hidden></p>
-        <p id="daily-loss-help" class="small muted">Every buy must fit after fees. Losses from today’s profit peak count until midnight ET. Open positions and pending buys carry over. Exits stay available.</p>
+        <p id="rolling-detail-24h" class="small muted" hidden></p>
+        <p id="rolling-detail-72h" class="small muted" hidden></p>
+        <p id="daily-loss-help" class="small muted">Every buy must fit all limits after fees. Losses from today’s profit peak count until midnight ET. Open positions and pending buys carry over. Exits stay available.</p>
         <p id="daily-loss-message" role="status"></p>
       </form>
       <p class="small muted">Display controls apply to the selected Paper or Funded mode. Clearing pending positions hides expired positions only. Their records and risk checks remain active.</p>
@@ -468,7 +479,7 @@
           <label id="automation-late-trend-edge-control" class="automation-consent" hidden><input id="automation-late-trend-edge" type="checkbox" disabled> Require at least 1¢ of estimated after-fee edge on BTC 15m (experimental)</label>
           <label id="automation-late-trend-rug-control" class="automation-consent" hidden><input id="automation-late-trend-rug-test" type="checkbox" checked disabled> Automatic rug cash-out on new Late Trend positions</label>
         </div>
-        <p class="small muted">The <span id="automation-exposure-cap"></span> exposure cap and <span id="automation-daily-loss"></span> daily loss limit apply. Change the per-buy ceiling in Settings.</p>
+        <p class="small muted">The <span id="automation-exposure-cap"></span> exposure cap and <span id="automation-daily-loss"></span> daily loss limit apply. <span id="automation-rolling"></span>Change limits in Settings.</p>
         <label class="automation-consent"><input id="automation-consent" type="checkbox" required> I authorize real-money entries without reviewing each order during this session.</label>
         <p id="automation-error" class="small down-text" role="status"></p>
       </div>

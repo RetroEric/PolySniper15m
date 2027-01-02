@@ -73,6 +73,7 @@ def diagnostic(sample):
         row = select(data, "halted positions active_orders uncertain_orders closed_trades wins per_buy_limit exposure_limit")
         row["metrics"] = select(data["metrics"], "realized day exposure reserved daily_loss_limit daily_loss_reached "
                                 "daily_loss_ceiling daily_loss_percent daily_drawdown "
+                                "rolling_risk risk_remaining risk_window loss_limit_reason "
                                 "daily_risk_committed daily_risk_remaining snipe_risk_remaining late_trend_buy_cap")
         if "settings" in data:
             row["settings"] = select(data["settings"], SETTINGS)

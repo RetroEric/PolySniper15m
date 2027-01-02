@@ -110,6 +110,7 @@ def test_context_export_from_existing_ledger(tmp_path):
     paper["late_trend_cap_only"] = True
     paper["late_trend_risk_cap"] = True
     paper["daily_loss_percent"] = "3"
+    paper["rolling_limits"] = {"72h": "2.75"}
     paper["orders"]["trend"] = dict(slug="other-round", action="buy", state="expired", filled="0",
                                     snipe_range=dict(mean=100, regime="RANGE", private=secret),
                                     snipe_edge=dict(probability=".72", break_even=".68", edge=".04", private=secret),
@@ -188,6 +189,8 @@ def test_context_export_from_existing_ledger(tmp_path):
         risk = samples[1]["modes"]["paper"]["metrics"]
         assert Decimal(risk["daily_loss_percent"]) == 3 and Decimal(risk["daily_loss_limit"]) == 3
         assert Decimal(risk["daily_loss_ceiling"]) == 10 and "daily_loss_base" not in risk
+        assert risk["risk_window"] == "72h" and Decimal(risk["risk_remaining"]) == Decimal(".25")
+        assert Decimal(risk["rolling_risk"]["72h"]["drawdown"]) == Decimal("2.50")
         assert "late_trend_buy_cap" in samples[1]["modes"]["paper"]["metrics"]
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_range"] == {"mean": 100, "regime": "RANGE"}
         assert json.loads(archive.read("paper/orders.ndjson"))["snipe_edge"] == {

@@ -135,6 +135,19 @@ def et_date(timestamp):
     return datetime.fromtimestamp(timestamp, ET).date()
 
 
+def rolling_drawdowns(recent, now):
+    """Calculate both current drawdowns from the last 72 hours of realized exits."""
+    # Reconciliation can append older exits. Preserve journal order for equal timestamps.
+    recent.sort(key=lambda item: item[0])
+    day = three_days = D(0)
+    for stamp, pnl in recent:
+        # Gains reduce the decline to zero at a new peak, never below it.
+        three_days = max(D(0), three_days - pnl)
+        if stamp > now - 86400:
+            day = max(D(0), day - pnl)
+    return {"24h": day, "72h": three_days}
+
+
 def snipe_trim_size(position, market):
     qty = num(position["qty"])
     step, minimum = num(market["step"]), num(market["minimum"])
@@ -852,7 +865,7 @@ class Engine:
         state["daily_funds_low"] = {"date": today.isoformat(), "amount": str(funds)}
         return True
 
-    def set_daily_loss_limit(self, mode, limit, *, percent=None):
+    def set_daily_loss_limit(self, mode, limit, *, percent=None, rolling=None):
         limit = limit.quantize(CENT)
         state = self.state(mode)
         state["daily_loss_limit"] = str(limit)
@@ -860,9 +873,18 @@ class Engine:
         self.record_daily_funds(mode)
         self.event(mode, f"Daily loss limit set to ${limit}"
                    + (f" · Also capped at {percent}% of today's lowest funds" if percent is not None else " · Fixed only"))
+        if rolling:
+            limits = state.setdefault("rolling_limits", {})
+            for window, amount in rolling.items():
+                if amount is None:
+                    limits.pop(window, None)
+                else:
+                    limits[window] = str(amount.quantize(CENT))
+            self.event(mode, "Rolling drawdown limits · " + " · ".join(
+                f"{window} " + (f"${limits[window]}" if window in limits else "off") for window in ("24h", "72h")))
         self.ledger.save(mode)
-        if mode == "live" and self.automation and self.metrics(mode)["daily_loss_reached"]:
-            self.stop_funded_automation("Daily loss limit reached")
+        if mode == "live" and self.automation and (reason := self.metrics(mode)["loss_limit_reason"]):
+            self.stop_funded_automation(reason)
 
     def change_cash(self, mode, cash):
         # Capture both sides of the first adjustment or settlement after midnight ET.
@@ -1140,8 +1162,8 @@ class Engine:
             validate_late_trend_start(late_trend_start_after)
             starts_after = late_trend_start_after
         totals = self.metrics("live")
-        if totals["daily_loss_reached"]:
-            raise TradeError("Daily loss limit reached")
+        if reason := totals["loss_limit_reason"]:
+            raise TradeError(reason)
         try:
             await self.check_buying_power()
         except TradeError:
@@ -1152,8 +1174,8 @@ class Engine:
             raise TradeError("Funded automation stopped during the balance check")
         required = CENT if late_only else budget
         totals = self.metrics("live")
-        if totals["daily_loss_reached"]:
-            raise TradeError("Daily loss limit reached")
+        if reason := totals["loss_limit_reason"]:
+            raise TradeError(reason)
         available = self.buying_headroom("live", totals)
         if late_only:
             available = min(available, self.late_trend_budget("live", late_trend_percent, budget))
@@ -1210,9 +1232,9 @@ class Engine:
         if self.state("live")["halt"] or not self.live_armed or self.venue.signer is None:
             self.stop_funded_automation("Funded entries paused or account disconnected")
             raise TradeError("Funded entries are paused")
-        if self.metrics("live")["daily_loss_reached"]:
-            self.stop_funded_automation("Daily loss limit reached")
-            raise TradeError("Daily loss limit reached")
+        if reason := self.metrics("live")["loss_limit_reason"]:
+            self.stop_funded_automation(reason)
+            raise TradeError(reason)
 
     def market_orderable(self, slug):
         market = self.markets.get(slug)
@@ -1262,7 +1284,10 @@ class Engine:
         pending = any(mark is None for mark in marks)
         rows = state["blotter"]
         pnl = daily = daily_peak = reported_day = D(0)
-        today = et_date(self.clock())
+        now = self.clock()
+        today = et_date(now)
+        recent = []
+        cutoff = now - 72 * 3600
         reset = state.get("daily_pnl_reset")
         reset_at = None
         report_from = len(rows)
@@ -1272,6 +1297,8 @@ class Engine:
         for index, row in enumerate(rows):
             trade_pnl = num(row["pnl"])
             pnl += trade_pnl
+            if cutoff < row["time"] <= now:
+                recent.append((row["time"], trade_pnl))
             if et_date(row["time"]) == today:
                 daily += trade_pnl
                 daily_peak = max(daily_peak, daily)
@@ -1296,10 +1323,29 @@ class Engine:
         # The display reset must not erase losses or the day's high-water mark.
         snipe_limit = self.snipe_risk_limit(mode, loss_limit)
         committed = drawdown + basis + caps
-        remaining = floor_step(max(D(0), loss_limit - committed), CENT)
+        headroom = loss_limit - committed
+        daily_remaining = floor_step(max(D(0), headroom), CENT)
+        window = "daily"
+        reason = "Daily loss limit reached" if reached else None
+        rolling = {}
+        limits = state.get("rolling_limits", {})
+        for name, decline in rolling_drawdowns(recent, now).items():
+            cap = limits.get(name)
+            left = None
+            if cap is not None:
+                cap = num(cap)
+                free = cap - decline - (basis + caps)
+                left = floor_step(max(D(0), free), CENT)
+                if free < headroom:
+                    headroom, window = free, name
+                # Open risk can block buys without ending the session while exits are pending.
+                if decline >= cap and reason is None:
+                    reason = f"{name} rolling drawdown limit reached"
+            rolling[name] = {"drawdown": decline, "limit": cap, "remaining": left}
+        remaining = floor_step(max(D(0), headroom), CENT)
         late_cap = (floor_step(remaining * LATE_TREND_RISK_FRACTION, CENT)
                     if self.strategy_test(mode, "late_trend_risk_cap") else None)
-        snipe_remaining = floor_step(max(D(0), snipe_limit - committed), CENT)
+        snipe_remaining = min(remaining, floor_step(max(D(0), snipe_limit - committed), CENT))
         allocation = self.funded_allocation() if mode == "live" else None
         cash = num(state["cash"]) if allocation is None else allocation + pnl - basis
         equity = None if pending else cash + sum(marks, D(0))
@@ -1309,7 +1355,9 @@ class Engine:
         return {"cash": cash, "available": budget_free, "equity": equity, "exposure": basis + caps, "reserved": caps,
                 "realized": pnl, "day": daily if reset_at is None else reported_day,
                 "day_pnl_reset_at": reset_at, "loss_check": loss_check,
-                "daily_risk_committed": committed, "daily_risk_remaining": remaining,
+                "daily_risk_committed": committed, "daily_risk_remaining": daily_remaining,
+                "rolling_risk": rolling, "risk_window": window, "risk_headroom": headroom,
+                "risk_remaining": remaining, "loss_limit_reason": reason,
                 "snipe_risk_remaining": snipe_remaining, "late_trend_buy_cap": late_cap,
                 "daily_loss_ceiling": ceiling, "daily_loss_percent": percent, "daily_loss_base": base,
                 "daily_drawdown": drawdown, "daily_loss_limit": loss_limit, "daily_loss_reached": reached}
@@ -1500,21 +1548,22 @@ class Engine:
         totals = self.metrics(mode, exclude=order)
         if totals["daily_loss_percent"] is not None and totals["daily_loss_base"] is None:
             raise TradeError("Waiting for today's funded buying power")
-        if totals["daily_loss_reached"]:
-            raise TradeError("Daily loss limit reached")
+        if reason := totals["loss_limit_reason"]:
+            raise TradeError(reason)
         # Compare exact reserves, including fractional cents, before every buy.
-        remaining = totals["daily_loss_limit"] - totals["daily_risk_committed"]
+        remaining = totals["risk_headroom"]
         if order["source"] == SNIPE:
             remaining = totals["snipe_risk_remaining"]
             if order["state"] == "submitting":
                 # Preserve exact fractional-cent boundaries on an already sized order.
-                remaining = self.snipe_risk_limit(mode, totals["daily_loss_limit"]) - totals["daily_risk_committed"]
+                remaining = min(totals["risk_headroom"],
+                                self.snipe_risk_limit(mode, totals["daily_loss_limit"]) - totals["daily_risk_committed"])
         if needed > remaining:
             label = {SNIPE: "Snipe order", LATE_TREND: "Late Trend order"}.get(order["source"], "Order")
-            raise TradeError(f"{label} exceeds remaining daily risk budget")
+            raise TradeError(f"{label} exceeds remaining {totals['risk_window']} risk budget")
         if order["source"] == LATE_TREND and totals["late_trend_buy_cap"] is not None:
             if needed > totals["late_trend_buy_cap"]:
-                raise TradeError("Late Trend order exceeds 10% of remaining daily risk")
+                raise TradeError(f"Late Trend order exceeds 10% of remaining {totals['risk_window']} risk")
         headroom = self.buying_headroom(mode, totals)
         execution = order.get("late_trend_execution")
         if execution and reserve(num(execution["budget_quantity"]), limit) > headroom:
@@ -1818,8 +1867,8 @@ class Engine:
         # This order is already in exposure and daily risk. For the per-buy
         # ceiling, combine its actual fills with only the unfilled reserve.
         mode = order["mode"]
-        if totals["daily_loss_reached"] or totals["daily_risk_committed"] > totals["daily_loss_limit"]:
-            return "Remaining order exceeds daily risk budget"
+        if totals["loss_limit_reason"] or totals["risk_headroom"] < 0:
+            return f"Remaining order exceeds {totals['risk_window']} risk budget"
         if num(order["gross"]) + num(order["fees"]) + remaining_reserve(order) > self.per_buy_limit(mode):
             return "Order exceeds current per-buy limit"
         if totals["exposure"] > self.exposure_limit(mode):
@@ -2832,13 +2881,14 @@ class Engine:
             totals = self.metrics(mode)
             cap = totals["late_trend_buy_cap"]
             if cap is not None:
-                risk = {"remaining": str(totals["daily_risk_remaining"]), "cap": str(cap),
+                risk = {"remaining": str(totals["risk_remaining"]), "cap": str(cap),
                         "before_cap": str(budget)}
                 budget = min(budget, cap)
                 if estimate_size(budget, price, num(market["step"])) < num(market["minimum"]):
                     raise TradeError("Late Trend risk-capped size is below the market minimum")
         if name == SNIPE:
-            remaining = self.metrics(mode)["snipe_risk_remaining"]
+            totals = self.metrics(mode)
+            remaining = totals["snipe_risk_remaining"]
             reduced = remaining < budget
             budget = min(remaining, budget)
             if self.strategy_test(mode, "snipe_recovery"):
@@ -2849,7 +2899,7 @@ class Engine:
             budget = num(loss_plan["budget"])
         # Check the final size, including any further reduction for recovery.
         if reduced and estimate_size(budget, price, num(market["step"])) < max(D(1), num(market["minimum"])):
-            raise TradeError("Snipe daily risk budget cannot cover a full contract")
+            raise TradeError(f"Snipe {totals['risk_window']} risk budget cannot cover a full contract")
         if late:
             market, book = self.market_orderable(slug)
             requested = estimate_size(budget, price, num(market["step"]))

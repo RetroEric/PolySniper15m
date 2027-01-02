@@ -342,9 +342,11 @@ def live(engine, store, mode="live"):
         enabled = [name for name, running in engine.running.items() if running]
         scheduled = scheduled_strategy(journal.get("schedule"), now)
         scanning = {name for name in enabled if scheduled in (None, name)}
-        gate = ("Paused" if journal["halt"] else "Daily loss limit reached" if metrics["daily_loss_reached"]
-                else "Daily risk budget exhausted" if not metrics["daily_risk_remaining"]
-                else "Outside schedule" if enabled and not scanning else "Open")
+        gate = "Paused" if journal["halt"] else metrics["loss_limit_reason"]
+        if not gate and not metrics["risk_remaining"]:
+            gate = f"{metrics['risk_window'].capitalize()} risk budget exhausted"
+        if not gate:
+            gate = "Outside schedule" if enabled and not scanning else "Open"
         if gate != "Open":
             scanning.clear()
         return {

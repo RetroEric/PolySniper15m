@@ -34,7 +34,11 @@ type Preview = { token: string; deadline: number; order: Order; estimated_gross:
 type Alert = { id: string; asset: string; minutes: number; side: Side; timestamp: number; label: string };
 type Signal = { side: Side; name: Strategy; status: string; time: number; maker_bid?: Cash; confidence?: Cash; late_trend_sizing?: LateTrendSizing };
 type ClosedTrade = { time: number; key: string; side: Side; entry: Cash; exit: Cash; qty: Cash; fees: Cash; pnl: Cash; source: string; reason: string; held_seconds?: number | null };
+const rollingWindows = ['24h', '72h'] as const;
+type RollingWindow = typeof rollingWindows[number];
 type Stats = {
+  rolling_risk?: Record<RollingWindow, { drawdown: Cash; limit: Cash; remaining: Cash }>;
+  risk_remaining?: Cash; risk_window?: RollingWindow | 'daily'; loss_limit_reason?: string | null;
   equity: Cash; cash: Cash; exposure: Cash; reserved: Cash; realized: Cash; day: Cash; day_pnl_reset_at?: number | null;
   loss_check: Cash; daily_risk_committed?: Cash; daily_risk_remaining?: Cash; snipe_risk_remaining?: Cash; late_trend_buy_cap?: Cash;
   daily_loss_limit: Cash; daily_loss_reached: boolean; daily_loss_ceiling?: Cash; daily_loss_percent?: Cash;
@@ -185,6 +189,7 @@ let pendingPreview = false;
 let limitExitSlug = '';
 let dailyLossDirty = false;
 let dailyPercentDirty = false;
+const rollingDirty = new Set<RollingWindow>();
 let savingDailyLoss = false;
 let tradeLimitsDirty = false;
 let savingTradeLimits = false;
@@ -829,10 +834,13 @@ function deficitLabel(value: Cash) {
 
 function renderSignals() {
   const stats = state?.mode === mode ? state.stats : undefined;
-  const remaining = stats?.daily_risk_remaining;
+  const remaining = stats?.risk_remaining ?? stats?.daily_risk_remaining;
+  const windowName = stats?.risk_window ?? 'daily';
+  const riskLimit = windowName === 'daily' ? stats?.daily_loss_limit : stats?.rolling_risk?.[windowName].limit;
+  const riskLabel = windowName === 'daily' ? 'Daily' : windowName + ' rolling';
   const waiting = stats?.daily_loss_percent != null && stats.daily_loss_base == null;
   const riskText = remaining == null ? '' : waiting ? 'Waiting for today’s buying power · New buys blocked' :
-    `Daily risk remaining · ${money(remaining)} of ${money(stats?.daily_loss_limit ?? null)}`
+    `${riskLabel} risk remaining · ${money(remaining)} of ${money(riskLimit ?? null)}`
     + (Number(remaining) === 0 ? ' · New buys blocked' : '');
   for (const id of ['strategy-risk', 'settings-risk']) {
     $(id).hidden = !riskText;
@@ -941,7 +949,13 @@ function renderSignals() {
   $('funded-running').hidden = !automation?.active;
   const setup = $<HTMLButtonElement>('automation-setup');
   setup.hidden = !!automation?.active;
-  setup.disabled = !!state?.funded_schedule_review || !state?.account.connected || state.halt || state.demo || state.stats.daily_loss_reached || !automation;
+  const stopReason = stats?.loss_limit_reason ?? (stats?.daily_loss_reached ? 'Daily loss limit reached' : null);
+  setup.disabled = !!state?.funded_schedule_review || !state?.account.connected || state.halt || state.demo || !!stopReason || !automation;
+  const activeLimits = rollingWindows.flatMap(name => {
+    const cap = stats?.rolling_risk?.[name].limit;
+    return cap == null ? [] : [name + ' ' + money(cap)];
+  });
+  text('automation-rolling', activeLimits.length ? 'Rolling limits · ' + activeLimits.join(' · ') + '. ' : '');
   text('automation-daily-loss', money(state?.stats.daily_loss_limit ?? null));
   $('automation-stop').hidden = !automation?.active;
   const automationText = automation?.active
@@ -959,7 +973,7 @@ function renderSignals() {
     : state?.funded_schedule_review ? 'Review the saved Funded schedule and save or clear the retired time slots before setup.'
     : state?.account.connected
       ? state.halt ? 'Arm funded entries to set up automation.'
-        : state.stats.daily_loss_reached ? 'Daily loss limit reached.' : automation?.reason ?? 'Automation is off'
+        : stopReason ? stopReason + '.' : automation?.reason ?? 'Automation is off'
       : 'Connect a funded account in Settings.';
   const times = automation?.active && automation.schedule
     ? fundedNames.filter(name => automation.schedule?.[name]).map(name => shortName(name) + ' ' + automation.schedule?.[name]).join(' · ') : '';
@@ -1201,17 +1215,29 @@ function renderSettings() {
   const dailyLoss = stats?.daily_loss_ceiling ?? stats?.daily_loss_limit;
   const supportsPercent = stats?.daily_loss_ceiling != null;
   const funds = mode === 'paper' ? 'Paper cash' : 'Funded buying power';
-  text('daily-loss-label', `${mode === 'paper' ? 'Paper' : 'Funded'} daily loss limit`);
+  text('daily-loss-label', `${mode === 'paper' ? 'Paper' : 'Funded'} loss limits`);
   if (!dailyLossDirty) input('daily-loss-limit').value = dailyLoss == null ? '' : String(dailyLoss);
   input('daily-loss-limit').disabled = dailyLoss == null || savingDailyLoss;
   $('daily-percent-field').hidden = $('daily-percent-help').hidden = !supportsPercent;
   if (!dailyPercentDirty) input('daily-loss-percent').value = String(stats?.daily_loss_percent ?? '');
   input('daily-loss-percent').disabled = !supportsPercent || savingDailyLoss;
   text('daily-percent-help', `The lower limit applies. The percentage uses today’s lowest recorded ${funds}. Trades and withdrawals can lower it. Deposits can raise this limit and the Late Trend sizing balance only from midnight ET. Leave blank for dollars only.`);
+  $('rolling-controls').hidden = $('rolling-help').hidden = !stats?.rolling_risk;
+  for (const name of rollingWindows) {
+    const row = stats?.rolling_risk?.[name];
+    const field = input('rolling-' + name);
+    if (!rollingDirty.has(name)) field.value = String(row?.limit ?? '');
+    field.disabled = !row || savingDailyLoss;
+    const id = 'rolling-detail-' + name;
+    $(id).hidden = !row;
+    if (row) text(id, `${name} drawdown ${money(row.drawdown)} · `
+      + (row.limit == null ? 'Limit off' : `${money(row.remaining)} left of ${money(row.limit)}`));
+  }
   $('daily-limit-detail').hidden = stats?.daily_drawdown == null;
   if (stats?.daily_drawdown != null) {
     const base = stats.daily_loss_base == null ? '' : `Daily low ${money(stats.daily_loss_base)} · `;
-    text('daily-limit-detail', base + `${money(stats.daily_drawdown)} drawdown · ${money(Number(stats.exposure) - Number(stats.reserved))} open · ${money(stats.reserved)} pending`);
+    const daily = stats.daily_risk_remaining == null ? '' : ` · ${money(stats.daily_risk_remaining)} left of ${money(stats.daily_loss_limit)}`;
+    text('daily-limit-detail', base + `Daily drawdown ${money(stats.daily_drawdown)}${daily} · ${money(Number(stats.exposure) - Number(stats.reserved))} open · ${money(stats.reserved)} pending`);
   }
   $<HTMLButtonElement>('save-daily-loss').disabled = dailyLoss == null || savingDailyLoss;
 }
@@ -1741,6 +1767,7 @@ input('paper-late-trend-rug-test').addEventListener('change', () => {
 function openSettings() {
   dailyLossDirty = false;
   dailyPercentDirty = false;
+  rollingDirty.clear();
   tradeLimitsDirty = false;
   text('trade-limits-message', '');
   text('daily-loss-message', '');
@@ -1908,19 +1935,27 @@ input('daily-loss-percent').addEventListener('input', () => {
   dailyPercentDirty = true;
   text('daily-loss-message', '');
 });
+for (const name of rollingWindows) {
+  input('rolling-' + name).addEventListener('input', () => {
+    rollingDirty.add(name);
+    text('daily-loss-message', '');
+  });
+}
 $('daily-loss-form').addEventListener('submit', event => {
   event.preventDefault();
   if (savingDailyLoss || state?.mode !== mode) return;
   const selectedMode = mode;
   const amount = input('daily-loss-limit').value;
   const percent = dailyPercentDirty ? input('daily-loss-percent').value || null : undefined;
+  const rolling = Object.fromEntries([...rollingDirty].map(name => ['rolling_' + name, input('rolling-' + name).value || null]));
   savingDailyLoss = true;
-  text('daily-loss-message', 'Saving daily loss limit…');
+  text('daily-loss-message', 'Saving loss limits…');
   renderSettings();
-  void command('/api/daily-loss-limit', { mode: selectedMode, amount, percent }).then(() => {
+  void command('/api/daily-loss-limit', { mode: selectedMode, amount, percent, ...rolling }).then(() => {
     dailyLossDirty = false;
     dailyPercentDirty = false;
-    if (selectedMode === mode) text('daily-loss-message', 'Daily loss limit saved.');
+    rollingDirty.clear();
+    if (selectedMode === mode) text('daily-loss-message', 'Loss limits saved.');
   }).catch(error => {
     if (selectedMode === mode) text('daily-loss-message', message(error));
   }).finally(() => { savingDailyLoss = false; renderSettings(); });
