@@ -3469,6 +3469,73 @@ def test_place_does_not_send_past_deadline(rig, monkeypatch, deadline_field, del
     asyncio.run(workflow())
 
 
+def test_funded_update_keeps_session_and_rejects_stale_edits(rig, tmp_path):
+    engine, sdk, now = rig
+    base = "http://127.0.0.1:8787"
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        original = engine.automation
+        app = create_app(tmp_path / "edit.sqlite", supplied_engine=engine)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get("/api/session")).json()["token"]
+            headers = {"Origin": base, "X-Roundline-Token": token}
+            path = "/api/funded-automation/update"
+            body = {"markets": ["BTC-15"], "strategies": ["snipe"], "budget": "2",
+                    "max_orders": 3, "duration_minutes": 60, "revision": original.revision,
+                    "confirmation": "UPDATE FUNDED AUTOMATION"}
+            assert (await client.post(path, headers=headers, json=body)).status_code == 422
+            body.update(max_spread=".02", hypervisor_cap=False, hypervisor_reference_balance=None,
+                        tests=[], knn_margin=None, schedule=None, off_hours=None)
+            assert (await client.post(path, json=body)).status_code == 403
+            assert (await client.post(path, headers=headers, json=body | {"revision": None})).status_code == 422
+            now[0] += 70
+            assert (await client.post(path, headers=headers, json=body | {"duration_minutes": 1})).status_code == 409
+            assert engine.automation is original
+            updated = (await client.post(path, headers=headers, json=body)).json()
+            assert updated["duration_minutes"] == 60 and updated["expires"] == original.expires
+            assert updated["revision"] != original.revision and updated["budget"] == "2"
+            assert engine.automation.id == original.id and engine.live_armed and not sdk.sent
+            assert (await client.post(path, headers=headers, json=body)).status_code == 409
+            snipe_book(engine)
+            await engine.maintain()
+            [order] = engine.state("live")["orders"].values()
+            assert order["automation_id"] == original.id and D(order["decision"]["budget"]) == 2
+            body["revision"] = updated["revision"]
+            assert (await client.post(path, headers=headers, json=body)).status_code == 409
+            sdk.report = ("canceled", D(0), D(0), D(0))
+            await engine.reconcile(order)
+            assert (await client.post(path, headers=headers, json=body | {"max_orders": 1})).status_code == 409
+            result = await client.post(path, headers=headers, json=body | {"max_orders": None, "duration_minutes": None})
+            assert result.json()["attempts"] == 1 and result.json()["expires"] is None
+            engine.stop_funded_automation("Operator stop")
+            body["revision"] = result.json()["revision"]
+            assert (await client.post(path, headers=headers, json=body)).status_code == 409
+            assert engine.automation is None
+
+    asyncio.run(workflow())
+
+
+def test_funded_update_cannot_revive_stopped_session(rig):
+    engine, sdk, _ = rig
+
+    async def balance():
+        engine.stop_funded_automation("Operator stop")
+        return AccountBalance(D(50))
+
+    async def workflow():
+        await connect_and_arm_manual(engine)
+        await arm_auto(engine)
+        sdk.balance = balance
+        with pytest.raises(TradeError, match="balance check"):
+            await arm_auto(engine, revision=engine.automation.revision)
+        assert engine.live_armed and engine.automation is None
+
+    asyncio.run(workflow())
+
+
 def test_funded_automation_http_boundary_and_independent_paper_state(rig, tmp_path):
     engine, sdk, _ = rig
     base = "http://127.0.0.1:8787"

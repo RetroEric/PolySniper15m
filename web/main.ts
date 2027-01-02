@@ -58,7 +58,7 @@ type LateTrendCheckpoint = LateTrendDecision & {
   paper_order: Pick<Order, 'side' | 'state' | 'filled' | 'qty' | 'limit' | 'submitted_at'> | null;
 };
 type FundedAutomation = { active: false; reason: string } | {
-  active: true; tests?: string[]; knn_margin?: Cash | null; schedule?: DailySchedule | null; scheduled?: Strategy | null; reason: string; markets: string[]; strategies: Strategy[];
+  active: true; revision?: string; duration_minutes: number | null; tests?: string[]; knn_margin?: Cash | null; schedule?: DailySchedule | null; scheduled?: Strategy | null; reason: string; markets: string[]; strategies: Strategy[];
   budget: Cash; max_orders: number | null; attempts: number; expires: number | null;
   max_spread?: Cash; late_trend_edge_filter?: boolean;
   late_trend_percent: Cash;
@@ -798,6 +798,11 @@ function readCycle(scope: ScheduleScope) {
 
 $('funded-cycle').addEventListener('click', () => {
   const session = state?.funded_automation;
+  if (session?.active && session.revision) {
+    $('automation-setup').click();
+    $('live-times').scrollIntoView({ block: 'center' });
+    return;
+  }
   setupCycle('preset', session?.active ? session.schedule : state?.funded_schedule_preset);
   $<HTMLFieldSetElement>('preset-times').disabled = !!session?.active;
   $('save-preset').hidden = !!session?.active;
@@ -950,9 +955,10 @@ function renderSignals() {
   $('funded-strategy-control').hidden = mode === 'paper';
   $('funded-running').hidden = !automation?.active;
   const setup = $<HTMLButtonElement>('automation-setup');
-  setup.hidden = !!automation?.active;
+  setup.hidden = !!automation?.active && !automation.revision;
+  setup.textContent = automation?.active ? 'Edit funded settings' : 'Set up funded automation';
   const stopReason = stats?.loss_limit_reason ?? (stats?.daily_loss_reached ? 'Daily loss limit reached' : null);
-  setup.disabled = !!state?.funded_schedule_review || !state?.account.connected || state.halt || state.demo || !!stopReason || !automation;
+  setup.disabled = (!automation?.active && !!state?.funded_schedule_review) || !state?.account.connected || state.halt || state.demo || !!stopReason || !automation;
   const activeLimits = rollingWindows.flatMap(name => {
     const cap = stats?.rolling_risk?.[name].limit;
     return cap == null ? [] : [name + ' ' + money(cap)];
@@ -1534,9 +1540,9 @@ function sessionLimit(id: string) {
   const slider = input(id);
   return slider.value === slider.max ? null : slider.valueAsNumber;
 }
-function resetSessionLimit(id: string) {
+function setSessionLimit(id: string, limit?: number | null) {
   const slider = input(id);
-  slider.value = slider.max;
+  slider.value = limit == null ? slider.max : String(limit);
   const update = () => {
     const value = String(sessionLimit(id) ?? 'Unlimited');
     text(id + '-value', value);
@@ -1570,7 +1576,9 @@ sessionBudget.addEventListener('input', () => { rememberedBudget = sessionBudget
 for (const id of ['automation-budget', 'automation-btc-15', 'automation-eth-15', 'automation-hypervisor', 'automation-hypervisor-reference']) {
   input(id).addEventListener('input', () => sessionEdits.add(id));
 }
+let editingRevision: string | undefined;
 function applySessionDefaults() {
+  if (editingRevision) return;
   const lateOnly = input('automation-late-trend').checked &&
     document.querySelectorAll('#automation-form input[name="strategy"]:checked').length === 1;
   for (const name of ['late_trend_momentum', 'late_trend_offer_band']) {
@@ -1604,32 +1612,52 @@ input('automation-btc-15').addEventListener('change', renderFundedStrategyOption
 input('automation-late-trend-start').addEventListener('input', renderFundedStrategyOptions);
 input('automation-late-trend-start-auto').addEventListener('change', renderFundedStrategyOptions);
 $('automation-setup').addEventListener('click', () => {
-  for (const { control } of fundedTests.values()) control.checked = false;
-  input('funded-knn').checked = false;
-  const preset = state?.funded_schedule_preset;
+  const automation = state?.funded_automation;
+  const active = automation?.active ? automation : undefined;
+  if (active && !active.revision) return;
+  editingRevision = active?.revision;
+  text('automation-title', active ? 'Edit funded settings' : 'Unattended entries');
+  text('arm-automation', active ? 'Apply funded changes' : 'Start funded automation');
+  $('automation-edit-info').hidden = !active;
+  for (const [name, { control }] of fundedTests) control.checked = active?.tests?.includes(name) ?? false;
+  input('funded-knn').checked = active?.knn_margin != null;
+  if (active?.knn_margin != null) input('funded-knn-margin').value = (Number(active.knn_margin) * 100).toFixed(2);
+  const preset = active ? active.schedule : state?.funded_schedule_preset;
   for (const market of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="market"]')) {
-    market.checked = market.defaultChecked;
+    market.checked = active ? active.markets.includes(market.value) : market.defaultChecked;
   }
   for (const option of document.querySelectorAll<HTMLInputElement>('#automation-form input[name="strategy"]')) {
-    option.checked = preset ? !!preset[option.value as Strategy] : option.defaultChecked;
+    const name = option.value as Strategy;
+    option.checked = active ? active.strategies.includes(name) : preset ? !!preset[name] : option.defaultChecked;
   }
   setupCycle('live', preset);
-  $('live-times').oninput = () => { input('automation-consent').checked = false; };
   $('live-times').hidden = state?.funded_schedule_preset === undefined;
   input('automation-consent').checked = false;
-  resetSessionLimit('automation-max-orders');
-  resetSessionLimit('automation-minutes');
+  setSessionLimit('automation-max-orders', active?.max_orders);
+  setSessionLimit('automation-minutes', active?.duration_minutes);
   sessionEdits.clear();
-  applySessionDefaults();
-  input('automation-late-trend-edge').checked = false;
+  input('automation-late-trend-edge').checked = !!active?.late_trend_edge_filter;
   const timing = state?.late_trend_stability;
   input('automation-late-trend-start-auto').checked = timing?.automatic === true;
-  if (!savedFundedFields.has('automation-late-trend-start')) {
+  if (active || !savedFundedFields.has('automation-late-trend-start')) {
     input('automation-late-trend-start').value = durationLabel(timing?.manual_opens_after ?? timing?.opens_after ?? 480);
   }
-  renderFundedStrategyOptions();
   const percent = input('automation-late-trend-percent');
-  if (percent.valueAsNumber > Number(percent.defaultValue)) percent.value = percent.defaultValue;
+  if (active) {
+    sessionBudget.value = String(active.budget);
+    input('automation-max-spread').value = String(Math.round(Number(active.max_spread) * 100));
+    input('automation-hypervisor').checked = !!active.hypervisor_cap;
+    input('automation-hypervisor-reference').value = String(active.hypervisor_reference_balance ?? '');
+    percent.value = String(active.late_trend_percent);
+    input('automation-late-trend-rug-test').checked = !!active.late_trend_rug_test;
+    input('automation-late-trend-slow').checked = !!active.late_trend_slow_reversal;
+    input('automation-late-trend-sizing').checked = !!active.late_trend_dynamic_sizing;
+    renderFundedHypervisorReference();
+  } else {
+    applySessionDefaults();
+    if (percent.valueAsNumber > Number(percent.defaultValue)) percent.value = percent.defaultValue;
+  }
+  renderFundedStrategyOptions();
   text('automation-error', '');
   $<HTMLDialogElement>('automation-dialog').showModal();
 });
@@ -1638,6 +1666,9 @@ $('automation-stop').addEventListener('click', () => {
   button.disabled = true;
   run(command('/api/funded-automation/disarm', {}, 'Funded automation stopped')
     .finally(() => { button.disabled = false; }));
+});
+$('automation-form').addEventListener('input', event => {
+  if (event.target !== input('automation-consent')) input('automation-consent').checked = false;
 });
 $('automation-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -1663,7 +1694,7 @@ $('automation-form').addEventListener('submit', event => {
   const submit = $<HTMLButtonElement>('arm-automation');
   submit.disabled = true;
   text('automation-error', '');
-  void command('/api/funded-automation/arm', {
+  void command(editingRevision ? '/api/funded-automation/update' : '/api/funded-automation/arm', {
     ...settings,
     ...(state?.funded_tests ? {
       tests: [...fundedTests].filter(([, { control }]) => control.checked && !control.disabled).map(([name]) => name),
@@ -1686,9 +1717,11 @@ $('automation-form').addEventListener('submit', event => {
       ? { late_trend_dynamic_sizing: input('automation-late-trend-sizing').checked } : {}),
     ...(state?.funded_hypervisor_supported ? { hypervisor_cap: input('automation-hypervisor').checked } : {}),
     ...(!input('automation-hypervisor-reference').disabled && input('automation-hypervisor-reference').value
-      ? { hypervisor_reference_balance: input('automation-hypervisor-reference').value } : {}),
-    confirmation: 'ARM FUNDED AUTOMATION',
-  }, 'Funded automation armed').then(() => $<HTMLDialogElement>('automation-dialog').close())
+      ? { hypervisor_reference_balance: input('automation-hypervisor-reference').value }
+      : editingRevision ? { hypervisor_reference_balance: null } : {}),
+    ...(editingRevision ? { revision: editingRevision, confirmation: 'UPDATE FUNDED AUTOMATION' }
+      : { confirmation: 'ARM FUNDED AUTOMATION' }),
+  }, editingRevision ? 'Funded settings updated' : 'Funded automation armed').then(() => $<HTMLDialogElement>('automation-dialog').close())
     .catch(error => text('automation-error', message(error))).finally(() => { submit.disabled = false; });
 });
 input('paper-late-trend-percent').addEventListener('input', () => {

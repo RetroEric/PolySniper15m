@@ -268,7 +268,7 @@ class FundedSchedule(EntrySchedule):
     schedule: dict[FundedStrategyName, str] | None
 
 
-class FundedAutomationArm(FundedSchedule):
+class FundedAutomationSettings(FundedSchedule):
     tests: set[str] = Field(default=None)
     knn_margin: Decimal | None = Field(default=None, ge=0, le=1, decimal_places=4)
     schedule: dict[FundedStrategyName, str] | None = None
@@ -289,7 +289,29 @@ class FundedAutomationArm(FundedSchedule):
     hypervisor_reference_balance: HypervisorReferenceBalance | None = None
     late_trend_start_after: LateTrendStartTime | None = None
     late_trend_start_auto: bool | None = Field(default=None, strict=True)
+
+
+class FundedAutomationArm(FundedAutomationSettings):
     confirmation: Literal["ARM FUNDED AUTOMATION"]
+
+
+class FundedAutomationUpdate(FundedAutomationSettings):
+    revision: str = Field(min_length=36, max_length=36)
+    confirmation: Literal["UPDATE FUNDED AUTOMATION"]
+
+    @model_validator(mode="after")
+    def complete_settings(self):
+        # Never silently substitute fresh-session defaults for an omitted control.
+        required = {"budget", "max_spread", "hypervisor_cap", "hypervisor_reference_balance",
+                    "tests", "knn_margin", "schedule", "off_hours"}
+        if "late_trend" in self.strategies:
+            required.update({"late_trend_percent", "late_trend_rug_test", "late_trend_slow_reversal",
+                             "late_trend_dynamic_sizing", "late_trend_edge_filter", "late_trend_start_auto"})
+            if not self.late_trend_start_auto and self.late_trend_start_after is None:
+                raise ValueError("Include the manual Late Trend start time")
+        if not required <= self.model_fields_set:
+            raise ValueError("Review and submit all active funded settings")
+        return self
 
 
 class ExitUpdate(Strict):
@@ -1176,6 +1198,12 @@ def create_app(db: Path, *, port=8787, demo=False, recording=None, key_id=None, 
         async with mutate(engine):
             if generation != engine.disarm_generation:
                 raise TradeError("Funded automation stopped while the request was waiting")
+            await engine.arm_funded_automation(**body.model_dump(exclude={"confirmation"}))
+            return json_response(engine.funded_automation_status())
+
+    @app.post("/api/funded-automation/update")
+    async def update_funded_automation(body: FundedAutomationUpdate, engine: E):
+        async with mutate(engine):
             await engine.arm_funded_automation(**body.model_dump(exclude={"confirmation"}))
             return json_response(engine.funded_automation_status())
 

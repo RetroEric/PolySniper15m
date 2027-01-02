@@ -11,7 +11,7 @@ import sqlite3
 import time
 import uuid
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_EVEN, Decimal
 from itertools import pairwise
@@ -404,6 +404,7 @@ class FundedAutomation:
     tests: frozenset[str] = frozenset()
     knn_margin: Decimal | None = None
     off_hours: OffHours = OffHours()
+    revision: str = field(default_factory=lambda: str(uuid.uuid4()))
 
 
 @dataclass(frozen=True)
@@ -1118,6 +1119,8 @@ class Engine:
             "strategies": sorted(session.strategies), "budget": min(session.budget, self.per_buy_limit("live")),
             "max_orders": session.max_orders,
             "attempts": self.funded_attempts(session), "expires": session.expires,
+            "revision": session.revision,
+            "duration_minutes": None if session.expires is None else round((session.expires - session.started) / 60),
             "late_trend_percent": session.late_trend_percent,
             "late_trend_rug_test": session.late_trend_rug_test,
             "late_trend_slow_reversal": session.late_trend_slow_reversal,
@@ -1133,7 +1136,8 @@ class Engine:
                                     late_trend_start_after=None, late_trend_start_auto=None, late_trend_slow_reversal=True,
                                     late_trend_dynamic_sizing=True, hypervisor_cap=None,
                                     hypervisor_reference_balance=None, max_spread=None,
-                                    late_trend_edge_filter=False, schedule=None, off_hours=None, tests=None, knn_margin=None):
+                                    late_trend_edge_filter=False, schedule=None, off_hours=None, tests=None, knn_margin=None,
+                                    revision=None):
         off_hours = self.off_hours("live") if off_hours is None else OffHours.model_validate(off_hours)
         late_only = strategies == {LATE_TREND}
         if budget is None:
@@ -1155,8 +1159,13 @@ class Engine:
         if hypervisor_reference_balance is not None and (
                 not hypervisor_cap or not hypervisor_reference_balance.is_finite() or hypervisor_reference_balance <= 0):
             raise TradeError("A positive reference balance requires the funded hypervisor cap")
-        if self.automation is not None:
-            raise TradeError("Stop the current funded strategy session before changing its settings")
+        previous = self.automation
+        if revision is not None:
+            if previous is None or previous.revision != revision:
+                raise TradeError("Funded session changed or stopped. Reopen settings to review it.")
+            self.check_funded_session(previous)
+        elif previous is not None:
+            raise TradeError("Funded automation is already running. Edit the active session instead.")
         if (self.demo or self.venue.signer is None or not self.state("live")["account"]
             or not self.live_armed or self.state("live")["halt"]):
             raise TradeError("Connect the account and arm funded entries before starting automation")
@@ -1173,7 +1182,7 @@ class Engine:
                 or not CENT <= late_trend_percent <= 100:
             raise TradeError("Invalid funded automation limits")
         if self.funded_entry_waiting():
-            raise TradeError("Resolve working funded orders before starting automation")
+            raise TradeError("Resolve working funded orders before starting or updating automation")
         starts_after = self.late_trend_manual_start("live")
         automatic = late_trend_start_auto
         if automatic is None:
@@ -1190,7 +1199,8 @@ class Engine:
             raise
         except (VenueError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
             raise TradeError("Could not verify exchange buying power for funded automation") from exc
-        if generation != self.disarm_generation or not self.live_armed or self.state("live")["halt"]:
+        if (generation != self.disarm_generation or self.automation is not previous
+                or not self.live_armed or self.state("live")["halt"]):
             raise TradeError("Funded automation stopped during the balance check")
         required = CENT if late_only else budget
         totals = self.metrics("live")
@@ -1201,10 +1211,18 @@ class Engine:
             available = min(available, self.late_trend_budget("live", late_trend_percent, budget))
         if available < required:
             raise TradeError("Buying power or exposure headroom is below the selected order budget")
-        now = self.clock()
+        # Keep the order journal identity and elapsed time across settings revisions.
+        started = previous.started if previous else self.clock()
+        expires = None if duration_minutes is None else started + duration_minutes * 60
+        if previous:
+            self.check_funded_session(previous)
+            if expires is not None and expires <= self.clock():
+                raise TradeError("Session minutes must exceed the time already elapsed")
+            if max_orders is not None and max_orders <= self.funded_attempts(previous):
+                raise TradeError("Order limit must exceed the attempts already used")
         session = FundedAutomation(
-            str(uuid.uuid4()), frozenset(markets), frozenset(strategies), budget, max_orders,
-            now, None if duration_minutes is None else now + duration_minutes * 60,
+            previous.id if previous else str(uuid.uuid4()), frozenset(markets), frozenset(strategies), budget,
+            max_orders, started, expires,
             late_trend_percent, late_trend_rug_test, starts_after,
             LATE_TREND in strategies and late_trend_slow_reversal,
             LATE_TREND in strategies and late_trend_dynamic_sizing, hypervisor_cap, hypervisor_reference_balance,
@@ -1212,22 +1230,28 @@ class Engine:
             max_spread=max_spread, late_trend_edge_filter=late_trend_edge_filter,
             schedule=dict(schedule) if schedule else None, off_hours=off_hours, tests=tests, knn_margin=knn_margin,
         )
-        if knn_margin is not None:
-            self.live_knn = knn_exit.Model(self.ledger.conn, knn_margin, funded=True)
-        self.live_trend_streaks.clear()
-        self.next_funded_scan.clear()
-        self.funded_signals.clear()
+        model = self.live_knn
+        if knn_margin is not None and (not previous or previous.knn_margin != knn_margin):
+            model = knn_exit.Model(self.ledger.conn, knn_margin, funded=True)
         if LATE_TREND in strategies:
             self.state("live")["late_trend_start_after"] = starts_after
             self.state("live")["late_trend_start_auto"] = automatic
         duration = "unlimited time" if duration_minutes is None else f"{duration_minutes} min"
-        self.event("live", f"Funded automation armed for {duration} · {', '.join(sorted(markets))}"
+        action = "updated" if previous else "armed"
+        self.event("live", f"Funded automation {action} for {duration} · {', '.join(sorted(markets))}"
                    f" · {', '.join(sorted(strategies))} · up to ${budget} per order · {max_orders or 'unlimited'} attempts"
                    f" · {max_spread * 100:.0f}¢ max spread"
                    + (" · BTC 15m edge check enabled" if late_trend_edge_filter else "")
                    + (" · Loss recovery sizing enabled" if "loss_recovery" in tests else "")
                    + (f" · {off_hours.percent}% budget {off_hours.start}–{off_hours.end} ET" if off_hours.enabled else ""))
         self.ledger.save("live")
+        self.live_knn = model
+        if (not previous or previous.late_trend_start_after != starts_after
+                or previous.late_trend_start_auto != session.late_trend_start_auto
+                or previous.markets != session.markets or previous.strategies != session.strategies):
+            self.live_trend_streaks.clear()
+        self.next_funded_scan.clear()
+        self.funded_signals.clear()
         self.automation, self.automation_reason = session, "Armed"
 
     def stop_funded_automation(self, reason, *, persist=True):
